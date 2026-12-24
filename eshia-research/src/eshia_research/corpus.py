@@ -64,9 +64,65 @@ SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS = (
     "13004",  # Mukhtasar al-Tadhkira bi-Usul al-Fiqh (al-Mufid / al-Karajaki)
 )
 
+# Sprint 2 (28 verified lib.eshia.ir works from docs/corpus/Usul16-Manifest.json):
+# Tier 1A bibliographic extensions, Tier 1B early musnad/ghayba/nass, Tier 1C
+# early tafsir/tahrif/qira'at (including 12013 QUARANTINE), Tier 1D kalam/usul.
+SPRINT2_RIJAL_SPINE_SOURCE_BOOK_IDS = (
+    "86879",  # Ma'alim al-'Ulama' (Ibn Shahrashub)
+    "10888",  # Fihrist Muntajab al-Din
+)
+
+SPRINT2_HADITH_GHAYBA_SOURCE_BOOK_IDS = (
+    "70349",  # al-Imama wa-l-Tabsira
+    "15220",  # al-Ghayba (al-Nu'mani)
+    "16054",  # Kifayat al-Athar
+    "16063",  # Muqtadab al-Athar
+    "15084",  # al-Ghayba (al-Tusi)
+    "27045",  # Kamal al-Din (al-Saduq)
+    "86022",  # al-Usul al-Sittata 'Ashar
+    "27041",  # Qurb al-Isnad
+    "27047",  # Masa'il 'Ali b. Ja'far
+    "15136",  # Basa'ir al-Darajat
+    "15101",  # al-Mahasin
+    "15046",  # al-Tawhid (al-Saduq)
+    "86827",  # Kamil al-Ziyarat
+)
+
+SPRINT2_TAFSIR_QIRAAT_SOURCE_BOOK_IDS = (
+    "12015",  # Tafsir al-Qummi
+    "27170",  # Tafsir Furat al-Kufi
+    "86698",  # Tafsir al-Hibari
+    "12013",  # Tafsir al-'Ayyashi (QUARANTINE, text-only)
+    "41855",  # al-Sab'a fi al-Qira'at (Ibn Mujahid)
+    "41882",  # al-Muhtasib (Ibn Jinni)
+    "41895",  # al-Muqni' fi Rasm Masahif al-Amsar (al-Dani)
+    "12010",  # al-Bayan fi Tafsir al-Qur'an (al-Khu'i)
+)
+
+SPRINT2_KALAM_USUL_SOURCE_BOOK_IDS = (
+    "15133",  # Awa'il al-Maqalat (al-Mufid)
+    "13072",  # al-Dhari'a ila Usul al-Shari'a (al-Murtada)
+    "13087",  # al-'Udda fi Usul al-Fiqh (al-Tusi)
+    "27101",  # al-Muqni' fi al-Ghayba (al-Murtada)
+    "71825",  # al-Masa'il al-'Ashr fi al-Ghayba (al-Mufid)
+)
+
+SPRINT2_AUDIT_SOURCE_BOOK_IDS = (
+    *SPRINT2_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    *SPRINT2_HADITH_GHAYBA_SOURCE_BOOK_IDS,
+    *SPRINT2_TAFSIR_QIRAAT_SOURCE_BOOK_IDS,
+    *SPRINT2_KALAM_USUL_SOURCE_BOOK_IDS,
+)
+
+ALL_RIJAL_SPINE_SOURCE_BOOK_IDS = (
+    *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    *SPRINT2_RIJAL_SPINE_SOURCE_BOOK_IDS,
+)
+
 STAGED_AUDIT_SOURCE_BOOK_IDS = (
     *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
     *SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
+    *SPRINT2_AUDIT_SOURCE_BOOK_IDS,
 )
 
 # Every source id hidden from readers, for whatever reason. The catalogue, the

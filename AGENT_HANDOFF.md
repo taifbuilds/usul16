@@ -180,6 +180,17 @@ The rebuilt research DB remains local; production data has not been replaced.
   - Tier 1D: `71470` (128p), `15141` (159p), `13004` (21p, pages 25–45).
 - **Strict isolation & invariants verified:** All 13 books added to `HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS` (excluded from `public_catalog_filters()` and public `/search`). `PRAGMA quick_check = ok`. Zero writes to graph/resolution tables (`hadiths=90,407`, `chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=605,900`, `persons=16,991` — byte-identical to pre-write backup). Both live read-only MCP acceptance checks (`المفضل بن عمر` and `الصفار` / `بصائر الدرجات`) pass; 596 backend tests pass. Local research DB only; production data unchanged.
 
+**Audit Engine v1 — Sprint 2 Tier 1A–1D Verbatim Staging + FTS5 Refresh (complete, 2026-12-24).**
+- **Pre-write backup:** `eshia-research/eshia_research.before-sprint2-audit-staging.20261224.db` (6,671,761,408 bytes). Older backups retained untouched (17 `.db*` files / 80.73 GB total in `eshia-research/`, 487.5 GB free on `C:`).
+- **Sprint 2 verbatim staging (28 verified `lib.eshia.ir` works, 16m 50s, 0 errors, 0 redirect rejections, +14,710 new pages -> `pages` 121,533 → 136,243):**
+  - Tier 1A (2): `86879` (155p), `10888` (units `[0, 1]`, 473p).
+  - Tier 1B (13): `70349` (units `[0, 1]`, 204p), `15220` (337p), `16054` (313p), `16063` (units `[0, 1]`, 75p), `15084` (units `[0, 1]`, 601p), `27045` (units `[0, 1, 2]`, 719p), `86022` (370p), `27041` (units `[0, 1]`, 578p), `27047` (459p), `15136` (558p), `15101` (units `[1, 2]`, 655p), `15046` (572p), `86827` (units `[0, 1, 2]`, 373p).
+  - Tier 1C (8): `12015` (units `[1, 2]`, 853p), `27170` (716p), `86698` (689p), `12013` (units `[0, 1, 2]`, 779p, `action=QUARANTINE`, `graph_partition=none`), `41855` (662p), `41882` (units `[1, 2]`, 824p), `41895` (117p), `12010` (559p, `digital_warning=uncorrected`).
+  - Tier 1D (5): `15133` (410p), `13072` (units `[1, 2, 3]`, 1,504p), `13087` (units `[0, 1, 2]`, 931p), `27101` (97p), `71825` (141p).
+  - Explicitly excluded: AB-only (`ab:9347`, `ab:9461`), `hold:sayyari`, `REDIRECT_ALIAS` (`86543`, `10890`, `12021`), and all `COLLATION_ONLY` alternates.
+- **`pages_fts` rebuilt (90.6s):** `135,196` indexed pages (`hadiths_fts`=90,366, `commentaries_fts`=18,637 unchanged).
+- **Strict isolation & invariants verified:** All 28 books added to `HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS` (`public_catalog_filters()` and public `search_library` untouched). `PRAGMA quick_check = ok`. Zero writes to graph/resolution tables (`hadiths=90,407`, `chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=605,900`, `persons=16,991` — identical to pre-Sprint-2 backup). Enhanced `search_reference_texts` with `tiers`/`sprints`/`actions` filters and mandatory `action`, `graph_partition`, `digital_warning`, and `trap` metadata. All 4 live read-only MCP acceptance checks pass; **597 backend tests pass**. Local research DB only; production data unchanged.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)

@@ -10,6 +10,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from eshia_research.corpus import (
     HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS,
+    SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
+    SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    SPRINT2_AUDIT_SOURCE_BOOK_IDS,
     STAGED_AUDIT_SOURCE_BOOK_IDS,
     public_catalog_filters,
 )
@@ -261,8 +264,20 @@ def test_manifest_selection_and_crawler_safety_guards() -> None:
     manifest = load_manifest()
     s1 = select_manifest_records(manifest, sprint=1)
     assert len(s1) == 13
-    assert {r["eshia_id"] for r in s1} == set(STAGED_AUDIT_SOURCE_BOOK_IDS)
+    s1_expected = set(SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS) | set(SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS)
+    assert {r["eshia_id"] for r in s1} == s1_expected
     assert all(r["chain_nodes_allowed_at_ingest"] is False for r in s1)
+
+    s2 = select_manifest_records(manifest, sprint=2)
+    assert len(s2) == 28
+    s2_ids = {r["eshia_id"] for r in s2}
+    assert s2_ids == set(SPRINT2_AUDIT_SOURCE_BOOK_IDS)
+    assert all(r["chain_nodes_allowed_at_ingest"] is False for r in s2)
+    # AB-only, HOLD, REDIRECT_ALIAS, and COLLATION_ONLY must never enter Sprint 2 queue
+    for forbidden in ("86543", "10890", "12021", "14035", "86650", "27044", "12021"):
+        assert forbidden not in s2_ids
+    assert all(r["action"] != "HOLD" for r in s2)
+    assert all(sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS for sid in SPRINT2_AUDIT_SOURCE_BOOK_IDS)
 
     # Unit 0 discovery from select + hrefs
     sample_html = """
@@ -277,6 +292,102 @@ def test_manifest_selection_and_crawler_safety_guards() -> None:
     """
     units = discover_host_units(sample_html, "https://lib.eshia.ir/10241/0/2", "10241")
     assert sorted(units.keys()) == [0, 1, 2]
+
+
+def test_search_reference_texts_supports_tier_sprint_action_filters_and_quarantine() -> None:
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    db = SessionLocal()
+
+    ayyashi = Book(
+        source_book_id="12013",
+        title_original="تفسير العياشي",
+        title_normalised=normalise_arabic_persian("تفسير العياشي"),
+        source_url="https://lib.eshia.ir/12013",
+        metadata_json={
+            "usul16_manifest": {
+                "eshia_id": "12013",
+                "tier": "1C",
+                "sprint": 2,
+                "title_ar": "تفسير العياشي",
+                "author_ah": "Muḥammad b. Masʿūd c. 320",
+                "role": "QUARANTINE",
+                "action": "QUARANTINE",
+                "graph_partition": "none",
+                "digital_warning": None,
+                "trap": "Surviving abridgement strips chains.",
+            }
+        },
+    )
+    bayan = Book(
+        source_book_id="12010",
+        title_original="البيان في تفسير القرآن",
+        title_normalised=normalise_arabic_persian("البيان في تفسير القرآن"),
+        source_url="https://lib.eshia.ir/12010",
+        metadata_json={
+            "usul16_manifest": {
+                "eshia_id": "12010",
+                "tier": "1C",
+                "sprint": 2,
+                "title_ar": "البيان في تفسير القرآن",
+                "author_ah": "Khūʾī 1413",
+                "role": "Reference only",
+                "action": "REFERENCE",
+                "graph_partition": "none",
+                "digital_warning": "uncorrected",
+                "trap": "Digital text marked uncorrected.",
+            }
+        },
+    )
+    db.add_all([ayyashi, bayan])
+    db.flush()
+    db.add_all(
+        [
+            Page(
+                book_id=ayyashi.id,
+                volume_number=1,
+                page_number=12,
+                text_raw="عن أبي عبد الله في تفسير القرآن و التحريف",
+                text_normalised=normalise_arabic_persian("عن أبي عبد الله في تفسير القرآن و التحريف"),
+                source_url="https://lib.eshia.ir/12013/1/12",
+                checksum="a1",
+            ),
+            Page(
+                book_id=bayan.id,
+                volume_number=1,
+                page_number=197,
+                text_raw="صيانة القرآن من التحريف وبطلان دعوى النقيصة",
+                text_normalised=normalise_arabic_persian("صيانة القرآن من التحريف وبطلان دعوى النقيصة"),
+                source_url="https://lib.eshia.ir/12010/1/197",
+                checksum="b1",
+            ),
+        ]
+    )
+    db.commit()
+    rebuild_fts_indexes(db, commit=True)
+
+    # Filter by action=QUARANTINE -> only 12013
+    q_only = search_reference_texts("التحريف", actions=["QUARANTINE"], db=db)
+    assert q_only["count"] == 1
+    hit = q_only["results"][0]
+    assert hit["eshia_id"] == "12013"
+    assert hit["action"] == "QUARANTINE"
+    assert hit["graph_partition"] == "none"
+    assert hit["attribution_status"] == "quarantined_text_only"
+    assert "abridgement" in (hit["trap"] or "")
+
+    # Filter by tier=1C, sprint=2, action=REFERENCE -> only 12010 with uncorrected warning
+    ref_only = search_reference_texts(
+        "التحريف", tiers=["1C"], sprints=[2], actions=["REFERENCE"], db=db
+    )
+    assert ref_only["count"] == 1
+    hit2 = ref_only["results"][0]
+    assert hit2["eshia_id"] == "12010"
+    assert hit2["digital_warning"] == "uncorrected"
+    assert hit2["tier"] == "1C"
+    assert hit2["sprint"] == 2
+    db.close()
 
 
 @dataclass

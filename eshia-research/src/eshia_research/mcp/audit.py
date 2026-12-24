@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from eshia_research.commentary.sources import COMMENTARY_SOURCES
 from eshia_research.corpus import (
-    SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    ALL_RIJAL_SPINE_SOURCE_BOOK_IDS,
     STAGED_AUDIT_SOURCE_BOOK_IDS,
 )
 from eshia_research.corpus_ingest import load_manifest_records_by_eshia_id
@@ -152,10 +152,11 @@ def _manifest_for_book(book: Book | None) -> dict[str, Any]:
 
 
 def _attribution_metadata(source_book_id: str, manifest_meta: dict[str, Any]) -> dict[str, Any]:
-    """Explicit attribution & digital-text warnings (never silently flattened)."""
+    """Explicit attribution, quarantine & digital-text warnings (never silently flattened)."""
     role = manifest_meta.get("role")
     action = manifest_meta.get("action")
     digital_warning = manifest_meta.get("digital_warning")
+    trap = manifest_meta.get("trap")
     if source_book_id == "27444":
         return {
             "attribution_status": "attributed_excerpt",
@@ -167,6 +168,19 @@ def _attribution_metadata(source_book_id: str, manifest_meta: dict[str, Any]) ->
             "role": role or "Attributed excerpts",
             "action": action or "REFERENCE",
             "digital_warning": digital_warning,
+            "trap": trap,
+        }
+    if action == "QUARANTINE" or role == "QUARANTINE":
+        return {
+            "attribution_status": "quarantined_text_only",
+            "disputed_attribution": False,
+            "attribution_warning": (
+                "QUARANTINE: searchable text only, zero graph/chain edges permitted."
+            ),
+            "role": role or "QUARANTINE",
+            "action": "QUARANTINE",
+            "digital_warning": digital_warning,
+            "trap": trap,
         }
     if role == "Attributed excerpts":
         status = "attributed_excerpt"
@@ -174,15 +188,18 @@ def _attribution_metadata(source_book_id: str, manifest_meta: dict[str, Any]) ->
         status = "rijal_reports_selection"
     elif role == "Bibliography and strata":
         status = "primary_catalogue_and_strata"
+    elif role in ("Mixed reports", "Verse reports", "Comparative reports"):
+        status = "staged_reports_review_only"
     else:
         status = "reference_text"
     return {
         "attribution_status": status,
         "disputed_attribution": False,
-        "attribution_warning": manifest_meta.get("trap"),
+        "attribution_warning": trap,
         "role": role,
         "action": action,
         "digital_warning": digital_warning,
+        "trap": trap,
     }
 
 
@@ -367,13 +384,13 @@ def _query_primary_rijal_witnesses(
     books_by_sid = {
         b.source_book_id: b
         for b in db.scalars(
-            select(Book).where(Book.source_book_id.in_(SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS))
+            select(Book).where(Book.source_book_id.in_(ALL_RIJAL_SPINE_SOURCE_BOOK_IDS))
         )
     }
     witnesses: list[dict[str, Any]] = []
     candidate_pool_size = max(max_per_book * 4, 12)
 
-    for sid in SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS:
+    for sid in ALL_RIJAL_SPINE_SOURCE_BOOK_IDS:
         book = books_by_sid.get(sid)
         if book is None:
             continue
@@ -434,6 +451,8 @@ def _query_primary_rijal_witnesses(
                 {
                     "eshia_id": sid,
                     "book_id": book.id,
+                    "tier": manifest_meta.get("tier"),
+                    "sprint": manifest_meta.get("sprint"),
                     "title_ar": manifest_meta.get("title_ar") or book.title_original,
                     "title_en": manifest_meta.get("title_en"),
                     "author_ah": manifest_meta.get("author_ah"),
@@ -453,20 +472,39 @@ def _query_primary_rijal_witnesses(
     return witnesses
 
 
+def _normalise_tier_filter(tiers: list[str] | None) -> set[str] | None:
+    if not tiers:
+        return None
+    out: set[str] = set()
+    for t in tiers:
+        cleaned = str(t).strip().upper()
+        if cleaned.startswith("TIER"):
+            cleaned = cleaned[4:].strip()
+        if cleaned:
+            out.add(cleaned)
+    return out or None
+
+
 def search_reference_texts(
     db: Session,
     query: str,
     *,
     source_book_ids: list[str] | None = None,
+    tiers: list[str] | None = None,
+    sprints: list[int] | None = None,
+    actions: list[str] | None = None,
     include_mujam: bool = False,
     phrase: bool = False,
     limit: int = 20,
     window_radius: int = 750,
 ) -> dict[str, Any]:
-    """Search staged primary reference texts (Tier 1A/1D, optional Mu'jam) via FTS5.
+    """Search staged primary reference texts (Sprints 1–2, optional Mu'jam) via FTS5.
 
-    Returns verbatim Arabic excerpts with full manifest provenance, explicit
-    digital_warning and attribution_status flags, and non-collapsed signal tags.
+    Supports filtering by `source_book_ids`, `tiers` (e.g. ["1A", "1C"]),
+    `sprints` (e.g. [1, 2]), and `actions` (e.g. ["QUARANTINE", "STAGE_ONLY"]).
+    Returns verbatim Arabic excerpts with full manifest provenance (`tier`,
+    `sprint`, `action`, `graph_partition`, `digital_warning`, `trap`,
+    `attribution_status`) and non-collapsed signal tags.
     """
     q = query.strip()
     if not q:
@@ -479,6 +517,45 @@ def search_reference_texts(
         target_sids = list(STAGED_AUDIT_SOURCE_BOOK_IDS)
         if include_mujam and "14036" not in target_sids:
             target_sids.append("14036")
+
+    tier_set = _normalise_tier_filter(tiers)
+    sprint_set = {int(s) for s in sprints} if sprints else None
+    action_set = {str(a).strip().upper() for a in actions if str(a).strip()} if actions else None
+
+    if tier_set or sprint_set or action_set:
+        books_by_sid = {
+            b.source_book_id: b
+            for b in db.scalars(select(Book).where(Book.source_book_id.in_(target_sids)))
+        }
+        filtered_sids: list[str] = []
+        for sid in target_sids:
+            meta = _manifest_for_book(books_by_sid.get(sid))
+            if not meta:
+                continue
+            if tier_set and str(meta.get("tier") or "").strip().upper() not in tier_set:
+                continue
+            if sprint_set and meta.get("sprint") not in sprint_set:
+                continue
+            if action_set and str(meta.get("action") or "").strip().upper() not in action_set:
+                continue
+            filtered_sids.append(sid)
+        target_sids = filtered_sids
+
+    if not target_sids:
+        return {
+            "status": "ok",
+            "query": q,
+            "query_normalised": normalise_arabic_persian(q),
+            "source_book_ids": [],
+            "filters": {
+                "tiers": sorted(tier_set) if tier_set else [],
+                "sprints": sorted(sprint_set) if sprint_set else [],
+                "actions": sorted(action_set) if action_set else [],
+            },
+            "retrieval_mode": "filtered_empty",
+            "count": 0,
+            "results": [],
+        }
 
     use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
     if use_fts:
@@ -509,6 +586,11 @@ def search_reference_texts(
             "query": q,
             "query_normalised": normalise_arabic_persian(q),
             "source_book_ids": target_sids,
+            "filters": {
+                "tiers": sorted(tier_set) if tier_set else [],
+                "sprints": sorted(sprint_set) if sprint_set else [],
+                "actions": sorted(action_set) if action_set else [],
+            },
             "retrieval_mode": retrieval_mode,
             "count": 0,
             "results": [],
@@ -534,6 +616,8 @@ def search_reference_texts(
             {
                 "eshia_id": sid,
                 "book_id": book.id,
+                "tier": manifest_meta.get("tier"),
+                "sprint": manifest_meta.get("sprint"),
                 "title_ar": manifest_meta.get("title_ar") or book.title_original,
                 "title_en": manifest_meta.get("title_en"),
                 "author_ah": manifest_meta.get("author_ah"),
@@ -554,6 +638,11 @@ def search_reference_texts(
         "query": q,
         "query_normalised": normalise_arabic_persian(q),
         "source_book_ids": target_sids,
+        "filters": {
+            "tiers": sorted(tier_set) if tier_set else [],
+            "sprints": sorted(sprint_set) if sprint_set else [],
+            "actions": sorted(action_set) if action_set else [],
+        },
         "retrieval_mode": retrieval_mode,
         "count": len(results),
         "results": results,

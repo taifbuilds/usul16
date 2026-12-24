@@ -307,16 +307,21 @@ def audit_claim_cluster(
 def search_reference_texts(
     query: str,
     source_book_ids: list[str] | None = None,
+    tiers: list[str] | None = None,
+    sprints: list[int] | None = None,
+    actions: list[str] | None = None,
     include_mujam: bool = False,
     phrase: bool = False,
     limit: int = 20,
     *,
     db: Session | None = None,
 ) -> dict[str, Any]:
-    """Search staged primary rijal, fihrist, and kalam/usul reference texts via FTS5.
+    """Search staged primary rijal, hadith/ghayba, tafsir/qira'at, and kalam/usul texts via FTS5.
 
-    Returns verbatim Arabic passages with manifest provenance (`eshia_id`,
-    `title_ar`, `author_ah`, `role`, `action`, `digital_warning`,
+    Supports filtering by `source_book_ids`, `tiers` (e.g. ["1A", "1C"]),
+    `sprints` (e.g. [1, 2]), and `actions` (e.g. ["QUARANTINE", "STAGE_ONLY"]).
+    Returns verbatim Arabic passages with full manifest provenance (`tier`,
+    `sprint`, `action`, `graph_partition`, `digital_warning`, `trap`,
     `attribution_status`) and distinct non-collapsed signal markers.
     """
     with readonly_session(db) as session:
@@ -324,6 +329,9 @@ def search_reference_texts(
             session,
             query,
             source_book_ids=source_book_ids,
+            tiers=tiers,
+            sprints=sprints,
+            actions=actions,
             include_mujam=include_mujam,
             phrase=phrase,
             limit=limit,
@@ -397,14 +405,20 @@ def build_mcp_server() -> Any:
     def mcp_search_reference_texts(
         query: str,
         source_book_ids: list[str] | None = None,
+        tiers: list[str] | None = None,
+        sprints: list[int] | None = None,
+        actions: list[str] | None = None,
         include_mujam: bool = False,
         phrase: bool = False,
         limit: int = 20,
     ) -> dict[str, Any]:
-        """Search staged classical rijal, fihrist, and kalam/usul texts (14028, 10241, 12146, 14010, 86758, 86765, 27444, 14005, 14022, 27181, 71470, 15141, 13004; optionally 14036) via FTS5, returning verbatim passages with explicit attribution/digital warnings."""
+        """Search staged classical rijal, hadith/ghayba, tafsir/qira'at, and kalam/usul texts (Sprints 1-2; optionally 14036) via FTS5 with optional tiers/sprints/actions filters, returning verbatim passages with action, graph_partition, digital_warning, and trap metadata."""
         return search_reference_texts(
             query=query,
             source_book_ids=source_book_ids,
+            tiers=tiers,
+            sprints=sprints,
+            actions=actions,
             include_mujam=include_mujam,
             phrase=phrase,
             limit=limit,
