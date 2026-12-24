@@ -28,6 +28,7 @@ from eshia_research.mcp.audit import (
     audit_claim_cluster as _audit_claim_cluster,
     get_hadith_dossier as _get_hadith_dossier,
     get_narrator_dossier as _get_narrator_dossier,
+    search_reference_texts as _search_reference_texts,
 )
 from eshia_research.models import Book, Page
 from eshia_research.search import search_pages
@@ -303,6 +304,32 @@ def audit_claim_cluster(
         )
 
 
+def search_reference_texts(
+    query: str,
+    source_book_ids: list[str] | None = None,
+    include_mujam: bool = False,
+    phrase: bool = False,
+    limit: int = 20,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Search staged primary rijal, fihrist, and kalam/usul reference texts via FTS5.
+
+    Returns verbatim Arabic passages with manifest provenance (`eshia_id`,
+    `title_ar`, `author_ah`, `role`, `action`, `digital_warning`,
+    `attribution_status`) and distinct non-collapsed signal markers.
+    """
+    with readonly_session(db) as session:
+        return _search_reference_texts(
+            session,
+            query,
+            source_book_ids=source_book_ids,
+            include_mujam=include_mujam,
+            phrase=phrase,
+            limit=limit,
+        )
+
+
 def build_mcp_server() -> Any:
     """Create and configure the stdio MCP server with all read-only audit tools."""
     if _MCPServerClass is None:  # pragma: no cover
@@ -364,6 +391,23 @@ def build_mcp_server() -> Any:
             source_book_ids=source_book_ids,
             limit=limit,
             include_uncertain=include_uncertain,
+        )
+
+    @mcp_app.tool(name="search_reference_texts")
+    def mcp_search_reference_texts(
+        query: str,
+        source_book_ids: list[str] | None = None,
+        include_mujam: bool = False,
+        phrase: bool = False,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Search staged classical rijal, fihrist, and kalam/usul texts (14028, 10241, 12146, 14010, 86758, 86765, 27444, 14005, 14022, 27181, 71470, 15141, 13004; optionally 14036) via FTS5, returning verbatim passages with explicit attribution/digital warnings."""
+        return search_reference_texts(
+            query=query,
+            source_book_ids=source_book_ids,
+            include_mujam=include_mujam,
+            phrase=phrase,
+            limit=limit,
         )
 
     @mcp_app.tool(name="search_library")

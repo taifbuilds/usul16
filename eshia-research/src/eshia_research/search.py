@@ -21,6 +21,11 @@ from eshia_research.corpus import (
     HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS,
     public_catalog_filters,
 )
+from eshia_research.fts import (
+    FTS_PAGES_TABLE,
+    fts_table_exists,
+    search_pages_fts,
+)
 from eshia_research.models import (
     Book,
     Hadith,
@@ -159,6 +164,7 @@ _MAX_PER_BOOK = 2
 
 
 def _arabic_rows(db: Session, normalised_query: str, limit: int):
+    use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
     like = f"%{normalised_query}%"
 
     def matching(query):
@@ -185,13 +191,31 @@ def _arabic_rows(db: Session, normalised_query: str, limit: int):
         for source_id in _SEARCH_BOOK_PRIORITY:
             if len(rows) >= limit or source_id in exhausted:
                 continue
-            found = (
-                matching(base.filter(Book.source_book_id == source_id))
-                .order_by(Page.volume_number, Page.page_number)
-                .offset(offsets[source_id])
-                .limit(_MAX_PER_BOOK)
-                .all()
-            )
+            if use_fts:
+                page_ids = search_pages_fts(
+                    db,
+                    normalised_query,
+                    source_book_ids=[source_id],
+                    limit=_MAX_PER_BOOK,
+                    offset=offsets[source_id],
+                    order_by_position=True,
+                )
+                if page_ids:
+                    order_map = {pid: i for i, pid in enumerate(page_ids)}
+                    found = (
+                        base.filter(Page.id.in_(page_ids)).all()
+                    )
+                    found.sort(key=lambda pair: order_map.get(pair[0].id, 999))
+                else:
+                    found = []
+            else:
+                found = (
+                    matching(base.filter(Book.source_book_id == source_id))
+                    .order_by(Page.volume_number, Page.page_number)
+                    .offset(offsets[source_id])
+                    .limit(_MAX_PER_BOOK)
+                    .all()
+                )
             if len(found) < _MAX_PER_BOOK:
                 exhausted.add(source_id)
             offsets[source_id] += len(found)
@@ -201,12 +225,42 @@ def _arabic_rows(db: Session, normalised_query: str, limit: int):
     # published. This is the expensive scan, and a query answered by the
     # collections above never reaches it.
     if len(rows) < limit:
-        rows.extend(
-            matching(base.filter(~Book.source_book_id.in_(_SEARCH_BOOK_PRIORITY)))
-            .order_by(Book.id, Page.volume_number, Page.page_number)
-            .limit(limit - len(rows))
-            .all()
-        )
+        remaining = limit - len(rows)
+        if use_fts:
+            page_ids = search_pages_fts(
+                db,
+                normalised_query,
+                exclude_source_book_ids=list(_SEARCH_BOOK_PRIORITY)
+                + list(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS),
+                limit=remaining * 3,
+                order_by_position=True,
+            )
+            if page_ids:
+                order_map = {pid: i for i, pid in enumerate(page_ids)}
+                extra = base.filter(Page.id.in_(page_ids)).all()
+                extra.sort(key=lambda pair: order_map.get(pair[0].id, 999))
+                rows.extend(extra[:remaining])
+            # Also include title matches on books if FTS still left room
+            if len(rows) < limit:
+                seen_page_ids = {p.id for p, _ in rows}
+                title_hits = (
+                    base.filter(
+                        ~Book.source_book_id.in_(_SEARCH_BOOK_PRIORITY),
+                        Book.title_normalised.ilike(like),
+                        ~Page.id.in_(seen_page_ids) if seen_page_ids else True,
+                    )
+                    .order_by(Book.id, Page.volume_number, Page.page_number)
+                    .limit(limit - len(rows))
+                    .all()
+                )
+                rows.extend(title_hits)
+        else:
+            rows.extend(
+                matching(base.filter(~Book.source_book_id.in_(_SEARCH_BOOK_PRIORITY)))
+                .order_by(Book.id, Page.volume_number, Page.page_number)
+                .limit(remaining)
+                .all()
+            )
     return rows
 
 

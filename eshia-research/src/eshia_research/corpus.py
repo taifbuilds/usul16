@@ -41,6 +41,34 @@ EXTERNAL_RIJAL_SOURCE_BOOK_IDS = (
     "ext-rijal-al-khui",
 )
 
+# Staged primary audit/reference books from docs/corpus/Usul16-Manifest.json
+# (Sprint 1: Tier 1A verbatim rijal/fihrist spine + Tier 1D core kalam/usul).
+# Kept strictly isolated from public catalogue/search/stats surfaces and barred
+# from writing into chain_nodes at ingest.
+SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS = (
+    "14028",  # Rijal al-Najashi
+    "10241",  # Ikhtiyar Ma'rifat al-Rijal (al-Kashshi / al-Tusi)
+    "12146",  # Rijal al-Tusi
+    "14010",  # al-Fihrist (al-Tusi)
+    "86758",  # Rijal al-Barqi (al-Tabaqat)
+    "86765",  # Risalat Abi Ghalib al-Zurari
+    "27444",  # al-Rijal / al-Du'afa' (attributed to Ibn al-Ghadairi)
+    "14005",  # al-Tahrir al-Tawusi
+    "14022",  # Khulasat al-Aqwal (al-'Allama al-Hilli)
+    "27181",  # Rijal Ibn Dawud
+)
+
+SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS = (
+    "71470",  # al-I'tiqadat (al-Saduq)
+    "15141",  # Tashih I'tiqadat al-Imamiyya (al-Mufid)
+    "13004",  # Mukhtasar al-Tadhkira bi-Usul al-Fiqh (al-Mufid / al-Karajaki)
+)
+
+STAGED_AUDIT_SOURCE_BOOK_IDS = (
+    *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    *SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
+)
+
 # Every source id hidden from readers, for whatever reason. The catalogue, the
 # book pages, search and the stat tiles must all agree: a book the catalogue
 # refuses to list should not be reachable by searching for it either.
@@ -48,6 +76,7 @@ HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS = (
     *CATALOG_EXCLUDED_SOURCE_BOOK_IDS,
     *UNPUBLISHED_SOURCE_BOOK_IDS,
     *EXTERNAL_RIJAL_SOURCE_BOOK_IDS,
+    *STAGED_AUDIT_SOURCE_BOOK_IDS,
 )
 
 BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"

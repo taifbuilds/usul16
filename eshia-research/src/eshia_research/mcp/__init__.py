@@ -9,6 +9,7 @@ from eshia_research.mcp.server import (
     get_page,
     search_exact_phrase,
     search_library,
+    search_reference_texts,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "get_page",
     "search_exact_phrase",
     "search_library",
+    "search_reference_texts",
 ]

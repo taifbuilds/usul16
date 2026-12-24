@@ -17,6 +17,18 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from eshia_research.commentary.sources import COMMENTARY_SOURCES
+from eshia_research.corpus import (
+    SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    STAGED_AUDIT_SOURCE_BOOK_IDS,
+)
+from eshia_research.corpus_ingest import load_manifest_records_by_eshia_id
+from eshia_research.fts import (
+    FTS_HADITHS_TABLE,
+    FTS_PAGES_TABLE,
+    fts_table_exists,
+    search_hadiths_fts,
+    search_pages_fts,
+)
 from eshia_research.models import (
     Book,
     BookAuthor,
@@ -72,6 +84,480 @@ _EXTERNAL_RESOLVED_LINK_TYPES = frozenset(
         "external_multi_subject",
     }
 )
+
+# Distinct non-collapsed signal markers scanned verbatim in primary rijal texts.
+# Keeping doctrinal/sectarian labels, transmission evaluations, and book/route
+# statements separate prevents collapsing classical rijal testimony into one
+# reliability boolean.
+_DOCTRINAL_SECTARIAN_MARKERS: tuple[tuple[str, str], ...] = (
+    ("غلو", "ghuluw"),
+    ("غالي", "ghali"),
+    ("غال", "ghalin"),
+    ("خطابية", "khattabiyya"),
+    ("خطابي", "khattabi"),
+    ("واقفي", "waqifi"),
+    ("فطحي", "fathi"),
+    ("زيدي", "zaydi"),
+    ("ناووسي", "nawusi"),
+    ("مفوض", "mufawwid"),
+    ("فاسد المذهب", "fasid_al_madhhab"),
+    ("مرتفع القول", "murtafi_al_qawl"),
+    ("ملعون", "malun"),
+)
+
+_TRANSMISSION_EVALUATION_MARKERS: tuple[tuple[str, str], ...] = (
+    ("ثقة", "thiqa"),
+    ("ضعيف", "daif"),
+    ("مضطرب", "mudtarib"),
+    ("لا يعبأ به", "la_yuba_bihi"),
+    ("لا يلتفت", "la_yultafat"),
+    ("صحيح الحديث", "sahih_al_hadith"),
+    ("ممدوح", "mamduh"),
+    ("مذموم", "madhmum"),
+    ("مجهول", "majhul"),
+    ("كذاب", "kadhdhab"),
+    ("وضاع", "wadda"),
+    ("متهافت", "mutahafit"),
+    ("قيل", "reported_qila"),
+    ("يقال", "reported_yuqal"),
+)
+
+_BOOK_ROUTE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("له كتاب", "has_book"),
+    ("له كتب", "has_books"),
+    ("له أصل", "has_asl"),
+    ("أخبرنا", "route_akhbarana"),
+    ("حدثنا", "route_haddathana"),
+    ("طريق", "route_tariq"),
+    ("استثنى", "route_exception"),
+    ("إلا كتاب", "book_exception"),
+    ("روى عنه", "narrated_from_him"),
+)
+
+_MANIFEST_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _manifest_for_book(book: Book | None) -> dict[str, Any]:
+    """Return authoritative manifest metadata for a book (DB metadata_json first)."""
+    global _MANIFEST_CACHE
+    if book is not None and isinstance(book.metadata_json, dict):
+        embedded = book.metadata_json.get("usul16_manifest")
+        if isinstance(embedded, dict):
+            return embedded
+    if _MANIFEST_CACHE is None:
+        _MANIFEST_CACHE = load_manifest_records_by_eshia_id()
+    if book is not None and book.source_book_id in _MANIFEST_CACHE:
+        return _MANIFEST_CACHE[book.source_book_id]
+    return {}
+
+
+def _attribution_metadata(source_book_id: str, manifest_meta: dict[str, Any]) -> dict[str, Any]:
+    """Explicit attribution & digital-text warnings (never silently flattened)."""
+    role = manifest_meta.get("role")
+    action = manifest_meta.get("action")
+    digital_warning = manifest_meta.get("digital_warning")
+    if source_book_id == "27444":
+        return {
+            "attribution_status": "attributed_excerpt",
+            "disputed_attribution": True,
+            "attribution_warning": (
+                "Attributed to Ibn al-Ghadairi (reconstruction / attributed_excerpt). "
+                "Exclude as direct testimony by default; store alongside competing witnesses."
+            ),
+            "role": role or "Attributed excerpts",
+            "action": action or "REFERENCE",
+            "digital_warning": digital_warning,
+        }
+    if role == "Attributed excerpts":
+        status = "attributed_excerpt"
+    elif role == "Rijāl reports":
+        status = "rijal_reports_selection"
+    elif role == "Bibliography and strata":
+        status = "primary_catalogue_and_strata"
+    else:
+        status = "reference_text"
+    return {
+        "attribution_status": status,
+        "disputed_attribution": False,
+        "attribution_warning": manifest_meta.get("trap"),
+        "role": role,
+        "action": action,
+        "digital_warning": digital_warning,
+    }
+
+
+def _extract_distinct_rijal_signals(text: str) -> dict[str, list[str]]:
+    """Detect distinct doctrinal, transmission, and book/route markers verbatim."""
+    norm = normalise_arabic_persian(text or "")
+    if not norm:
+        return {
+            "doctrinal_sectarian_markers": [],
+            "transmission_evaluation_markers": [],
+            "book_route_markers": [],
+        }
+
+    def _scan(markers: tuple[tuple[str, str], ...]) -> list[str]:
+        found: list[str] = []
+        for ar, tag in markers:
+            if normalise_arabic_persian(ar) in norm:
+                found.append(f"{ar} ({tag})")
+        return found
+
+    return {
+        "doctrinal_sectarian_markers": _scan(_DOCTRINAL_SECTARIAN_MARKERS),
+        "transmission_evaluation_markers": _scan(_TRANSMISSION_EVALUATION_MARKERS),
+        "book_route_markers": _scan(_BOOK_ROUTE_MARKERS),
+    }
+
+
+def _extract_verbatim_window(
+    text_raw: str, query_terms: list[str], *, radius: int = 750
+) -> str:
+    """Return a clean verbatim Arabic window centered on the best matching term."""
+    if not text_raw:
+        return ""
+    if len(text_raw) <= radius * 2:
+        return text_raw
+
+    # Try matching raw or normalised term to locate best offset in text_raw
+    best_idx = -1
+    for term in query_terms:
+        if not term:
+            continue
+        idx = text_raw.find(term)
+        if idx != -1:
+            best_idx = idx
+            break
+    if best_idx == -1:
+        # Approximate position via normalised text ratio
+        norm_full = normalise_arabic_persian(text_raw)
+        for term in query_terms:
+            nt = normalise_arabic_persian(term)
+            if not nt:
+                continue
+            nidx = norm_full.find(nt)
+            if nidx != -1 and len(norm_full) > 0:
+                best_idx = int((nidx / len(norm_full)) * len(text_raw))
+                break
+        if best_idx == -1:
+            # Try individual words from first query term
+            words = [w for w in query_terms[0].split() if len(w) >= 3] if query_terms else []
+            for w in words:
+                nidx = norm_full.find(normalise_arabic_persian(w))
+                if nidx != -1 and len(norm_full) > 0:
+                    best_idx = int((nidx / len(norm_full)) * len(text_raw))
+                    break
+
+    if best_idx == -1:
+        return text_raw[: radius * 2].strip() + "…"
+
+    start = max(0, best_idx - radius // 2)
+    end = min(len(text_raw), best_idx + int(radius * 1.5))
+    # Snap outward/inward to newline boundaries when nearby
+    nl_before = text_raw.rfind("\n", max(0, start - 150), start + 1)
+    if nl_before != -1:
+        start = nl_before + 1
+    nl_after = text_raw.find("\n", end, min(len(text_raw), end + 200))
+    if nl_after != -1:
+        end = nl_after
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text_raw) else ""
+    return f"{prefix}{text_raw[start:end].strip()}{suffix}"
+
+
+def _core_nasab_queries(canonical_name_ar: str) -> list[str]:
+    """Build ordered exact-phrase queries from canonical name down to `<ism> بن <father>`,
+    including leading `الـ` / non-`الـ` variants used by classical rijal dictionaries."""
+    cleaned = " ".join(canonical_name_ar.split()).strip()
+    if not cleaned:
+        return []
+    base_forms: list[str] = [cleaned]
+    tokens = cleaned.split()
+    # e.g. "المفضل بن عمر الجعفي الكوفي" -> also query "المفضل بن عمر"
+    if len(tokens) >= 3 and tokens[1] in ("بن", "ابن"):
+        core = " ".join(tokens[:3])
+        if core not in base_forms:
+            base_forms.append(core)
+    elif len(tokens) >= 4 and tokens[2] in ("بن", "ابن") and tokens[0] in ("أبو", "أبي", "عبد", "أبا"):
+        core = " ".join(tokens[:4])
+        if core not in base_forms:
+            base_forms.append(core)
+
+    queries: list[str] = []
+    for form in base_forms:
+        if form not in queries:
+            queries.append(form)
+        parts = form.split()
+        if parts:
+            first = parts[0]
+            if first.startswith("ال") and len(first) > 3:
+                alt = " ".join([first[2:], *parts[1:]])
+                if alt not in queries:
+                    queries.append(alt)
+            elif not first.startswith("ال") and first not in ("أبو", "أبي", "أبا", "عبد", "ابن"):
+                alt = " ".join([f"ال{first}", *parts[1:]])
+                if alt not in queries:
+                    queries.append(alt)
+    return queries
+
+
+_INDEX_LINE_RE = re.compile(r"^\s*[-–•]\s+.+[:：]\s*(?:ه\s*)?[\[\(]?[٠-٩\d]+")
+_SUBJECT_HEADING_BEFORE_RE = re.compile(
+    r"(?:\[\s*[٠-٩\d]+\s*\]\s*(?:[-–]\s*[٠-٩\d]+\s*[-–]\s*)?|[٠-٩\d]+\s*[-–]\s*|ما\s+روي\s+في\s+|ذكر\s+)$"
+)
+
+
+def _page_entry_priority_score(
+    text_raw: str, query_terms: list[str], rank_idx: int
+) -> tuple[int, int]:
+    """Prefer actual biographical/chapter entries over cross-refs and index pages."""
+    lines = [ln.strip() for ln in (text_raw or "").splitlines() if ln.strip()]
+    index_lines = sum(1 for ln in lines if _INDEX_LINE_RE.match(ln))
+    dash_lines = sum(1 for ln in lines if ln.startswith(("-", "–", "•")))
+    is_index_page = (
+        (index_lines >= 4 and (index_lines / max(len(lines), 1)) >= 0.2)
+        or (dash_lines >= 8 and (dash_lines / max(len(lines), 1)) >= 0.35)
+    )
+
+    norm_terms = [normalise_arabic_persian(t) for t in query_terms if t]
+    heading_hit = False
+    norm_full = normalise_arabic_persian(text_raw or "")
+    for nt in norm_terms:
+        if not nt:
+            continue
+        pos = norm_full.find(nt)
+        while pos != -1:
+            # Collapse whitespace in the immediately preceding 30 chars so multi-line
+            # headings like "[117]-\n2- المفضل بن عمر" match cleanly at the end.
+            window_before = " ".join(norm_full[max(0, pos - 35) : pos].split())
+            if _SUBJECT_HEADING_BEFORE_RE.search(window_before + " "):
+                heading_hit = True
+                break
+            pos = norm_full.find(nt, pos + len(nt))
+        if heading_hit:
+            break
+
+    if is_index_page:
+        tier = 2
+    elif heading_hit:
+        tier = 0
+    else:
+        tier = 1
+    return (tier, rank_idx)
+
+
+def _query_primary_rijal_witnesses(
+    db: Session,
+    canonical_name_ar: str,
+    *,
+    extra_query_names: list[str] | None = None,
+    max_per_book: int = 3,
+    window_radius: int = 750,
+) -> list[dict[str, Any]]:
+    """Retrieve verbatim primary passages from Sprint 1 Tier 1A rijal books via FTS5."""
+    query_terms = _core_nasab_queries(canonical_name_ar)
+    for extra in extra_query_names or []:
+        for q in _core_nasab_queries(extra):
+            if q not in query_terms:
+                query_terms.append(q)
+    if not query_terms:
+        return []
+
+    use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
+    books_by_sid = {
+        b.source_book_id: b
+        for b in db.scalars(
+            select(Book).where(Book.source_book_id.in_(SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS))
+        )
+    }
+    witnesses: list[dict[str, Any]] = []
+    candidate_pool_size = max(max_per_book * 4, 12)
+
+    for sid in SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS:
+        book = books_by_sid.get(sid)
+        if book is None:
+            continue
+        manifest_meta = _manifest_for_book(book)
+        attr = _attribution_metadata(sid, manifest_meta)
+
+        matched_page_ids: list[int] = []
+        matched_term_by_page: dict[int, str] = {}
+
+        for term in query_terms:
+            if use_fts:
+                pids = search_pages_fts(
+                    db,
+                    term,
+                    source_book_ids=[sid],
+                    limit=candidate_pool_size,
+                    phrase=True,
+                )
+            else:
+                norm_t = normalise_arabic_persian(term)
+                pids = [
+                    int(pid)
+                    for (pid,) in db.execute(
+                        select(Page.id)
+                        .where(
+                            Page.book_id == book.id,
+                            Page.text_normalised.ilike(f"%{norm_t}%"),
+                        )
+                        .order_by(Page.volume_number, Page.page_number)
+                        .limit(candidate_pool_size)
+                    )
+                ]
+            for pid in pids:
+                if pid not in matched_page_ids:
+                    matched_page_ids.append(pid)
+                    matched_term_by_page[pid] = term
+            if len(matched_page_ids) >= candidate_pool_size:
+                break
+
+        if not matched_page_ids:
+            continue
+
+        order_map = {pid: idx for idx, pid in enumerate(matched_page_ids)}
+        pages = list(
+            db.scalars(select(Page).where(Page.id.in_(matched_page_ids)))
+        )
+        pages.sort(
+            key=lambda p: _page_entry_priority_score(
+                p.text_raw or "", query_terms, order_map.get(p.id, 999)
+            )
+        )
+
+        for page in pages[:max_per_book]:
+            raw = page.text_raw or ""
+            excerpt = _extract_verbatim_window(raw, query_terms, radius=window_radius)
+            signals = _extract_distinct_rijal_signals(excerpt)
+            witnesses.append(
+                {
+                    "eshia_id": sid,
+                    "book_id": book.id,
+                    "title_ar": manifest_meta.get("title_ar") or book.title_original,
+                    "title_en": manifest_meta.get("title_en"),
+                    "author_ah": manifest_meta.get("author_ah"),
+                    "edition_note": manifest_meta.get("edition_note"),
+                    "graph_partition": manifest_meta.get("graph_partition"),
+                    **attr,
+                    "volume_number": page.volume_number,
+                    "page_number": page.page_number,
+                    "source_url": page.source_url,
+                    "matched_query": matched_term_by_page.get(page.id, query_terms[0]),
+                    "page_char_count": len(raw),
+                    "verbatim_excerpt": excerpt,
+                    "distinct_signals": signals,
+                }
+            )
+
+    return witnesses
+
+
+def search_reference_texts(
+    db: Session,
+    query: str,
+    *,
+    source_book_ids: list[str] | None = None,
+    include_mujam: bool = False,
+    phrase: bool = False,
+    limit: int = 20,
+    window_radius: int = 750,
+) -> dict[str, Any]:
+    """Search staged primary reference texts (Tier 1A/1D, optional Mu'jam) via FTS5.
+
+    Returns verbatim Arabic excerpts with full manifest provenance, explicit
+    digital_warning and attribution_status flags, and non-collapsed signal tags.
+    """
+    q = query.strip()
+    if not q:
+        return {"status": "error", "error": "Query must be non-empty.", "results": []}
+
+    limit = max(1, min(limit, 100))
+    if source_book_ids:
+        target_sids = list(dict.fromkeys(str(s).strip() for s in source_book_ids if str(s).strip()))
+    else:
+        target_sids = list(STAGED_AUDIT_SOURCE_BOOK_IDS)
+        if include_mujam and "14036" not in target_sids:
+            target_sids.append("14036")
+
+    use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
+    if use_fts:
+        page_ids = search_pages_fts(
+            db, q, source_book_ids=target_sids, limit=limit, phrase=phrase
+        )
+        retrieval_mode = "pages_fts5_phrase" if phrase else "pages_fts5"
+    else:
+        norm_q = normalise_arabic_persian(q)
+        page_ids = [
+            int(pid)
+            for (pid,) in db.execute(
+                select(Page.id)
+                .join(Book, Book.id == Page.book_id)
+                .where(
+                    Book.source_book_id.in_(target_sids),
+                    Page.text_normalised.ilike(f"%{norm_q}%"),
+                )
+                .order_by(Book.id, Page.volume_number, Page.page_number)
+                .limit(limit)
+            )
+        ]
+        retrieval_mode = "pages_ilike_fallback"
+
+    if not page_ids:
+        return {
+            "status": "ok",
+            "query": q,
+            "query_normalised": normalise_arabic_persian(q),
+            "source_book_ids": target_sids,
+            "retrieval_mode": retrieval_mode,
+            "count": 0,
+            "results": [],
+        }
+
+    order_map = {pid: idx for idx, pid in enumerate(page_ids)}
+    pages = list(
+        db.scalars(
+            select(Page).options(joinedload(Page.book)).where(Page.id.in_(page_ids))
+        )
+    )
+    pages.sort(key=lambda p: order_map.get(p.id, 999))
+
+    results: list[dict[str, Any]] = []
+    for page in pages:
+        book = page.book
+        sid = book.source_book_id
+        manifest_meta = _manifest_for_book(book)
+        attr = _attribution_metadata(sid, manifest_meta)
+        raw = page.text_raw or ""
+        excerpt = _extract_verbatim_window(raw, [q], radius=window_radius)
+        results.append(
+            {
+                "eshia_id": sid,
+                "book_id": book.id,
+                "title_ar": manifest_meta.get("title_ar") or book.title_original,
+                "title_en": manifest_meta.get("title_en"),
+                "author_ah": manifest_meta.get("author_ah"),
+                "edition_note": manifest_meta.get("edition_note"),
+                "graph_partition": manifest_meta.get("graph_partition"),
+                **attr,
+                "volume_number": page.volume_number,
+                "page_number": page.page_number,
+                "source_url": page.source_url,
+                "page_char_count": len(raw),
+                "verbatim_excerpt": excerpt,
+                "distinct_signals": _extract_distinct_rijal_signals(excerpt),
+            }
+        )
+
+    return {
+        "status": "ok",
+        "query": q,
+        "query_normalised": normalise_arabic_persian(q),
+        "source_book_ids": target_sids,
+        "retrieval_mode": retrieval_mode,
+        "count": len(results),
+        "results": results,
+    }
 
 
 def _cluster_root(person_id: int | None, clusters: dict[int, set[int]]) -> int | None:
@@ -924,16 +1410,16 @@ def get_narrator_dossier(
                         }
                     )
 
-    seen_entry_link_keys: set[tuple[int, str]] = set()
+    seen_entry_ids: set[int] = set()
     for link in entry_links:
-        if link.entry is None:
+        if link.entry is None or link.entry_id in seen_entry_ids:
             continue
-        k = (link.entry_id, link.link_type)
-        if k in seen_entry_link_keys:
-            continue
-        seen_entry_link_keys.add(k)
+        seen_entry_ids.add(link.entry_id)
         _process_entry(link.entry, link.link_type, link.confidence, link.evidence_quote)
     for entry in extra_primary_entries:
+        if entry.id in seen_entry_ids:
+            continue
+        seen_entry_ids.add(entry.id)
         _process_entry(entry, "primary_entry", 100, None)
 
     # Mu'jam occurrences (repaired ledger)
@@ -1013,6 +1499,19 @@ def get_narrator_dossier(
         key=lambda row: (row["source_name"], row["witness_layer"], row["statement_type"])
     )
 
+    extra_names = [
+        p.canonical_name_ar
+        for p in cluster_persons.values()
+        if p.id != target.id and p.canonical_name_ar
+    ]
+    if name and name.strip() and name.strip() != target.canonical_name_ar:
+        extra_names.insert(0, name.strip())
+    primary_rijal_witnesses = _query_primary_rijal_witnesses(
+        db,
+        target.canonical_name_ar,
+        extra_query_names=extra_names,
+    )
+
     return {
         "status": "ok",
         "person": _person_summary(
@@ -1053,6 +1552,7 @@ def get_narrator_dossier(
             }
             for sf in surface_forms
         ],
+        "primary_rijal_witnesses": primary_rijal_witnesses,
         "statements_side_by_side": statements_side_by_side,
         "mujam_entries": mujam_entries,
         "external_rijal_witnesses": {
@@ -1119,28 +1619,56 @@ def _find_hadiths_for_cluster(
         if has_arabic:
             norm_q = normalise_arabic_persian(q)
             if norm_q:
-                mode_parts.append("arabic_hadith_match")
-                stmt = (
-                    select(Hadith)
-                    .join(Book, Book.id == Hadith.book_id)
-                    .options(base_opts)
-                    .where(
-                        Hadith.review_status != _REJECTED_HADITH_STATUS,
-                        or_(
-                            Hadith.matn_normalised.ilike(f"%{norm_q}%"),
-                            Hadith.full_text_normalised.ilike(f"%{norm_q}%"),
-                        ),
+                if fts_table_exists(db, FTS_HADITHS_TABLE):
+                    mode_parts.append("arabic_hadith_fts5")
+                    fts_ids = search_hadiths_fts(
+                        db,
+                        q,
+                        source_book_ids=source_book_ids,
+                        limit=remaining + len(seen_ids),
                     )
-                )
-                if source_book_ids:
-                    stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
-                if seen_ids:
-                    stmt = stmt.where(~Hadith.id.in_(seen_ids))
-                stmt = stmt.order_by(Hadith.book_id, Hadith.sequence_in_book).limit(remaining)
-                for h in db.scalars(stmt):
-                    if h.id not in seen_ids:
-                        seen_ids.add(h.id)
-                        found.append(h)
+                    if fts_ids:
+                        order_map = {hid: idx for idx, hid in enumerate(fts_ids)}
+                        rows = list(
+                            db.scalars(
+                                select(Hadith)
+                                .options(base_opts)
+                                .where(
+                                    Hadith.id.in_(fts_ids),
+                                    Hadith.review_status != _REJECTED_HADITH_STATUS,
+                                )
+                            )
+                        )
+                        rows.sort(key=lambda h: order_map.get(h.id, 999))
+                        for h in rows:
+                            if h.id not in seen_ids:
+                                seen_ids.add(h.id)
+                                found.append(h)
+                            if len(found) >= limit:
+                                break
+                else:
+                    mode_parts.append("arabic_hadith_match")
+                    stmt = (
+                        select(Hadith)
+                        .join(Book, Book.id == Hadith.book_id)
+                        .options(base_opts)
+                        .where(
+                            Hadith.review_status != _REJECTED_HADITH_STATUS,
+                            or_(
+                                Hadith.matn_normalised.ilike(f"%{norm_q}%"),
+                                Hadith.full_text_normalised.ilike(f"%{norm_q}%"),
+                            ),
+                        )
+                    )
+                    if source_book_ids:
+                        stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
+                    if seen_ids:
+                        stmt = stmt.where(~Hadith.id.in_(seen_ids))
+                    stmt = stmt.order_by(Hadith.book_id, Hadith.sequence_in_book).limit(remaining)
+                    for h in db.scalars(stmt):
+                        if h.id not in seen_ids:
+                            seen_ids.add(h.id)
+                            found.append(h)
         else:
             mode_parts.append("english_translation_match")
             stmt = (

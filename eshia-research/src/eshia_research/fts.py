@@ -1,0 +1,352 @@
+"""SQLite FTS5 indexing and query helpers over normalised Arabic text.
+
+Provides three rebuildable virtual tables:
+- `hadiths_fts`: non-rejected hadiths (`isnad_norm`, `matn_norm`, `section_norm`)
+- `commentaries_fts`: all commentary passages (`report_norm`, `commentary_norm`)
+- `pages_fts`: all pages with text (`text_norm`), covering both public works and
+  staged audit/reference books (Sprint 1 Tier 1A/1D, Mu'jam, etc.)
+
+All query helpers gracefully detect whether the FTS5 tables exist so in-memory
+unit tests without FTS5 still work via SQL fallback, while the real research DB
+executes instant indexed `MATCH` queries (including under strictly read-only
+`mode=ro` + `PRAGMA query_only = ON` MCP sessions).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import re
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from eshia_research.normalise import normalise_arabic_persian
+
+FTS_HADITHS_TABLE = "hadiths_fts"
+FTS_COMMENTARIES_TABLE = "commentaries_fts"
+FTS_PAGES_TABLE = "pages_fts"
+ALL_FTS_TABLES = (FTS_HADITHS_TABLE, FTS_COMMENTARIES_TABLE, FTS_PAGES_TABLE)
+
+_TOKEN_RE = re.compile(r"[\w\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+", re.UNICODE)
+_REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
+
+
+@dataclass
+class FtsBuildStats:
+    hadiths_indexed: int = 0
+    commentaries_indexed: int = 0
+    pages_indexed: int = 0
+
+
+def is_sqlite(db: Session) -> bool:
+    bind = db.get_bind()
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
+def fts_table_exists(db: Session, table_name: str) -> bool:
+    if not is_sqlite(db):
+        return False
+    row = db.execute(
+        text(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name LIMIT 1"
+        ),
+        {"name": table_name},
+    ).first()
+    return row is not None
+
+
+def tokenize_fts_query(raw_query: str) -> list[str]:
+    norm = normalise_arabic_persian(raw_query.strip())
+    if not norm:
+        return []
+    return [tok for tok in _TOKEN_RE.findall(norm) if tok]
+
+
+def build_fts_match_expression(
+    raw_query: str,
+    *,
+    phrase: bool = False,
+    column: str | None = None,
+) -> str:
+    """Turn raw Arabic/mixed text into a safe SQLite FTS5 MATCH expression."""
+    tokens = tokenize_fts_query(raw_query)
+    if not tokens:
+        return ""
+    safe_tokens = [tok.replace('"', "") for tok in tokens if tok.replace('"', "")]
+    if not safe_tokens:
+        return ""
+    if phrase or len(safe_tokens) == 1:
+        expr = f'"{" ".join(safe_tokens)}"'
+    else:
+        expr = " AND ".join(f'"{tok}"' for tok in safe_tokens)
+    return f"{column} : ({expr})" if column else expr
+
+
+def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
+    db.execute(text(f"DROP TABLE IF EXISTS {FTS_HADITHS_TABLE}"))
+    db.execute(
+        text(
+            f"""
+            CREATE VIRTUAL TABLE {FTS_HADITHS_TABLE} USING fts5(
+                hadith_id UNINDEXED,
+                public_id UNINDEXED,
+                source_book_id UNINDEXED,
+                isnad_norm,
+                matn_norm,
+                section_norm,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+    )
+    db.execute(
+        text(
+            f"""
+            INSERT INTO {FTS_HADITHS_TABLE} (
+                hadith_id, public_id, source_book_id, isnad_norm, matn_norm, section_norm
+            )
+            SELECT
+                h.id,
+                h.public_id,
+                b.source_book_id,
+                COALESCE(h.isnad_normalised, ''),
+                COALESCE(h.matn_normalised, h.full_text_normalised, ''),
+                COALESCE(h.section_title, '')
+            FROM hadiths h
+            JOIN books b ON b.id = h.book_id
+            WHERE COALESCE(h.review_status, '') != :rejected
+            """
+        ),
+        {"rejected": _REJECTED_HADITH_STATUS},
+    )
+    count = int(
+        db.execute(text(f"SELECT count(*) FROM {FTS_HADITHS_TABLE}")).scalar() or 0
+    )
+    _ = batch_size
+    return count
+
+
+def _recreate_commentaries_fts(db: Session) -> int:
+    db.execute(text(f"DROP TABLE IF EXISTS {FTS_COMMENTARIES_TABLE}"))
+    db.execute(
+        text(
+            f"""
+            CREATE VIRTUAL TABLE {FTS_COMMENTARIES_TABLE} USING fts5(
+                commentary_id UNINDEXED,
+                hadith_id UNINDEXED,
+                source_key UNINDEXED,
+                match_status UNINDEXED,
+                report_norm,
+                commentary_norm,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+    )
+    db.execute(
+        text(
+            f"""
+            INSERT INTO {FTS_COMMENTARIES_TABLE} (
+                commentary_id, hadith_id, source_key, match_status, report_norm, commentary_norm
+            )
+            SELECT
+                c.id,
+                COALESCE(c.hadith_id, 0),
+                c.source_key,
+                c.match_status,
+                COALESCE(c.report_normalised, ''),
+                COALESCE(c.commentary_normalised, '')
+            FROM hadith_commentaries c
+            """
+        )
+    )
+    return int(
+        db.execute(text(f"SELECT count(*) FROM {FTS_COMMENTARIES_TABLE}")).scalar() or 0
+    )
+
+
+def _recreate_pages_fts(db: Session) -> int:
+    db.execute(text(f"DROP TABLE IF EXISTS {FTS_PAGES_TABLE}"))
+    db.execute(
+        text(
+            f"""
+            CREATE VIRTUAL TABLE {FTS_PAGES_TABLE} USING fts5(
+                page_id UNINDEXED,
+                book_id UNINDEXED,
+                source_book_id UNINDEXED,
+                volume_number UNINDEXED,
+                page_number UNINDEXED,
+                text_norm,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+    )
+    db.execute(
+        text(
+            f"""
+            INSERT INTO {FTS_PAGES_TABLE} (
+                page_id, book_id, source_book_id, volume_number, page_number, text_norm
+            )
+            SELECT
+                p.id,
+                p.book_id,
+                b.source_book_id,
+                COALESCE(p.volume_number, 0),
+                p.page_number,
+                p.text_normalised
+            FROM pages p
+            JOIN books b ON b.id = p.book_id
+            WHERE p.text_normalised IS NOT NULL AND length(trim(p.text_normalised)) > 0
+            """
+        )
+    )
+    return int(db.execute(text(f"SELECT count(*) FROM {FTS_PAGES_TABLE}")).scalar() or 0)
+
+
+def rebuild_fts_indexes(
+    db: Session,
+    *,
+    tables: Sequence[str] = ALL_FTS_TABLES,
+    commit: bool = True,
+) -> FtsBuildStats:
+    """Drop and rebuild the selected normalised-Arabic SQLite FTS5 tables."""
+    if not is_sqlite(db):
+        raise RuntimeError("FTS5 indexing is only supported on SQLite databases.")
+
+    stats = FtsBuildStats()
+    wanted = set(tables)
+    if FTS_HADITHS_TABLE in wanted:
+        stats.hadiths_indexed = _recreate_hadiths_fts(db)
+    if FTS_COMMENTARIES_TABLE in wanted:
+        stats.commentaries_indexed = _recreate_commentaries_fts(db)
+    if FTS_PAGES_TABLE in wanted:
+        stats.pages_indexed = _recreate_pages_fts(db)
+
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return stats
+
+
+def search_hadiths_fts(
+    db: Session,
+    query: str,
+    *,
+    source_book_ids: Sequence[str] | None = None,
+    limit: int = 25,
+    phrase: bool = False,
+) -> list[int]:
+    """Return `hadith_id`s ranked by BM25 from `hadiths_fts`."""
+    expr = build_fts_match_expression(query, phrase=phrase)
+    if not expr or not fts_table_exists(db, FTS_HADITHS_TABLE):
+        return []
+
+    params: dict[str, object] = {"match_expr": expr, "limit": max(1, limit)}
+    where_parts = [f"{FTS_HADITHS_TABLE} MATCH :match_expr"]
+    if source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(source_book_ids):
+            key = f"sb_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id IN ({', '.join(placeholders)})")
+
+    sql = (
+        f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} "
+        f"WHERE {' AND '.join(where_parts)} "
+        f"ORDER BY bm25({FTS_HADITHS_TABLE}, 1.0, 2.0, 0.5) "
+        f"LIMIT :limit"
+    )
+    rows = db.execute(text(sql), params).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def search_pages_fts(
+    db: Session,
+    query: str,
+    *,
+    source_book_ids: Sequence[str] | None = None,
+    exclude_source_book_ids: Sequence[str] | None = None,
+    limit: int = 20,
+    offset: int = 0,
+    phrase: bool = False,
+    order_by_position: bool = False,
+) -> list[int]:
+    """Return `page_id`s matching `query` from `pages_fts`."""
+    expr = build_fts_match_expression(query, phrase=phrase)
+    if not expr or not fts_table_exists(db, FTS_PAGES_TABLE):
+        return []
+
+    params: dict[str, object] = {
+        "match_expr": expr,
+        "limit": max(1, limit),
+        "offset": max(0, offset),
+    }
+    where_parts = [f"{FTS_PAGES_TABLE} MATCH :match_expr"]
+    if source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(source_book_ids):
+            key = f"in_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id IN ({', '.join(placeholders)})")
+    if exclude_source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(exclude_source_book_ids):
+            key = f"ex_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id NOT IN ({', '.join(placeholders)})")
+
+    order_clause = (
+        "ORDER BY book_id, volume_number, page_number"
+        if order_by_position
+        else f"ORDER BY bm25({FTS_PAGES_TABLE}), book_id, volume_number, page_number"
+    )
+    sql = (
+        f"SELECT page_id FROM {FTS_PAGES_TABLE} "
+        f"WHERE {' AND '.join(where_parts)} "
+        f"{order_clause} "
+        f"LIMIT :limit OFFSET :offset"
+    )
+    rows = db.execute(text(sql), params).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def search_commentaries_fts(
+    db: Session,
+    query: str,
+    *,
+    source_keys: Sequence[str] | None = None,
+    matched_only: bool = True,
+    limit: int = 20,
+    phrase: bool = False,
+) -> list[int]:
+    """Return `commentary_id`s ranked by BM25 from `commentaries_fts`."""
+    expr = build_fts_match_expression(query, phrase=phrase)
+    if not expr or not fts_table_exists(db, FTS_COMMENTARIES_TABLE):
+        return []
+
+    params: dict[str, object] = {"match_expr": expr, "limit": max(1, limit)}
+    where_parts = [f"{FTS_COMMENTARIES_TABLE} MATCH :match_expr"]
+    if matched_only:
+        where_parts.append("match_status = 'matched'")
+    if source_keys:
+        placeholders = []
+        for idx, sk in enumerate(source_keys):
+            key = f"sk_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sk
+        where_parts.append(f"source_key IN ({', '.join(placeholders)})")
+
+    sql = (
+        f"SELECT commentary_id FROM {FTS_COMMENTARIES_TABLE} "
+        f"WHERE {' AND '.join(where_parts)} "
+        f"ORDER BY bm25({FTS_COMMENTARIES_TABLE}) "
+        f"LIMIT :limit"
+    )
+    rows = db.execute(text(sql), params).fetchall()
+    return [int(r[0]) for r in rows]

@@ -172,6 +172,14 @@ clear. Verification: 585 backend tests and the Next.js 16.2.9 production build. 
 `BF11C0CC9C0BD41EFCAD490E09DD726460843821D22F8CCC26995F5D733ACF72`.
 The rebuilt research DB remains local; production data has not been replaced.
 
+**Audit Engine v1 — FTS5 + Sprint 1 Tier 1A/1D Staging (complete, 2026-12-24).**
+- **Pre-write backup:** `eshia-research/eshia_research.before-audit-engine-fts5-sprint1.20261224.db` (6,671,761,408 bytes).
+- **FTS5 indexes built (122.0s):** `hadiths_fts` = 90,366 rows; `commentaries_fts` = 18,637 rows; `pages_fts` = 120,539 rows (`tokenize='unicode61 remove_diacritics 2'` over normalised Arabic text). Wired into `search.py`, `audit_claim_cluster`, `get_narrator_dossier`, and `search_reference_texts` while keeping `mcp/server.py` strictly read-only (`mode=ro` + `PRAGMA query_only = ON`).
+- **Sprint 1 verbatim staging (13 books from `docs/corpus/Usul16-Manifest.json`, 0 errors, 0 redirect rejections, +2,400 new pages -> `pages` 119,133 → 121,533):**
+  - Tier 1A: `14028` (491p), `10241` (units `[0, 1, 2]`, 997p including 36 unit-0 pages), `12146` (597p), `14010` (345p), `86758` (68p), `86765` (356p, manifest metadata overrides unsafe host byline), `27444` (207p, flagged `attributed_excerpt` / disputed attribution), `14005` (679p), `14022` (494p), `27181` (317p, 2 image-only, flagged `digital_warning: uncorrected`).
+  - Tier 1D: `71470` (128p), `15141` (159p), `13004` (21p, pages 25–45).
+- **Strict isolation & invariants verified:** All 13 books added to `HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS` (excluded from `public_catalog_filters()` and public `/search`). `PRAGMA quick_check = ok`. Zero writes to graph/resolution tables (`hadiths=90,407`, `chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=605,900`, `persons=16,991` — byte-identical to pre-write backup). Both live read-only MCP acceptance checks (`المفضل بن عمر` and `الصفار` / `بصائر الدرجات`) pass; 596 backend tests pass. Local research DB only; production data unchanged.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)

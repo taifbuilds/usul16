@@ -2764,5 +2764,67 @@ def import_chain_delta_cmd(
 
 
 
+@app.command("rebuild-fts")
+def rebuild_fts_cmd(
+    tables: list[str] = typer.Option(
+        [],
+        "--table",
+        help="Optional subset of FTS5 tables: hadiths_fts, commentaries_fts, pages_fts.",
+    ),
+) -> None:
+    """Drop and rebuild normalised-Arabic SQLite FTS5 indexes."""
+    from eshia_research.fts import ALL_FTS_TABLES, rebuild_fts_indexes
+
+    db = SessionLocal()
+    try:
+        stats = rebuild_fts_indexes(
+            db, tables=tuple(tables) if tables else ALL_FTS_TABLES, commit=True
+        )
+    finally:
+        db.close()
+    typer.echo(
+        "Rebuilt SQLite FTS5 indexes: "
+        f"hadiths_fts={stats.hadiths_indexed:,}, "
+        f"commentaries_fts={stats.commentaries_indexed:,}, "
+        f"pages_fts={stats.pages_indexed:,}."
+    )
+
+
+@app.command("stage-manifest-sprint")
+def stage_manifest_sprint_cmd(
+    sprint: int = typer.Option(1, "--sprint", help="Manifest sprint number to stage."),
+    eshia_ids: list[str] = typer.Option(
+        [], "--eshia-id", help="Optional subset of eShia IDs within the sprint."
+    ),
+    manifest_path: str | None = typer.Option(None, "--manifest-path"),
+    delay_seconds: float = typer.Option(0.25, "--delay"),
+    concurrency: int = typer.Option(3, "--concurrency"),
+    refetch_existing: bool = typer.Option(False, "--refetch-existing"),
+) -> None:
+    """Stage verbatim pages for a Usul16 manifest sprint (no chain_nodes writes)."""
+    from eshia_research.corpus_ingest import stage_sprint
+
+    db = SessionLocal()
+    try:
+        reports = stage_sprint(
+            db,
+            sprint=sprint,
+            eshia_ids=eshia_ids or None,
+            manifest_path=manifest_path,
+            delay_seconds=delay_seconds,
+            concurrency=concurrency,
+            refetch_existing=refetch_existing,
+        )
+    finally:
+        db.close()
+    for rep in reports:
+        typer.echo(
+            f"{rep.eshia_id} ({rep.title_ar}): units={rep.units_discovered} "
+            f"existing={rep.pages_existing} fetched={rep.pages_fetched} "
+            f"updated={rep.pages_updated} redir_rejected={rep.redirect_rejections} "
+            f"errors={len(rep.errors)}"
+        )
+
+
 if __name__ == "__main__":
     app()
