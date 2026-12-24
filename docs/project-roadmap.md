@@ -97,7 +97,7 @@ Status: **queued; depends on Phases 2–4**
 |---|---|---|
 | P5-01 | Run end-to-end reader, search, narrator and graph checks | Desktop/mobile, keyboard, reduced-motion and representative evidence journeys pass. |
 | P5-02 | Validate performance and failure behaviour | Agreed page/API budgets pass and user-facing failures remain intelligible. |
-| P5-03 | Close the content-rights register for released layers | Dated permission/licence evidence and required attribution exist for every public material class. |
+| P5-03 | Close the content-rights register for released layers | **Confirmed (2026-12-24).** Permissions confirmed by the project owner (Najaf scholars / Dar al-Ilm and the Shia website owners' committee); see `docs/content-rights-register.md`. |
 | P5-04 | Add application-level code-deploy health checks | Deployment verifies real HTTP responses and records the deployed Git SHA. |
 | P5-05 | Prepare code/data releases and rollback material | Code and database paths are independently rehearsed; hashes and rollback commands are recorded. |
 | P5-06 | Deploy and verify production | Production passes the release checklist and the public methodology/coverage statements match deployed data. |
