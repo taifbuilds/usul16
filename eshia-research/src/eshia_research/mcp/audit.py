@@ -1,0 +1,1619 @@
+"""Read-only scholarly audit queries over the local eShia research database.
+
+Every function here takes an explicit SQLAlchemy `Session` (read-only in
+production MCP usage, or an in-memory session in tests) and returns plain,
+JSON-serialisable dicts with verbatim source citations and explicit epistemic
+uncertainty. Nothing here mutates the database, overwrites printed isnads, or
+hides ambiguity behind a forced guess.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import re
+from typing import Any
+
+from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
+
+from eshia_research.commentary.sources import COMMENTARY_SOURCES
+from eshia_research.models import (
+    Book,
+    BookAuthor,
+    Chain,
+    ChainNode,
+    Hadith,
+    HadithCommentary,
+    HadithGrading,
+    HadithSplitReview,
+    HadithTopicAssignment,
+    HadithTranslation,
+    MashyakhaExpansion,
+    MashyakhaPath,
+    MentionResolution,
+    NarratorAlias,
+    Page,
+    Person,
+    PersonEntryLink,
+    PersonGeneration,
+    PersonRelation,
+    PersonSurfaceForm,
+    RijalEntry,
+    RijalOccurrence,
+    RijalStatement,
+    Topic,
+)
+from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.rijal.effective_resolution import (
+    ADMIN_REVIEWER,
+    apply_admin_decision,
+    load_admin_decisions,
+)
+from eshia_research.rijal.identity_links import same_person_clusters
+from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
+from eshia_research.translation.publication import (
+    PUBLIC_TRANSLATION_VERSIONS,
+    is_public_english_translation,
+    public_english_translation_candidate_filters,
+)
+
+_REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
+_ANCHOR_GEN_METHODS = frozenset({"imam_fixed", "ashab_anchor", "anchor_and_propagated"})
+_MASHYAKHA_STATUS_ORDER = {"approved": 0, "proposed": 1, "needs_review": 2, "rejected": 3}
+_EXTERNAL_RESOLVED_LINK_TYPES = frozenset(
+    {
+        "external_exact_subject",
+        "external_full_form_subject",
+        "external_name_variant_subject",
+        "external_source_number_subject",
+        "external_text_witness_subject",
+        "external_created_subject",
+        "external_multi_subject",
+    }
+)
+
+
+def _cluster_root(person_id: int | None, clusters: dict[int, set[int]]) -> int | None:
+    if person_id is None:
+        return None
+    members = clusters.get(person_id)
+    return min(members) if members else person_id
+
+
+def _generation_dict(gen: PersonGeneration | None) -> dict[str, Any] | None:
+    if gen is None:
+        return None
+    return {
+        "gen_lo": gen.gen_lo,
+        "gen_hi": gen.gen_hi,
+        "gen_point": gen.gen_point,
+        "method": gen.method,
+        "anchor_derived": gen.method in _ANCHOR_GEN_METHODS,
+        "evidence_summary": gen.evidence_summary,
+        "evidence_json": gen.evidence_json,
+        "resolver_version": gen.resolver_version,
+    }
+
+
+def _make_snippet(text: str | None, query: str | None = None, radius: int = 120) -> str:
+    if not text:
+        return ""
+    compact = " ".join(text.split())
+    if not query:
+        return compact[: radius * 2]
+    idx = compact.casefold().find(query.casefold())
+    if idx == -1:
+        norm_text = normalise_arabic_persian(compact)
+        norm_q = normalise_arabic_persian(query)
+        if norm_q and norm_q in norm_text:
+            return compact[: radius * 2]
+        return compact[: radius * 2]
+    start = max(0, idx - radius)
+    end = min(len(compact), idx + len(query) + radius)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(compact) else ""
+    return f"{prefix}{compact[start:end].strip()}{suffix}"
+
+
+def _person_summary(
+    person: Person | None,
+    *,
+    gen: PersonGeneration | None = None,
+    cluster_root_id: int | None = None,
+) -> dict[str, Any] | None:
+    if person is None:
+        return None
+    return {
+        "person_id": person.id,
+        "cluster_root_person_id": cluster_root_id if cluster_root_id is not None else person.id,
+        "canonical_name_ar": person.canonical_name_ar,
+        "kind": person.kind,
+        "origin": person.origin,
+        "kunya": person.kunya,
+        "laqab": person.laqab,
+        "nisba": person.nisba,
+        "death_year_note": person.death_year_note,
+        "primary_entry_id": person.primary_entry_id,
+        "generation": _generation_dict(gen),
+    }
+
+
+def _load_person_metadata(
+    db: Session, person_ids: set[int]
+) -> tuple[dict[int, Person], dict[int, PersonGeneration], dict[int, set[int]]]:
+    if not person_ids:
+        return {}, {}, {}
+    clusters = same_person_clusters(db, person_ids)
+    expanded_ids = set(person_ids)
+    for members in clusters.values():
+        expanded_ids.update(members)
+
+    persons = {
+        p.id: p
+        for p in db.scalars(select(Person).where(Person.id.in_(expanded_ids)))
+    }
+    generations = {
+        g.person_id: g
+        for g in db.scalars(
+            select(PersonGeneration).where(PersonGeneration.person_id.in_(expanded_ids))
+        )
+    }
+    return persons, generations, clusters
+
+
+def get_hadith_dossier(
+    db: Session,
+    public_id: str,
+    *,
+    include_unmatched_commentaries: bool = False,
+    resolver_version: str = PERSON_RESOLVER_VERSION,
+) -> dict[str, Any] | None:
+    """Return the complete source-verifiable dossier for one hadith.
+
+    Includes raw/effective isnad & matn, split review state, parsed chain nodes,
+    all ranked Person resolutions with dalil and admin overlay, all source-linked
+    Mashyakha proposals (proposed + needs_review), gradings, topics, translations,
+    and aligned commentaries (Mir'at al-'Uqul, Sharh al-Mazandarani, etc.).
+    """
+    public_id_clean = public_id.strip()
+    hadith = db.scalar(
+        select(Hadith)
+        .options(
+            joinedload(Hadith.book)
+            .selectinload(Book.author_links)
+            .joinedload(BookAuthor.author)
+        )
+        .where(Hadith.public_id == public_id_clean)
+    )
+    if hadith is None:
+        return None
+
+    split_review = db.scalar(
+        select(HadithSplitReview).where(HadithSplitReview.hadith_id == hadith.id)
+    )
+    use_approved = (
+        split_review is not None
+        and split_review.review_status == "approved"
+        and split_review.approved_matn_raw is not None
+    )
+    effective_isnad = (
+        split_review.approved_isnad_raw if use_approved else hadith.isnad_raw
+    )
+    effective_matn = (
+        split_review.approved_matn_raw if use_approved else hadith.matn_raw
+    )
+
+    # Chains & nodes
+    chains = list(
+        db.scalars(
+            select(Chain)
+            .options(selectinload(Chain.nodes))
+            .where(Chain.hadith_id == hadith.id)
+            .order_by(Chain.chain_number)
+        )
+    )
+    chain_ids = [c.id for c in chains]
+    node_ids = [n.id for c in chains for n in c.nodes]
+
+    # Ranked person resolutions + authoritative admin overlay
+    resolutions_by_node: dict[int, list[MentionResolution]] = defaultdict(list)
+    if node_ids:
+        res_rows = list(
+            db.scalars(
+                select(MentionResolution)
+                .where(
+                    MentionResolution.chain_node_id.in_(node_ids),
+                    MentionResolution.resolver_version == resolver_version,
+                )
+                .order_by(MentionResolution.chain_node_id, MentionResolution.rank)
+            )
+        )
+        for row in res_rows:
+            resolutions_by_node[row.chain_node_id].append(row)
+
+    admin_decisions = (
+        load_admin_decisions(
+            db,
+            resolver_version=resolver_version,
+            chain_node_ids=node_ids,
+            reviewer=ADMIN_REVIEWER,
+        )
+        if node_ids
+        else {}
+    )
+
+    person_ids: set[int] = set()
+    for node_rows in resolutions_by_node.values():
+        for r in node_rows:
+            if r.person_id is not None:
+                person_ids.add(r.person_id)
+    for dec in admin_decisions.values():
+        if dec.selected_person_id is not None:
+            person_ids.add(dec.selected_person_id)
+
+    persons, generations, clusters = _load_person_metadata(db, person_ids)
+
+    # Mashyakha proposals per chain (surfacing the 33,529 source-linked proposals)
+    mashyakha_by_chain: dict[int, list[MashyakhaExpansion]] = defaultdict(list)
+    if chain_ids:
+        expansions = list(
+            db.scalars(
+                select(MashyakhaExpansion)
+                .options(joinedload(MashyakhaExpansion.mashyakha_path))
+                .where(MashyakhaExpansion.chain_id.in_(chain_ids))
+            )
+        )
+        for exp in expansions:
+            mashyakha_by_chain[exp.chain_id].append(exp)
+        for exps in mashyakha_by_chain.values():
+            exps.sort(
+                key=lambda e: (
+                    _MASHYAKHA_STATUS_ORDER.get(e.review_status, 9),
+                    e.match_method,
+                    e.id,
+                )
+            )
+
+    chain_payloads: list[dict[str, Any]] = []
+    for chain in chains:
+        nodes_payload: list[dict[str, Any]] = []
+        for node in sorted(chain.nodes, key=lambda n: n.position):
+            ranked = resolutions_by_node.get(node.id, [])
+            top = ranked[0] if ranked else None
+            dec = admin_decisions.get(node.id)
+            eff = apply_admin_decision(
+                top.status if top else None,
+                top.person_id if top else None,
+                dec,
+            )
+            eff_person = persons.get(eff.person_id) if eff.person_id is not None else None
+            eff_root = _cluster_root(eff.person_id, clusters)
+
+            ranked_payload = []
+            for r in ranked:
+                p = persons.get(r.person_id) if r.person_id is not None else None
+                ranked_payload.append(
+                    {
+                        "rank": r.rank,
+                        "status": r.status,
+                        "method": r.method,
+                        "person": _person_summary(
+                            p,
+                            gen=generations.get(r.person_id) if r.person_id else None,
+                            cluster_root_id=_cluster_root(r.person_id, clusters),
+                        ),
+                        "dalil": r.evidence_summary,
+                        "evidence_json": r.evidence_json,
+                    }
+                )
+
+            nodes_payload.append(
+                {
+                    "chain_node_id": node.id,
+                    "position": node.position,
+                    "raw_token": node.raw_token,
+                    "token_normalised": node.token_normalised,
+                    "transmission_phrase": node.transmission_phrase,
+                    "node_type": node.node_type,
+                    "relation_kind": node.relation_kind,
+                    "legacy_canonical_narrator_id": node.canonical_narrator_id,
+                    "legacy_resolution_method": node.resolution_method,
+                    "effective_resolution": {
+                        "status": eff.status,
+                        "source": eff.source,
+                        "confident": eff.confident,
+                        "person": _person_summary(
+                            eff_person,
+                            gen=generations.get(eff.person_id) if eff.person_id else None,
+                            cluster_root_id=eff_root,
+                        ),
+                        "admin_decision": (
+                            {
+                                "decision_type": dec.decision_type,
+                                "confidence_tier": dec.confidence_tier,
+                                "reviewer": dec.reviewer,
+                                "summary": dec.decision_summary,
+                                "evidence_json": dec.evidence_json,
+                            }
+                            if dec is not None
+                            else None
+                        ),
+                    },
+                    "ranked_resolutions": ranked_payload,
+                }
+            )
+
+        proposals_payload = []
+        for exp in mashyakha_by_chain.get(chain.id, []):
+            mp: MashyakhaPath = exp.mashyakha_path
+            proposals_payload.append(
+                {
+                    "expansion_id": exp.id,
+                    "review_status": exp.review_status,
+                    "match_method": exp.match_method,
+                    "match_evidence_json": exp.match_evidence_json,
+                    "path": {
+                        "mashyakha_path_id": mp.id,
+                        "source_book_id": mp.source_book_id,
+                        "source_key": mp.source_key,
+                        "source_chapter": mp.source_chapter,
+                        "source_hadith_number": mp.source_hadith_number,
+                        "source_url": mp.source_url,
+                        "target_raw": mp.target_raw,
+                        "target_forms_json": mp.target_forms_json,
+                        "source_text_ar": mp.source_text_ar,
+                        "source_text_en": mp.source_text_en,
+                        "parsed_path_json": mp.parsed_path_json,
+                        "parser_version": mp.parser_version,
+                        "review_status": mp.review_status,
+                        "notes": mp.notes,
+                    },
+                }
+            )
+
+        chain_payloads.append(
+            {
+                "chain_id": chain.id,
+                "chain_number": chain.chain_number,
+                "raw_isnad": chain.raw_isnad,
+                "parser_version": chain.parser_version,
+                "node_count": chain.node_count,
+                "flags": [f for f in (chain.flags or "").split(",") if f],
+                "review_status": chain.review_status,
+                "nodes": nodes_payload,
+                "mashyakha_proposals": proposals_payload,
+                "mashyakha_summary": {
+                    "total": len(proposals_payload),
+                    "proposed_or_approved": sum(
+                        1
+                        for p in proposals_payload
+                        if p["review_status"] in ("proposed", "approved")
+                    ),
+                    "needs_review": sum(
+                        1 for p in proposals_payload if p["review_status"] == "needs_review"
+                    ),
+                },
+            }
+        )
+
+    # Gradings
+    gradings = list(
+        db.scalars(
+            select(HadithGrading)
+            .where(HadithGrading.hadith_id == hadith.id)
+            .order_by(HadithGrading.display_order, HadithGrading.id)
+        )
+    )
+
+    # Commentaries (Mir'at al-'Uqul, Sharh al-Mazandarani, etc.)
+    comm_stmt = (
+        select(HadithCommentary)
+        .options(joinedload(HadithCommentary.commentary_book))
+        .where(HadithCommentary.hadith_id == hadith.id)
+        .order_by(HadithCommentary.source_key, HadithCommentary.source_sequence)
+    )
+    if not include_unmatched_commentaries:
+        comm_stmt = comm_stmt.where(HadithCommentary.match_status == "matched")
+    commentaries = list(db.scalars(comm_stmt))
+
+    # Translations
+    translations = list(
+        db.scalars(
+            select(HadithTranslation)
+            .where(HadithTranslation.hadith_id == hadith.id)
+            .order_by(HadithTranslation.language, HadithTranslation.id)
+        )
+    )
+
+    # Topics
+    topic_rows = list(
+        db.execute(
+            select(HadithTopicAssignment, Topic)
+            .join(Topic, Topic.id == HadithTopicAssignment.topic_id)
+            .where(HadithTopicAssignment.hadith_id == hadith.id)
+            .order_by(HadithTopicAssignment.relevance.desc(), Topic.id)
+        ).all()
+    )
+
+    return {
+        "hadith": {
+            "id": hadith.id,
+            "public_id": hadith.public_id,
+            "book_id": hadith.book_id,
+            "source_book_id": hadith.book.source_book_id,
+            "book_title_ar": hadith.book.title_original,
+            "authors": [a.name_original for a in hadith.book.authors],
+            "sequence_in_book": hadith.sequence_in_book,
+            "printed_number": hadith.printed_number,
+            "volume_start": hadith.volume_start,
+            "volume_end": hadith.volume_end,
+            "page_start": hadith.page_start,
+            "page_end": hadith.page_end,
+            "section_title": hadith.section_title,
+            "source_url": hadith.source_url,
+            "extraction_method": hadith.extraction_method,
+            "extraction_confidence": hadith.extraction_confidence,
+            "review_status": hadith.review_status,
+            "footnotes": hadith.footnotes_json or [],
+        },
+        "text": {
+            "full_text_raw": hadith.full_text_raw,
+            "isnad_raw": hadith.isnad_raw,
+            "matn_raw": hadith.matn_raw,
+            "effective_isnad_raw": effective_isnad,
+            "effective_matn_raw": effective_matn,
+            "split_review": (
+                {
+                    "review_status": split_review.review_status,
+                    "approved_isnad_raw": split_review.approved_isnad_raw,
+                    "approved_matn_raw": split_review.approved_matn_raw,
+                    "reviewer": split_review.reviewer,
+                    "notes": split_review.notes,
+                    "split_version": split_review.split_version,
+                }
+                if split_review is not None
+                else None
+            ),
+        },
+        "chains": chain_payloads,
+        "gradings": [
+            {
+                "grader_key": g.grader_key,
+                "author_name_en": g.author_name_en,
+                "grade_ar": g.grade_ar,
+                "grade_en": g.grade_en,
+                "reference_en": g.reference_en,
+                "source": g.source,
+            }
+            for g in gradings
+        ],
+        "commentaries": [
+            {
+                "id": c.id,
+                "source_key": c.source_key,
+                "source_label_ar": (
+                    COMMENTARY_SOURCES[c.source_key].disclosure_label_ar
+                    if c.source_key in COMMENTARY_SOURCES
+                    else (c.commentary_book.title_original if c.commentary_book else c.source_key)
+                ),
+                "book_title_ar": c.commentary_book.title_original if c.commentary_book else None,
+                "printed_label": c.source_label,
+                "section_title": c.section_title,
+                "volume_start": c.volume_start,
+                "page_start": c.page_start,
+                "volume_end": c.volume_end,
+                "page_end": c.page_end,
+                "source_url": c.source_url,
+                "match_status": c.match_status,
+                "match_method": c.match_method,
+                "evidence_basis": (
+                    "position" if c.match_method == "chapter_sequence_aligned" else "text"
+                ),
+                "match_score": c.match_score,
+                "report_raw": c.report_raw,
+                "commentary_raw": c.commentary_raw,
+                "match_evidence_json": c.match_evidence_json,
+            }
+            for c in commentaries
+        ],
+        "translations": [
+            {
+                "language": t.language,
+                "translation_version": t.translation_version,
+                "status": t.status,
+                "public_eligible": is_public_english_translation(t, hadith),
+                "provider": t.provider,
+                "model": t.model,
+                "risk_level": t.risk_level,
+                "risk_flags": t.risk_flags or [],
+                "rendered_isnad_en": t.rendered_isnad_en,
+                "matn_translation": t.matn_translation,
+                "provenance_json": t.provenance_json,
+            }
+            for t in translations
+        ],
+        "topics": [
+            {
+                "slug": topic.slug,
+                "hashtag": topic.hashtag,
+                "name_en": topic.name_en,
+                "name_ar": topic.name_ar,
+                "kind": topic.kind,
+                "assignment_method": assignment.assignment_method,
+                "confidence": assignment.confidence,
+                "relevance": assignment.relevance,
+            }
+            for assignment, topic in topic_rows
+        ],
+    }
+
+
+def _find_candidate_persons_by_name(
+    db: Session, name: str, *, max_matches: int = 10
+) -> list[dict[str, Any]]:
+    norm = normalise_arabic_persian(name.strip())
+    if not norm:
+        return []
+
+    scored: dict[int, tuple[int, str]] = {}
+
+    def record(pid: int, score: int, reason: str) -> None:
+        prev = scored.get(pid)
+        if prev is None or score > prev[0]:
+            scored[pid] = (score, reason)
+
+    # 1. Exact canonical person name match
+    for pid, kind in db.execute(
+        select(Person.id, Person.kind).where(Person.canonical_name_norm == norm)
+    ):
+        bonus = 100 if kind != "bare_form_proxy" else 70
+        record(pid, bonus, "exact_canonical_name")
+
+    # 2. Exact surface-form match
+    for pid, deriv, shared in db.execute(
+        select(
+            PersonSurfaceForm.person_id,
+            PersonSurfaceForm.derivation,
+            PersonSurfaceForm.shared_count,
+        ).where(PersonSurfaceForm.form_norm == norm)
+    ):
+        score = 92 if shared == 1 else max(60, 86 - min(shared, 20))
+        record(pid, score, f"exact_surface_form:{deriv}(shared={shared})")
+
+    # 3. Exact NarratorAlias -> RijalEntry -> PersonEntryLink
+    alias_entry_ids = [
+        eid
+        for (eid,) in db.execute(
+            select(NarratorAlias.source_entry_id).where(
+                NarratorAlias.alias_normalised == norm,
+                NarratorAlias.source_entry_id.isnot(None),
+            )
+        )
+    ]
+    if alias_entry_ids:
+        for pid, ltype in db.execute(
+            select(PersonEntryLink.person_id, PersonEntryLink.link_type).where(
+                PersonEntryLink.entry_id.in_(alias_entry_ids)
+            )
+        ):
+            record(pid, 80, f"narrator_alias:{ltype}")
+
+    # 4. Substring fallback on Person.canonical_name_norm when exact hits are sparse
+    if len(scored) < max_matches:
+        like = f"%{norm}%"
+        for pid, kind in db.execute(
+            select(Person.id, Person.kind)
+            .where(Person.canonical_name_norm.ilike(like))
+            .limit(max_matches * 4)
+        ):
+            score = 50 if kind != "bare_form_proxy" else 30
+            record(pid, score, "canonical_substring")
+
+    if not scored:
+        return []
+
+    persons, generations, clusters = _load_person_metadata(db, set(scored))
+    # Deduplicate by same_person_as cluster root, keeping highest score
+    by_root: dict[int, tuple[int, int, str]] = {}
+    for pid, (score, reason) in scored.items():
+        root = _cluster_root(pid, clusters)
+        if root is None:
+            continue
+        prev = by_root.get(root)
+        if prev is None or score > prev[0] or (score == prev[0] and pid < prev[1]):
+            by_root[root] = (score, pid, reason)
+
+    ranked = sorted(by_root.values(), key=lambda item: (-item[0], item[1]))[:max_matches]
+    out: list[dict[str, Any]] = []
+    for score, pid, reason in ranked:
+        p = persons.get(pid)
+        if p is None:
+            continue
+        root = _cluster_root(pid, clusters)
+        out.append(
+            {
+                "match_score": score,
+                "match_reason": reason,
+                "person": _person_summary(
+                    p, gen=generations.get(pid), cluster_root_id=root
+                ),
+            }
+        )
+    return out
+
+
+def get_narrator_dossier(
+    db: Session,
+    *,
+    person_id: int | None = None,
+    name: str | None = None,
+    max_matches: int = 10,
+    include_occurrences_limit: int = 40,
+    max_entry_text_chars: int = 4000,
+    resolver_version: str = PERSON_RESOLVER_VERSION,
+) -> dict[str, Any]:
+    """Return a canonical Person dossier with tabaqat and side-by-side rijal evidence.
+
+    Accepts either `person_id` or `name`. If `name` matches multiple distinct
+    individuals without a single unambiguous canonical non-proxy hit, returns
+    ranked disambiguation candidates instead of silently conflating homonyms.
+    """
+    if person_id is None and (not name or not name.strip()):
+        return {"status": "error", "error": "Provide either person_id or name."}
+
+    homonym_candidates: list[dict[str, Any]] = []
+    if person_id is None:
+        assert name is not None
+        candidates = _find_candidate_persons_by_name(db, name, max_matches=max_matches)
+        if not candidates:
+            return {
+                "status": "not_found",
+                "query_name": name,
+                "query_normalised": normalise_arabic_persian(name.strip()),
+                "matches": [],
+            }
+        exact_individuals = [
+            c
+            for c in candidates
+            if c["match_reason"] == "exact_canonical_name"
+            and c["person"]["kind"] != "bare_form_proxy"
+        ]
+        if len(exact_individuals) == 1:
+            person_id = exact_individuals[0]["person"]["person_id"]
+            homonym_candidates = [
+                c for c in candidates if c["person"]["person_id"] != person_id
+            ]
+        elif len(candidates) == 1:
+            person_id = candidates[0]["person"]["person_id"]
+        else:
+            return {
+                "status": "ambiguous_name",
+                "query_name": name,
+                "query_normalised": normalise_arabic_persian(name.strip()),
+                "note": (
+                    "Multiple distinct Person clusters match this name. "
+                    "Call get_narrator_dossier(person_id=...) with the chosen person_id "
+                    "so homonyms are never silently conflated."
+                ),
+                "matches": candidates,
+            }
+
+    target = db.get(Person, person_id)
+    if target is None:
+        return {"status": "not_found", "person_id": person_id}
+
+    clusters = same_person_clusters(db, {target.id})
+    cluster_ids = sorted(clusters.get(target.id, {target.id}))
+    cluster_root = min(cluster_ids)
+
+    cluster_persons = {
+        p.id: p for p in db.scalars(select(Person).where(Person.id.in_(cluster_ids)))
+    }
+    cluster_generations = {
+        g.person_id: g
+        for g in db.scalars(
+            select(PersonGeneration).where(PersonGeneration.person_id.in_(cluster_ids))
+        )
+    }
+
+    # Relations (same_person_as + kinship)
+    rel_rows = list(
+        db.scalars(
+            select(PersonRelation).where(
+                or_(
+                    PersonRelation.person_id.in_(cluster_ids),
+                    PersonRelation.related_person_id.in_(cluster_ids),
+                )
+            )
+        )
+    )
+    rel_other_ids = {
+        pid
+        for r in rel_rows
+        for pid in (r.person_id, r.related_person_id)
+        if pid is not None and pid not in cluster_persons
+    }
+    rel_other_persons = (
+        {p.id: p for p in db.scalars(select(Person).where(Person.id.in_(rel_other_ids)))}
+        if rel_other_ids
+        else {}
+    )
+
+    same_person_edges = []
+    kinship_relations = []
+    seen_same_pairs: set[tuple[int, int]] = set()
+    for r in rel_rows:
+        if r.relation_kind == "same_person_as":
+            if r.related_person_id is None:
+                continue
+            pair = (min(r.person_id, r.related_person_id), max(r.person_id, r.related_person_id))
+            if pair in seen_same_pairs:
+                continue
+            seen_same_pairs.add(pair)
+            same_person_edges.append(
+                {
+                    "person_id": r.person_id,
+                    "related_person_id": r.related_person_id,
+                    "source_note": r.source_note,
+                    "confidence": r.confidence,
+                }
+            )
+        elif r.person_id in cluster_persons:
+            other = (
+                cluster_persons.get(r.related_person_id)
+                or rel_other_persons.get(r.related_person_id)
+                if r.related_person_id is not None
+                else None
+            )
+            kinship_relations.append(
+                {
+                    "person_id": r.person_id,
+                    "relation_kind": r.relation_kind,
+                    "related_person_id": r.related_person_id,
+                    "related_person_name_ar": other.canonical_name_ar if other else None,
+                    "related_name_norm": r.related_name_norm,
+                    "source_note": r.source_note,
+                    "confidence": r.confidence,
+                }
+            )
+
+    # Surface forms
+    surface_forms = list(
+        db.scalars(
+            select(PersonSurfaceForm)
+            .where(PersonSurfaceForm.person_id.in_(cluster_ids))
+            .order_by(PersonSurfaceForm.shared_count, PersonSurfaceForm.id)
+        )
+    )
+
+    # Linked RijalEntry records (Mu'jam + external rijal witnesses)
+    entry_links = list(
+        db.scalars(
+            select(PersonEntryLink)
+            .options(
+                joinedload(PersonEntryLink.entry).joinedload(RijalEntry.book),
+                joinedload(PersonEntryLink.entry).selectinload(RijalEntry.statements),
+            )
+            .where(PersonEntryLink.person_id.in_(cluster_ids))
+            .order_by(PersonEntryLink.confidence.desc(), PersonEntryLink.id)
+        )
+    )
+    linked_entry_ids = {link.entry_id for link in entry_links}
+    # Ensure primary_entry_id is included even if no explicit PersonEntryLink row exists
+    missing_primary_ids = {
+        p.primary_entry_id
+        for p in cluster_persons.values()
+        if p.primary_entry_id is not None and p.primary_entry_id not in linked_entry_ids
+    }
+    extra_primary_entries = (
+        list(
+            db.scalars(
+                select(RijalEntry)
+                .options(
+                    joinedload(RijalEntry.book),
+                    selectinload(RijalEntry.statements),
+                )
+                .where(RijalEntry.id.in_(missing_primary_ids))
+            )
+        )
+        if missing_primary_ids
+        else []
+    )
+
+    mujam_entries: list[dict[str, Any]] = []
+    external_witnesses_resolved: list[dict[str, Any]] = []
+    external_witnesses_candidate: list[dict[str, Any]] = []
+    statements_side_by_side: list[dict[str, Any]] = []
+    mujam_entry_ids: list[int] = []
+
+    def _entry_citation(entry: RijalEntry) -> str:
+        book_title = entry.book.title_original if entry.book else f"book:{entry.book_id}"
+        parts = [book_title]
+        if entry.entry_number is not None:
+            parts.append(f"#{entry.entry_number}")
+        if entry.volume_start is not None and entry.page_start is not None:
+            parts.append(f"vol.{entry.volume_start} p.{entry.page_start}")
+        return " · ".join(parts)
+
+    def _process_entry(entry: RijalEntry, link_type: str, link_conf: int, evidence_quote: str | None) -> None:
+        citation = _entry_citation(entry)
+        entry_statements = [
+            {
+                "statement_id": s.id,
+                "source_name": s.source_name,
+                "statement_type": s.statement_type,
+                "quote_raw": s.quote_raw,
+                "evidence_text_raw": s.evidence_text_raw,
+                "confidence": s.confidence,
+                "metadata_json": s.metadata_json,
+            }
+            for s in sorted(entry.statements, key=lambda st: (st.source_name, st.id))
+        ]
+
+        text_raw = entry.text_raw or ""
+        truncated = len(text_raw) > max_entry_text_chars
+        entry_obj = {
+            "entry_id": entry.id,
+            "entry_kind": entry.entry_kind,
+            "link_type": link_type,
+            "link_confidence": link_conf,
+            "evidence_quote": evidence_quote,
+            "book_source_id": entry.book.source_book_id if entry.book else None,
+            "book_title_ar": entry.book.title_original if entry.book else None,
+            "entry_number": entry.entry_number,
+            "title_raw": entry.title_raw,
+            "canonical_name_raw": entry.canonical_name_raw,
+            "volume_start": entry.volume_start,
+            "page_start": entry.page_start,
+            "volume_end": entry.volume_end,
+            "page_end": entry.page_end,
+            "source_url": entry.source_url,
+            "flags": [f for f in (entry.flags or "").split(",") if f],
+            "citation": citation,
+            "text_char_count": len(text_raw),
+            "text_truncated": truncated,
+            "text_raw": text_raw[:max_entry_text_chars] if truncated else text_raw,
+            "statements": entry_statements,
+        }
+
+        if entry.entry_kind == "mujam_numbered_entry":
+            mujam_entries.append(entry_obj)
+            if link_type in ("is_subject", "primary_entry"):
+                mujam_entry_ids.append(entry.id)
+            for st in entry_statements:
+                statements_side_by_side.append(
+                    {
+                        "source_name": st["source_name"],
+                        "witness_layer": "mujam_quoted_or_comment",
+                        "link_type": link_type,
+                        "statement_type": st["statement_type"],
+                        "quote_raw": st["quote_raw"],
+                        "citation": citation,
+                        "confidence": st["confidence"],
+                    }
+                )
+        else:
+            if link_type == "external_subject_candidate":
+                external_witnesses_candidate.append(entry_obj)
+            else:
+                external_witnesses_resolved.append(entry_obj)
+                if entry_statements:
+                    for st in entry_statements:
+                        statements_side_by_side.append(
+                            {
+                                "source_name": st["source_name"],
+                                "witness_layer": "external_rijal_statement",
+                                "link_type": link_type,
+                                "statement_type": st["statement_type"],
+                                "quote_raw": st["quote_raw"],
+                                "citation": citation,
+                                "confidence": st["confidence"],
+                            }
+                        )
+                else:
+                    statements_side_by_side.append(
+                        {
+                            "source_name": entry.book.source_book_id if entry.book else "external_rijal",
+                            "witness_layer": "external_rijal_metadata_witness",
+                            "link_type": link_type,
+                            "statement_type": "index_witness",
+                            "quote_raw": entry.title_raw,
+                            "citation": citation,
+                            "confidence": link_conf,
+                        }
+                    )
+
+    seen_entry_link_keys: set[tuple[int, str]] = set()
+    for link in entry_links:
+        if link.entry is None:
+            continue
+        k = (link.entry_id, link.link_type)
+        if k in seen_entry_link_keys:
+            continue
+        seen_entry_link_keys.add(k)
+        _process_entry(link.entry, link.link_type, link.confidence, link.evidence_quote)
+    for entry in extra_primary_entries:
+        _process_entry(entry, "primary_entry", 100, None)
+
+    # Mu'jam occurrences (repaired ledger)
+    occurrences_total = 0
+    occurrences_payload: list[dict[str, Any]] = []
+    if mujam_entry_ids:
+        occurrences_total = (
+            db.scalar(
+                select(func.count(RijalOccurrence.id)).where(
+                    RijalOccurrence.entry_id.in_(mujam_entry_ids)
+                )
+            )
+            or 0
+        )
+        occ_rows = list(
+            db.scalars(
+                select(RijalOccurrence)
+                .where(RijalOccurrence.entry_id.in_(mujam_entry_ids))
+                .order_by(RijalOccurrence.direction, RijalOccurrence.id)
+                .limit(include_occurrences_limit)
+            )
+        )
+        occurrences_payload = [
+            {
+                "entry_id": o.entry_id,
+                "direction": o.direction,
+                "related_name_raw": o.related_name_raw,
+                "source_ref_raw": o.source_ref_raw,
+                "evidence_text_raw": o.evidence_text_raw,
+                "confidence": o.confidence,
+            }
+            for o in occ_rows
+        ]
+
+    # Corpus appearance counts across collections (fast indexed join on MentionResolution.person_id)
+    mention_rows = list(
+        db.execute(
+            select(
+                Book.source_book_id,
+                Book.title_original,
+                MentionResolution.status,
+                func.count(func.distinct(Hadith.id)),
+            )
+            .select_from(MentionResolution)
+            .join(ChainNode, ChainNode.id == MentionResolution.chain_node_id)
+            .join(Chain, Chain.id == ChainNode.chain_id)
+            .join(Hadith, Hadith.id == Chain.hadith_id)
+            .join(Book, Book.id == Hadith.book_id)
+            .where(
+                MentionResolution.person_id.in_(cluster_ids),
+                MentionResolution.resolver_version == resolver_version,
+                MentionResolution.rank == 1,
+                Hadith.review_status != _REJECTED_HADITH_STATUS,
+            )
+            .group_by(Book.source_book_id, Book.title_original, MentionResolution.status)
+        ).all()
+    )
+    appearances_by_book: dict[str, dict[str, Any]] = {}
+    for source_book_id, book_title, status, distinct_hadiths in mention_rows:
+        bucket = appearances_by_book.setdefault(
+            source_book_id,
+            {
+                "source_book_id": source_book_id,
+                "book_title_ar": book_title,
+                "confident_hadiths": 0,
+                "ambiguous_rank1_hadiths": 0,
+                "status_breakdown": {},
+            },
+        )
+        bucket["status_breakdown"][status] = distinct_hadiths
+        if status in ("resolved", "via_collective"):
+            bucket["confident_hadiths"] += distinct_hadiths
+        elif status == "ambiguous":
+            bucket["ambiguous_rank1_hadiths"] += distinct_hadiths
+
+    statements_side_by_side.sort(
+        key=lambda row: (row["source_name"], row["witness_layer"], row["statement_type"])
+    )
+
+    return {
+        "status": "ok",
+        "person": _person_summary(
+            target,
+            gen=cluster_generations.get(target.id),
+            cluster_root_id=cluster_root,
+        ),
+        "same_person_cluster": {
+            "cluster_root_person_id": cluster_root,
+            "members": [
+                _person_summary(
+                    cluster_persons[pid],
+                    gen=cluster_generations.get(pid),
+                    cluster_root_id=cluster_root,
+                )
+                for pid in cluster_ids
+                if pid in cluster_persons
+            ],
+            "same_person_relations": same_person_edges,
+        },
+        "tabaqat": [
+            {
+                "person_id": pid,
+                "canonical_name_ar": cluster_persons[pid].canonical_name_ar,
+                **_generation_dict(cluster_generations[pid]),
+            }
+            for pid in cluster_ids
+            if pid in cluster_generations and pid in cluster_persons
+        ],
+        "kinship_relations": kinship_relations,
+        "surface_forms": [
+            {
+                "person_id": sf.person_id,
+                "form_raw": sf.form_raw,
+                "derivation": sf.derivation,
+                "shared_count": sf.shared_count,
+                "ambiguous_by_construction": sf.shared_count > 1,
+            }
+            for sf in surface_forms
+        ],
+        "statements_side_by_side": statements_side_by_side,
+        "mujam_entries": mujam_entries,
+        "external_rijal_witnesses": {
+            "resolved_or_typed": external_witnesses_resolved,
+            "ambiguous_candidates": external_witnesses_candidate,
+        },
+        "mujam_occurrences": {
+            "total": occurrences_total,
+            "returned": len(occurrences_payload),
+            "items": occurrences_payload,
+        },
+        "corpus_appearances": sorted(
+            appearances_by_book.values(),
+            key=lambda b: (-b["confident_hadiths"], b["source_book_id"]),
+        ),
+        "homonym_candidates": homonym_candidates,
+    }
+
+
+def _find_hadiths_for_cluster(
+    db: Session,
+    *,
+    query: str | None = None,
+    public_ids: list[str] | None = None,
+    source_book_ids: list[str] | None = None,
+    limit: int = 25,
+) -> tuple[list[Hadith], str]:
+    """Locate hadiths by explicit public_ids and/or Arabic/English text query."""
+    found: list[Hadith] = []
+    seen_ids: set[int] = set()
+    mode_parts: list[str] = []
+
+    base_opts = (
+        joinedload(Hadith.book)
+        .selectinload(Book.author_links)
+        .joinedload(BookAuthor.author)
+    )
+
+    if public_ids:
+        cleaned = [pid.strip() for pid in public_ids if pid and pid.strip()]
+        if cleaned:
+            mode_parts.append("public_ids")
+            rows = list(
+                db.scalars(
+                    select(Hadith)
+                    .options(base_opts)
+                    .where(
+                        Hadith.public_id.in_(cleaned),
+                        Hadith.review_status != _REJECTED_HADITH_STATUS,
+                    )
+                )
+            )
+            by_pid = {h.public_id: h for h in rows}
+            for pid in cleaned:
+                h = by_pid.get(pid)
+                if h is not None and h.id not in seen_ids:
+                    seen_ids.add(h.id)
+                    found.append(h)
+
+    if query and query.strip() and len(found) < limit:
+        q = query.strip()
+        remaining = limit - len(found)
+        has_arabic = bool(_ARABIC_RE.search(q))
+        if has_arabic:
+            norm_q = normalise_arabic_persian(q)
+            if norm_q:
+                mode_parts.append("arabic_hadith_match")
+                stmt = (
+                    select(Hadith)
+                    .join(Book, Book.id == Hadith.book_id)
+                    .options(base_opts)
+                    .where(
+                        Hadith.review_status != _REJECTED_HADITH_STATUS,
+                        or_(
+                            Hadith.matn_normalised.ilike(f"%{norm_q}%"),
+                            Hadith.full_text_normalised.ilike(f"%{norm_q}%"),
+                        ),
+                    )
+                )
+                if source_book_ids:
+                    stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
+                if seen_ids:
+                    stmt = stmt.where(~Hadith.id.in_(seen_ids))
+                stmt = stmt.order_by(Hadith.book_id, Hadith.sequence_in_book).limit(remaining)
+                for h in db.scalars(stmt):
+                    if h.id not in seen_ids:
+                        seen_ids.add(h.id)
+                        found.append(h)
+        else:
+            mode_parts.append("english_translation_match")
+            stmt = (
+                select(HadithTranslation, Hadith)
+                .join(Hadith, Hadith.id == HadithTranslation.hadith_id)
+                .join(Book, Book.id == Hadith.book_id)
+                .options(joinedload(HadithTranslation.hadith).options(base_opts))
+                .where(
+                    *public_english_translation_candidate_filters(),
+                    HadithTranslation.matn_translation.ilike(f"%{q}%"),
+                    Hadith.review_status != _REJECTED_HADITH_STATUS,
+                )
+            )
+            if source_book_ids:
+                stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
+            if seen_ids:
+                stmt = stmt.where(~Hadith.id.in_(seen_ids))
+            stmt = stmt.order_by(
+                Hadith.book_id,
+                Hadith.sequence_in_book,
+                case(
+                    {v: idx for idx, v in enumerate(PUBLIC_TRANSLATION_VERSIONS)},
+                    value=HadithTranslation.translation_version,
+                    else_=len(PUBLIC_TRANSLATION_VERSIONS),
+                ),
+            ).limit(remaining * 3)
+            for tr, h in db.execute(stmt):
+                if not is_public_english_translation(tr, h):
+                    continue
+                if h.id not in seen_ids:
+                    seen_ids.add(h.id)
+                    found.append(h)
+                if len(found) >= limit:
+                    break
+
+    return found[:limit], "+".join(mode_parts) if mode_parts else "none"
+
+
+def audit_claim_cluster(
+    db: Session,
+    *,
+    query: str | None = None,
+    public_ids: list[str] | None = None,
+    source_book_ids: list[str] | None = None,
+    limit: int = 25,
+    include_uncertain: bool = False,
+    resolver_version: str = PERSON_RESOLVER_VERSION,
+) -> dict[str, Any]:
+    """Retrieve a cluster of reports and deduplicate shared madar / common links.
+
+    Collapses resolved narrators through the `same_person_as` Person graph
+    (applying authoritative admin overrides) so duplicate entries of one
+    historical narrator never masquerade as independent transmission routes.
+    Computes common links (madar candidates with fan-out metrics), shared
+    chain signatures, connected route components, and explicit uncertainty
+    caveats (unresolved gaps, abbreviated/mursal openings, Mashyakha coverage).
+    """
+    limit = max(1, min(limit, 100))
+    if (not query or not query.strip()) and not public_ids:
+        return {
+            "status": "error",
+            "error": "Provide `query`, `public_ids`, or both.",
+        }
+
+    hadiths, retrieval_mode = _find_hadiths_for_cluster(
+        db,
+        query=query,
+        public_ids=public_ids,
+        source_book_ids=source_book_ids,
+        limit=limit,
+    )
+    if not hadiths:
+        return {
+            "status": "empty",
+            "query": query,
+            "public_ids": public_ids or [],
+            "retrieval_mode": retrieval_mode,
+            "report_count": 0,
+            "reports": [],
+            "common_links": [],
+        }
+
+    hadith_ids = [h.id for h in hadiths]
+    hadith_by_id = {h.id: h for h in hadiths}
+
+    chains = list(
+        db.scalars(
+            select(Chain)
+            .options(selectinload(Chain.nodes))
+            .where(Chain.hadith_id.in_(hadith_ids))
+            .order_by(Chain.hadith_id, Chain.chain_number)
+        )
+    )
+    chains_by_hadith: dict[int, list[Chain]] = defaultdict(list)
+    for c in chains:
+        chains_by_hadith[c.hadith_id].append(c)
+
+    chain_ids = [c.id for c in chains]
+    node_ids = [n.id for c in chains for n in c.nodes]
+
+    # Rank-1 MentionResolutions + admin decisions
+    rank1_by_node: dict[int, MentionResolution] = {}
+    if node_ids:
+        for row in db.scalars(
+            select(MentionResolution).where(
+                MentionResolution.chain_node_id.in_(node_ids),
+                MentionResolution.resolver_version == resolver_version,
+                MentionResolution.rank == 1,
+            )
+        ):
+            rank1_by_node[row.chain_node_id] = row
+
+    admin_decisions = (
+        load_admin_decisions(
+            db,
+            resolver_version=resolver_version,
+            chain_node_ids=node_ids,
+            reviewer=ADMIN_REVIEWER,
+        )
+        if node_ids
+        else {}
+    )
+
+    # Effective person resolution per node
+    eff_by_node: dict[int, tuple[int | None, str, bool]] = {}
+    referenced_person_ids: set[int] = set()
+    for node_id in node_ids:
+        top = rank1_by_node.get(node_id)
+        dec = admin_decisions.get(node_id)
+        eff = apply_admin_decision(
+            top.status if top else None,
+            top.person_id if top else None,
+            dec,
+        )
+        if eff.person_id is not None and (eff.confident or include_uncertain):
+            eff_by_node[node_id] = (eff.person_id, eff.status, eff.confident)
+            referenced_person_ids.add(eff.person_id)
+        else:
+            eff_by_node[node_id] = (None, eff.status, False)
+
+    persons, generations, clusters = _load_person_metadata(db, referenced_person_ids)
+
+    # Mashyakha counts per chain
+    mashyakha_counts: dict[int, dict[str, int]] = defaultdict(
+        lambda: {"total": 0, "proposed_or_approved": 0}
+    )
+    if chain_ids:
+        for cid, rstatus, cnt in db.execute(
+            select(
+                MashyakhaExpansion.chain_id,
+                MashyakhaExpansion.review_status,
+                func.count(MashyakhaExpansion.id),
+            )
+            .where(MashyakhaExpansion.chain_id.in_(chain_ids))
+            .group_by(MashyakhaExpansion.chain_id, MashyakhaExpansion.review_status)
+        ):
+            mashyakha_counts[cid]["total"] += cnt
+            if rstatus in ("proposed", "approved"):
+                mashyakha_counts[cid]["proposed_or_approved"] += cnt
+
+    # Gradings per hadith
+    gradings_by_hadith: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for g in db.scalars(
+        select(HadithGrading)
+        .where(HadithGrading.hadith_id.in_(hadith_ids))
+        .order_by(HadithGrading.hadith_id, HadithGrading.display_order)
+    ):
+        gradings_by_hadith[g.hadith_id].append(
+            {
+                "grader_key": g.grader_key,
+                "grade_ar": g.grade_ar,
+                "grade_en": g.grade_en,
+            }
+        )
+
+    def _cluster_is_masum(root_pid: int) -> bool:
+        for member_id in clusters.get(root_pid, {root_pid}):
+            p = persons.get(member_id)
+            if p is not None and p.kind == "masum":
+                return True
+        return False
+
+    def _cluster_label(root_pid: int) -> str:
+        p = persons.get(root_pid)
+        return p.canonical_name_ar if p is not None else f"person:{root_pid}"
+
+    def _cluster_gen(root_pid: int) -> dict[str, Any] | None:
+        if root_pid in generations:
+            return _generation_dict(generations[root_pid])
+        for mid in sorted(clusters.get(root_pid, {root_pid})):
+            if mid in generations:
+                return _generation_dict(generations[mid])
+        return None
+
+    # Track madar / common-link statistics across non-masum clusters
+    narrator_hadiths: dict[int, set[str]] = defaultdict(set)
+    narrator_books: dict[int, set[str]] = defaultdict(set)
+    narrator_chains: dict[int, set[int]] = defaultdict(set)
+    narrator_students: dict[int, set[int]] = defaultdict(set)
+    narrator_teachers: dict[int, set[int]] = defaultdict(set)
+    masum_hadiths: dict[int, set[str]] = defaultdict(set)
+
+    # Track exact chain signature deduplication (sequence of resolved non-masum roots)
+    signature_to_reports: dict[tuple[int, ...], list[str]] = defaultdict(list)
+    # Track report -> non-masum resolved narrator roots for connected components
+    report_narrator_roots: dict[str, set[int]] = defaultdict(set)
+
+    reports_payload: list[dict[str, Any]] = []
+    hadiths_with_chains = 0
+    chains_with_unresolved_gaps = 0
+    chains_with_mashyakha = 0
+    total_chains = 0
+    total_nodes = 0
+    resolved_nodes = 0
+
+    for h in hadiths:
+        h_chains = chains_by_hadith.get(h.id, [])
+        if h_chains:
+            hadiths_with_chains += 1
+
+        chain_summaries: list[dict[str, Any]] = []
+        for chain in h_chains:
+            total_chains += 1
+            ordered_nodes = sorted(chain.nodes, key=lambda n: n.position)
+            total_nodes += len(ordered_nodes)
+
+            resolved_seq: list[tuple[int, int, bool]] = []  # (position, root_pid, is_masum)
+            chain_has_gap = False
+            nodes_brief: list[dict[str, Any]] = []
+
+            for node in ordered_nodes:
+                pid, status, confident = eff_by_node.get(node.id, (None, "missing_rank1", False))
+                root_pid = _cluster_root(pid, clusters)
+                if root_pid is not None:
+                    resolved_nodes += 1
+                    is_masum = _cluster_is_masum(root_pid)
+                    resolved_seq.append((node.position, root_pid, is_masum))
+                    if is_masum:
+                        masum_hadiths[root_pid].add(h.public_id)
+                    else:
+                        narrator_hadiths[root_pid].add(h.public_id)
+                        narrator_books[root_pid].add(h.book.source_book_id)
+                        narrator_chains[root_pid].add(chain.id)
+                        report_narrator_roots[h.public_id].add(root_pid)
+                else:
+                    chain_has_gap = True
+
+                nodes_brief.append(
+                    {
+                        "position": node.position,
+                        "raw_token": node.raw_token,
+                        "node_type": node.node_type,
+                        "status": status,
+                        "confident": confident,
+                        "cluster_root_person_id": root_pid,
+                        "canonical_name_ar": _cluster_label(root_pid) if root_pid else None,
+                    }
+                )
+
+            # Adjacent student -> teacher edges within this chain
+            for idx in range(len(resolved_seq) - 1):
+                pos_a, root_a, masum_a = resolved_seq[idx]
+                pos_b, root_b, masum_b = resolved_seq[idx + 1]
+                if pos_b == pos_a + 1 and root_a != root_b:
+                    if not masum_a:
+                        narrator_teachers[root_a].add(root_b)
+                    if not masum_b:
+                        narrator_students[root_b].add(root_a)
+
+            non_masum_sig = tuple(root for _, root, is_m in resolved_seq if not is_m)
+            if non_masum_sig:
+                signature_to_reports[non_masum_sig].append(h.public_id)
+
+            if chain_has_gap:
+                chains_with_unresolved_gaps += 1
+            m_info = mashyakha_counts.get(chain.id, {"total": 0, "proposed_or_approved": 0})
+            if m_info["total"] > 0:
+                chains_with_mashyakha += 1
+
+            chain_summaries.append(
+                {
+                    "chain_id": chain.id,
+                    "chain_number": chain.chain_number,
+                    "raw_isnad": chain.raw_isnad,
+                    "flags": [f for f in (chain.flags or "").split(",") if f],
+                    "has_unresolved_gap": chain_has_gap,
+                    "mashyakha_proposal_count": m_info["total"],
+                    "mashyakha_proposed_or_approved": m_info["proposed_or_approved"],
+                    "nodes": nodes_brief,
+                }
+            )
+
+        reports_payload.append(
+            {
+                "public_id": h.public_id,
+                "source_book_id": h.book.source_book_id,
+                "book_title_ar": h.book.title_original,
+                "printed_number": h.printed_number,
+                "volume_start": h.volume_start,
+                "page_start": h.page_start,
+                "source_url": h.source_url,
+                "snippet": _make_snippet(h.matn_raw or h.full_text_raw, query),
+                "gradings": gradings_by_hadith.get(h.id, []),
+                "chains": chain_summaries,
+            }
+        )
+
+    # Common links (madar candidates): non-masum clusters appearing in >= 2 reports
+    denom = max(hadiths_with_chains, 1)
+    common_links: list[dict[str, Any]] = []
+    for root_pid, pids in narrator_hadiths.items():
+        if len(pids) < 2:
+            continue
+        students = narrator_students.get(root_pid, set())
+        teachers = narrator_teachers.get(root_pid, set())
+        common_links.append(
+            {
+                "cluster_root_person_id": root_pid,
+                "canonical_name_ar": _cluster_label(root_pid),
+                "generation": _cluster_gen(root_pid),
+                "distinct_hadith_count": len(pids),
+                "distinct_chain_count": len(narrator_chains[root_pid]),
+                "distinct_book_count": len(narrator_books[root_pid]),
+                "source_book_ids": sorted(narrator_books[root_pid]),
+                "fraction_of_chained_reports": round(len(pids) / denom, 3),
+                "downstream_student_fanout": len(students),
+                "downstream_students": [
+                    {"cluster_root_person_id": s, "canonical_name_ar": _cluster_label(s)}
+                    for s in sorted(students)
+                ],
+                "upstream_teacher_count": len(teachers),
+                "upstream_teachers": [
+                    {"cluster_root_person_id": t, "canonical_name_ar": _cluster_label(t)}
+                    for t in sorted(teachers)
+                ],
+                "hadith_public_ids": sorted(pids),
+            }
+        )
+    common_links.sort(
+        key=lambda row: (
+            -row["distinct_hadith_count"],
+            -row["downstream_student_fanout"],
+            row["cluster_root_person_id"],
+        )
+    )
+
+    # Connected components of reports that share >=1 resolved non-masum narrator
+    rep_parent: dict[str, str] = {h.public_id: h.public_id for h in hadiths}
+
+    def rep_find(x: str) -> str:
+        while rep_parent[x] != x:
+            rep_parent[x] = rep_parent[rep_parent[x]]
+            x = rep_parent[x]
+        return x
+
+    def rep_union(a: str, b: str) -> None:
+        ra, rb = rep_find(a), rep_find(b)
+        if ra != rb:
+            rep_parent[max(ra, rb)] = min(ra, rb)
+
+    for root_pid, pids in narrator_hadiths.items():
+        pid_list = sorted(pids)
+        for i in range(1, len(pid_list)):
+            rep_union(pid_list[0], pid_list[i])
+
+    comp_groups: dict[str, list[str]] = defaultdict(list)
+    for h in hadiths:
+        comp_groups[rep_find(h.public_id)].append(h.public_id)
+
+    route_components: list[dict[str, Any]] = []
+    for root_rep, members in sorted(comp_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        shared_roots = Counter()
+        for pub_id in members:
+            for nr in report_narrator_roots.get(pub_id, set()):
+                shared_roots[nr] += 1
+        bottlenecks = [
+            {
+                "cluster_root_person_id": nr,
+                "canonical_name_ar": _cluster_label(nr),
+                "reports_in_component": cnt,
+            }
+            for nr, cnt in shared_roots.most_common(5)
+            if cnt >= 2
+        ]
+        route_components.append(
+            {
+                "component_size": len(members),
+                "hadith_public_ids": sorted(members),
+                "has_resolved_non_masum_narrators": any(
+                    bool(report_narrator_roots.get(m)) for m in members
+                ),
+                "shared_narrators": bottlenecks,
+            }
+        )
+
+    # Deduplicated chain signatures (exact sequence of resolved non-masum narrators)
+    shared_chain_signatures = [
+        {
+            "chain_count": len(pub_ids),
+            "distinct_hadith_count": len(set(pub_ids)),
+            "hadith_public_ids": sorted(set(pub_ids)),
+            "narrator_sequence": [
+                {"cluster_root_person_id": r, "canonical_name_ar": _cluster_label(r)}
+                for r in sig
+            ],
+        }
+        for sig, pub_ids in sorted(
+            signature_to_reports.items(), key=lambda kv: (-len(kv[1]), kv[0])
+        )
+        if len(pub_ids) >= 2
+    ]
+
+    # Attributable Imams / Prophet endpoints observed
+    masum_endpoints = [
+        {
+            "cluster_root_person_id": root_pid,
+            "canonical_name_ar": _cluster_label(root_pid),
+            "distinct_hadith_count": len(pids),
+            "hadith_public_ids": sorted(pids),
+        }
+        for root_pid, pids in sorted(
+            masum_hadiths.items(), key=lambda kv: (-len(kv[1]), kv[0])
+        )
+    ]
+
+    caveats: list[str] = []
+    if hadiths_with_chains < len(hadiths):
+        caveats.append(
+            f"{len(hadiths) - hadiths_with_chains} of {len(hadiths)} reports have no parsed chain rows."
+        )
+    if chains_with_unresolved_gaps > 0:
+        caveats.append(
+            f"{chains_with_unresolved_gaps} of {total_chains} chains contain unresolved/ambiguous links "
+            "(hidden common links may exist behind unresolved tokens)."
+        )
+    if chains_with_mashyakha > 0:
+        caveats.append(
+            f"{chains_with_mashyakha} of {total_chains} chains have abbreviated openings with "
+            "Mashyakha proposals; inspect get_hadith_dossier() for compiler-to-opening paths."
+        )
+    if common_links and common_links[0]["fraction_of_chained_reports"] >= 0.5:
+        top_cl = common_links[0]
+        caveats.append(
+            f"Single-madar concentration: {top_cl['canonical_name_ar']} "
+            f"(person:{top_cl['cluster_root_person_id']}) carries "
+            f"{top_cl['distinct_hadith_count']}/{hadiths_with_chains} chained reports."
+        )
+
+    return {
+        "status": "ok",
+        "query": query,
+        "public_ids_requested": public_ids or [],
+        "source_book_ids_filter": source_book_ids or [],
+        "include_uncertain": include_uncertain,
+        "retrieval_mode": retrieval_mode,
+        "summary": {
+            "report_count": len(hadiths),
+            "reports_with_chains": hadiths_with_chains,
+            "total_chains": total_chains,
+            "total_chain_nodes": total_nodes,
+            "resolved_chain_nodes": resolved_nodes,
+            "chains_with_unresolved_gaps": chains_with_unresolved_gaps,
+            "chains_with_mashyakha_proposals": chains_with_mashyakha,
+            "distinct_route_components": len(route_components),
+            "distinct_common_links": len(common_links),
+            "books_represented": dict(
+                sorted(Counter(h.book.source_book_id for h in hadiths).items())
+            ),
+        },
+        "caveats": caveats,
+        "common_links": common_links,
+        "route_components": route_components,
+        "shared_chain_signatures": shared_chain_signatures,
+        "masum_endpoints": masum_endpoints,
+        "reports": reports_payload,
+    }

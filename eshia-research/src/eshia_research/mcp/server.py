@@ -1,27 +1,134 @@
-"""MCP server scaffold for the eShia research library.
+"""Read-only MCP research & audit server for the eShia / Usul16 corpus.
 
-Scope right now: the four planned tool functions are implemented against the
-local DB (so they're directly testable/callable from Python), but this
-module does NOT yet wire them up to the actual MCP protocol — no `Server`
-instance, no stdio/SSE transport, no tool-schema registration. That's
-deliberate: the storage layer and citation shape need to stabilize first.
+Exposes deterministic, source-verifiable scholarly audit tools over the local
+SQLite research database (`eshia_research.db`) using strictly read-only SQLite
+connections (`mode=ro` + `PRAGMA query_only = ON`) so AI audit sessions can
+never mutate corpus data or spawn stray empty database files.
 
-TODO before this is a real MCP server:
-  - pip install the `mcp` SDK and wrap each function below in an
-    `@server.tool()`-style registration (exact API depends on SDK version).
-  - Decide transport (stdio for local Claude Desktop / Claude Code use is
-    the obvious first target).
-  - Tighten the citation format returned by each tool — callers need a
-    stable (book title, author, volume, page, source_url) tuple they can
-    quote verbatim.
-  - Add pagination/limits consistent with the REST API (see api/routes_*.py).
+Run over stdio MCP transport:
+    python -m eshia_research.mcp.server
 """
 
-from dataclasses import dataclass
+from __future__ import annotations
 
-from eshia_research.db import SessionLocal
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from eshia_research.config import get_settings
+from eshia_research.mcp.audit import (
+    audit_claim_cluster as _audit_claim_cluster,
+    get_hadith_dossier as _get_hadith_dossier,
+    get_narrator_dossier as _get_narrator_dossier,
+)
 from eshia_research.models import Book, Page
 from eshia_research.search import search_pages
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServerClass
+except ImportError:  # pragma: no cover - fallback for mcp 1.x or missing extra
+    try:
+        from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]
+    except ImportError:
+        _MCPServerClass = None  # type: ignore[assignment]
+
+_PACKAGE_ROOT = Path(__file__).resolve().parents[3]  # .../eshia-research
+_RO_ENGINE: Engine | None = None
+_RO_SESSION_FACTORY: sessionmaker[Session] | None = None
+_RO_ENGINE_KEY: str | None = None
+
+
+def resolve_database_path(db_path: str | Path | None = None) -> Path | None:
+    """Resolve an existing SQLite database file without creating a new one."""
+    if db_path is not None:
+        return Path(db_path).expanduser().resolve()
+
+    env_path = os.environ.get("ESHIA_RESEARCH_DB_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+
+    url = get_settings().database_url
+    if not url.startswith("sqlite:///"):
+        return None
+    raw = url[len("sqlite:///") :]
+    if raw == ":memory:":
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    if candidate.exists():
+        return candidate.resolve()
+    pkg_candidate = (_PACKAGE_ROOT / candidate).resolve()
+    if pkg_candidate.exists():
+        return pkg_candidate
+    return candidate.resolve()
+
+
+def make_readonly_engine(db_path: str | Path | None = None) -> Engine:
+    """Build a SQLAlchemy engine locked to read-only access for SQLite."""
+    resolved = resolve_database_path(db_path)
+    if resolved is not None:
+        if not resolved.exists():
+            raise FileNotFoundError(
+                f"Read-only MCP database not found: {resolved} "
+                "(set ESHIA_RESEARCH_DB_PATH or DATABASE_URL)."
+            )
+        uri = f"{resolved.as_uri()}?mode=ro"
+
+        def _connect() -> sqlite3.Connection:
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=30)
+            conn.execute("PRAGMA query_only = ON")
+            return conn
+
+        engine = create_engine("sqlite://", creator=_connect)
+    else:
+        url = get_settings().database_url
+        engine = create_engine(url)
+        if url.startswith("sqlite"):
+            @event.listens_for(engine, "connect")
+            def _set_query_only(dbapi_conn, _record) -> None:
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA query_only = ON")
+                cursor.close()
+
+    return engine
+
+
+def _get_readonly_session_factory() -> sessionmaker[Session]:
+    global _RO_ENGINE, _RO_SESSION_FACTORY, _RO_ENGINE_KEY
+    resolved = resolve_database_path()
+    key = str(resolved) if resolved is not None else get_settings().database_url
+    if _RO_SESSION_FACTORY is None or _RO_ENGINE_KEY != key:
+        if _RO_ENGINE is not None:
+            _RO_ENGINE.dispose()
+        _RO_ENGINE = make_readonly_engine(resolved)
+        _RO_SESSION_FACTORY = sessionmaker(
+            bind=_RO_ENGINE, autoflush=False, autocommit=False
+        )
+        _RO_ENGINE_KEY = key
+    return _RO_SESSION_FACTORY
+
+
+@contextmanager
+def readonly_session(db: Session | None = None) -> Iterator[Session]:
+    """Yield an injected test session or a read-only session to `eshia_research.db`."""
+    if db is not None:
+        yield db
+        return
+    factory = _get_readonly_session_factory()
+    session = factory()
+    try:
+        yield session
+    finally:
+        session.close()
 
 
 @dataclass
@@ -33,20 +140,22 @@ class Citation:
     source_url: str
 
 
-def search_library(query: str, filters: dict | None = None) -> list[dict]:
-    """Search the mirrored library for `query`, returning citable snippets.
-
-    `filters` is reserved for future use (e.g. category, author, language)
-    and is currently ignored.
-
-    TODO: support `filters` once Category/Author filtering is needed by a
-    real client; for now it's accepted so the tool signature is stable.
-    """
-    db = SessionLocal()
-    try:
-        hits = search_pages(db, query)
+def search_library(
+    query: str,
+    filters: dict[str, Any] | None = None,
+    limit: int = 20,
+    *,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """Search the mirrored library for `query`, returning citable snippets."""
+    _ = filters  # reserved for future structured filters
+    with readonly_session(db) as session:
+        hits = search_pages(session, query, limit=max(1, min(limit, 100)))
         return [
             {
+                "match_type": hit.match_type,
+                "hadith_public_id": hit.hadith_public_id,
+                "hadith_printed_number": hit.hadith_printed_number,
                 "snippet": hit.snippet,
                 "citation": Citation(
                     book_title=hit.book.title_original,
@@ -58,17 +167,24 @@ def search_library(query: str, filters: dict | None = None) -> list[dict]:
             }
             for hit in hits
         ]
-    finally:
-        db.close()
 
 
-def get_page(book_id: int, volume: int, page: int) -> dict | None:
+def get_page(
+    book_id: int,
+    volume: int,
+    page: int,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any] | None:
     """Fetch the exact text of one book/volume/page, with its citation."""
-    db = SessionLocal()
-    try:
+    with readonly_session(db) as session:
         row = (
-            db.query(Page)
-            .filter(Page.book_id == book_id, Page.volume_number == volume, Page.page_number == page)
+            session.query(Page)
+            .filter(
+                Page.book_id == book_id,
+                Page.volume_number == volume,
+                Page.page_number == page,
+            )
             .one_or_none()
         )
         if row is None:
@@ -83,35 +199,201 @@ def get_page(book_id: int, volume: int, page: int) -> dict | None:
                 source_url=row.source_url,
             ).__dict__,
         }
-    finally:
-        db.close()
 
 
-def get_book_metadata(book_id: int) -> dict | None:
+def get_book_metadata(
+    book_id: int,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any] | None:
     """Fetch a book's metadata (title, authors, category, volume count, source URL)."""
-    db = SessionLocal()
-    try:
-        book = db.get(Book, book_id)
+    with readonly_session(db) as session:
+        book = session.get(Book, book_id)
         if book is None:
             return None
         return {
             "id": book.id,
+            "source_book_id": book.source_book_id,
             "title": book.title_original,
             "authors": [a.name_original for a in book.authors],
             "category": book.category.name_original if book.category else None,
             "volume_count": book.volume_count,
             "source_url": book.source_url,
         }
-    finally:
-        db.close()
 
 
-def search_exact_phrase(phrase: str) -> list[dict]:
-    """Search for an exact phrase match (case/diacritic-insensitive via normalisation).
+def search_exact_phrase(
+    phrase: str,
+    limit: int = 20,
+    *,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """Search for a phrase match (diacritic/orthography-normalised)."""
+    return search_library(phrase, limit=limit, db=db)
 
-    TODO: this currently reuses the same ILIKE substring search as
-    search_library. A true "exact phrase" guarantee needs either a phrase
-    query against a real search engine (Meilisearch/OpenSearch) or stricter
-    boundary checks here once normalisation rules are finalized.
+
+def get_hadith_dossier(
+    public_id: str,
+    include_unmatched_commentaries: bool = False,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any] | None:
+    """Fetch the complete audit dossier for one hadith by `public_id`.
+
+    Returns raw/effective isnad and matn, parsed chain_nodes, all ranked Person
+    resolutions with dalil and admin overlay, all source-linked Mashyakha
+    proposals, gradings, topics, translations, and aligned commentaries
+    (Mir'at al-'Uqul, Sharh al-Mazandarani).
     """
-    return search_library(phrase)
+    with readonly_session(db) as session:
+        return _get_hadith_dossier(
+            session,
+            public_id,
+            include_unmatched_commentaries=include_unmatched_commentaries,
+        )
+
+
+def get_narrator_dossier(
+    person_id: int | None = None,
+    name: str | None = None,
+    max_matches: int = 10,
+    include_occurrences_limit: int = 40,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Fetch a canonical Person dossier, tabaqat, and Mu'jam + external rijal statements.
+
+    Pass either `person_id` or `name`. Ambiguous names return ranked Person
+    candidates instead of silently conflating distinct historical narrators.
+    """
+    with readonly_session(db) as session:
+        return _get_narrator_dossier(
+            session,
+            person_id=person_id,
+            name=name,
+            max_matches=max_matches,
+            include_occurrences_limit=include_occurrences_limit,
+        )
+
+
+def audit_claim_cluster(
+    query: str | None = None,
+    public_ids: list[str] | None = None,
+    source_book_ids: list[str] | None = None,
+    limit: int = 25,
+    include_uncertain: bool = False,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Audit a cluster of reports and deduplicate shared madar / common links.
+
+    Matches reports by `query` and/or explicit `public_ids`, collapses resolved
+    narrators across the `same_person_as` Person graph, and returns ranked
+    common links (madar candidates with fan-out), route components, shared
+    chain signatures, and explicit unresolved/Mashyakha caveats.
+    """
+    with readonly_session(db) as session:
+        return _audit_claim_cluster(
+            session,
+            query=query,
+            public_ids=public_ids,
+            source_book_ids=source_book_ids,
+            limit=limit,
+            include_uncertain=include_uncertain,
+        )
+
+
+def build_mcp_server() -> Any:
+    """Create and configure the stdio MCP server with all read-only audit tools."""
+    if _MCPServerClass is None:  # pragma: no cover
+        raise RuntimeError(
+            "The `mcp` package is not installed. Run `pip install -e .[mcp]` in eshia-research."
+        )
+
+    mcp_app = _MCPServerClass(
+        "usul16-audit-engine",
+        instructions=(
+            "Read-only scholarly audit engine over the local Usul16 / eShia corpus "
+            "(eshia_research.db). Always cite hadith public_id, printed volume/page, "
+            "source_url, and explicit uncertainty (ambiguous candidates, unresolved "
+            "chain gaps, positional commentary alignment, Mashyakha proposal status)."
+        ),
+    )
+
+    @mcp_app.tool(name="get_hadith_dossier")
+    def mcp_get_hadith_dossier(
+        public_id: str,
+        include_unmatched_commentaries: bool = False,
+    ) -> dict[str, Any]:
+        """Retrieve a complete source-verifiable hadith dossier: raw/effective isnad & matn, parsed chain_nodes, ranked Person resolutions + dalil, Mashyakha proposals, gradings, and aligned Mir'at/Mazandarani sharh."""
+        dossier = get_hadith_dossier(
+            public_id=public_id,
+            include_unmatched_commentaries=include_unmatched_commentaries,
+        )
+        if dossier is None:
+            return {"status": "not_found", "public_id": public_id}
+        return dossier
+
+    @mcp_app.tool(name="get_narrator_dossier")
+    def mcp_get_narrator_dossier(
+        person_id: int | None = None,
+        name: str | None = None,
+        max_matches: int = 10,
+        include_occurrences_limit: int = 40,
+    ) -> dict[str, Any]:
+        """Retrieve a canonical Person dossier by `person_id` or Arabic `name`: same_person cluster, tabaqat intervals, surface-form ambiguity, and all Mu'jam + external rijal statements side by side."""
+        return get_narrator_dossier(
+            person_id=person_id,
+            name=name,
+            max_matches=max_matches,
+            include_occurrences_limit=include_occurrences_limit,
+        )
+
+    @mcp_app.tool(name="audit_claim_cluster")
+    def mcp_audit_claim_cluster(
+        query: str | None = None,
+        public_ids: list[str] | None = None,
+        source_book_ids: list[str] | None = None,
+        limit: int = 25,
+        include_uncertain: bool = False,
+    ) -> dict[str, Any]:
+        """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats."""
+        return audit_claim_cluster(
+            query=query,
+            public_ids=public_ids,
+            source_book_ids=source_book_ids,
+            limit=limit,
+            include_uncertain=include_uncertain,
+        )
+
+    @mcp_app.tool(name="search_library")
+    def mcp_search_library(query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Search the mirrored library for Arabic or English text, returning citable snippets."""
+        return search_library(query=query, limit=limit)
+
+    @mcp_app.tool(name="get_page")
+    def mcp_get_page(book_id: int, volume: int, page: int) -> dict[str, Any]:
+        """Fetch the verbatim printed text of one book/volume/page with its citation."""
+        result = get_page(book_id=book_id, volume=volume, page=page)
+        if result is None:
+            return {"status": "not_found", "book_id": book_id, "volume": volume, "page": page}
+        return result
+
+    @mcp_app.tool(name="get_book_metadata")
+    def mcp_get_book_metadata(book_id: int) -> dict[str, Any]:
+        """Fetch metadata (title, authors, category, volume count, source URL) for one book."""
+        result = get_book_metadata(book_id=book_id)
+        if result is None:
+            return {"status": "not_found", "book_id": book_id}
+        return result
+
+    return mcp_app
+
+
+def main() -> None:  # pragma: no cover
+    server = build_mcp_server()
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
