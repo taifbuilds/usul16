@@ -13,8 +13,10 @@ from eshia_research.db import Base
 from eshia_research.mcp.server import (
     audit_claim_cluster,
     build_mcp_server,
+    get_book_metadata,
     get_hadith_dossier,
     get_narrator_dossier,
+    get_page,
     make_readonly_engine,
 )
 from eshia_research.models import (
@@ -564,7 +566,77 @@ def test_mcp_server_registers_expected_audit_tools() -> None:
         "get_hadith_dossier",
         "get_narrator_dossier",
         "audit_claim_cluster",
+        "search_reference_texts",
         "search_library",
         "get_page",
         "get_book_metadata",
     }.issubset(names)
+
+
+def test_get_page_and_book_metadata_accept_eshia_id_and_return_manifest_caveats(
+    audit_db: Session,
+) -> None:
+    staged = Book(
+        source_book_id="86022",
+        title_original="الأصول الستة عشر",
+        title_normalised=normalise_arabic_persian("الأصول الستة عشر"),
+        source_url="https://lib.eshia.ir/86022",
+        metadata_json={
+            "usul16_manifest": {
+                "eshia_id": "86022",
+                "tier": "1B",
+                "sprint": 2,
+                "title_ar": "الأصول الستة عشر",
+                "author_ah": "Multiple attributed authors",
+                "role": "Mixed reports",
+                "action": "STAGE_ONLY",
+                "graph_partition": "reports",
+                "digital_warning": None,
+                "trap": "See apparatus p. 109.",
+            }
+        },
+    )
+    audit_db.add(staged)
+    audit_db.flush()
+    audit_db.add(
+        Page(
+            book_id=staged.id,
+            volume_number=1,
+            page_number=109,
+            text_raw="نص الأصل ص 109",
+            text_normalised=normalise_arabic_persian("نص الأصل ص 109"),
+            source_url="https://lib.eshia.ir/86022/1/109",
+            checksum="u109",
+        )
+    )
+    audit_db.commit()
+
+    # Works via internal book_id, numeric eshia_id passed as book_id, AND explicit source_book_id
+    p1 = get_page(book_id=staged.id, volume=1, page=109, db=audit_db)
+    p2 = get_page(book_id=86022, volume=1, page=109, db=audit_db)
+    p3 = get_page(source_book_id="86022", volume=1, page=109, db=audit_db)
+    assert p1 is not None and p2 is not None and p3 is not None
+    assert p1["eshia_id"] == "86022"
+    assert p2["text"] == "نص الأصل ص 109"
+    assert p3["provenance"]["action"] == "STAGE_ONLY"
+    assert "p. 109" in (p3["provenance"]["trap"] or "")
+
+    m1 = get_book_metadata(book_id=86022, db=audit_db)
+    m2 = get_book_metadata(source_book_id="86022", db=audit_db)
+    assert m1 is not None and m2 is not None
+    assert m1["source_book_id"] == "86022"
+    assert m2["manifest"]["tier"] == "1B"
+
+
+def test_narrator_dossier_respects_zero_occurrences_and_compact_default(
+    audit_db: Session,
+) -> None:
+    d_zero = get_narrator_dossier(
+        name="زرارة بن أعين", include_occurrences_limit=0, db=audit_db
+    )
+    assert d_zero["status"] == "ok"
+    assert d_zero["mujam_occurrences"]["total"] == 1
+    assert d_zero["mujam_occurrences"]["returned"] == 0
+    assert d_zero["mujam_occurrences"]["items"] == []
+    assert d_zero["external_rijal_witnesses"]["resolved_total"] == 1
+

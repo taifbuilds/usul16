@@ -10,7 +10,9 @@ hides ambiguity behind a forced guess.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import os
 import re
+import threading
 from typing import Any
 
 from sqlalchemy import and_, case, func, or_, select
@@ -735,12 +737,55 @@ def _person_summary(
     }
 
 
+_CLUSTER_CACHE_LOCK = threading.Lock()
+_CLUSTER_CACHE_KEY: tuple[str, int, int] | None = None
+_CLUSTER_CACHE_MAP: dict[int, set[int]] | None = None
+
+
+def _sqlite_db_cache_key(db: Session) -> tuple[str, int, int] | None:
+    """Return (path, mtime_ns, size) for a file-backed SQLite DB, or None for :memory:."""
+    try:
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "sqlite":
+            return None
+        from sqlalchemy import text as _sql_text
+
+        row = db.execute(_sql_text("PRAGMA database_list")).first()
+        if not row or not row[2]:
+            return None
+        db_file = str(row[2])
+        st = os.stat(db_file)
+        return (db_file, st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
+def _cached_same_person_clusters(
+    db: Session, person_ids: set[int]
+) -> dict[int, set[int]]:
+    """Return same_person_as clusters, caching the static union-find for file DBs."""
+    global _CLUSTER_CACHE_KEY, _CLUSTER_CACHE_MAP
+    if not person_ids:
+        return {}
+    cache_key = _sqlite_db_cache_key(db)
+    if cache_key is None:
+        return same_person_clusters(db, person_ids)
+
+    with _CLUSTER_CACHE_LOCK:
+        if _CLUSTER_CACHE_KEY != cache_key or _CLUSTER_CACHE_MAP is None:
+            _CLUSTER_CACHE_MAP = same_person_clusters(db, None)
+            _CLUSTER_CACHE_KEY = cache_key
+        full_map = _CLUSTER_CACHE_MAP
+
+    return {pid: full_map.get(pid, {pid}) for pid in person_ids}
+
+
 def _load_person_metadata(
     db: Session, person_ids: set[int]
 ) -> tuple[dict[int, Person], dict[int, PersonGeneration], dict[int, set[int]]]:
     if not person_ids:
         return {}, {}, {}
-    clusters = same_person_clusters(db, person_ids)
+    clusters = _cached_same_person_clusters(db, person_ids)
     expanded_ids = set(person_ids)
     for members in clusters.values():
         expanded_ids.update(members)
@@ -1245,8 +1290,10 @@ def get_narrator_dossier(
     person_id: int | None = None,
     name: str | None = None,
     max_matches: int = 10,
-    include_occurrences_limit: int = 40,
-    max_entry_text_chars: int = 4000,
+    include_occurrences_limit: int = 15,
+    max_entry_text_chars: int = 1500,
+    max_primary_per_book: int = 2,
+    verbose: bool = False,
     resolver_version: str = PERSON_RESOLVER_VERSION,
 ) -> dict[str, Any]:
     """Return a canonical Person dossier with tabaqat and side-by-side rijal evidence.
@@ -1254,7 +1301,18 @@ def get_narrator_dossier(
     Accepts either `person_id` or `name`. If `name` matches multiple distinct
     individuals without a single unambiguous canonical non-proxy hit, returns
     ranked disambiguation candidates instead of silently conflating homonyms.
+
+    By default returns compact, high-signal verbatim excerpts (~15–30 KB) so
+    parallel MCP batches do not flood client buffers; set `verbose=True` for
+    longer Mu'jam text, extra occurrences, and full external witness lists.
     """
+    if verbose:
+        max_entry_text_chars = max(max_entry_text_chars, 4000)
+        max_primary_per_book = max(max_primary_per_book, 3)
+        include_occurrences_limit = max(include_occurrences_limit, 40)
+    include_occurrences_limit = max(0, min(include_occurrences_limit, 100))
+    max_matches = max(1, min(max_matches, 25))
+
     if person_id is None and (not name or not name.strip()):
         return {"status": "error", "error": "Provide either person_id or name."}
 
@@ -1299,7 +1357,7 @@ def get_narrator_dossier(
     if target is None:
         return {"status": "not_found", "person_id": person_id}
 
-    clusters = same_person_clusters(db, {target.id})
+    clusters = _cached_same_person_clusters(db, {target.id})
     cluster_ids = sorted(clusters.get(target.id, {target.id}))
     cluster_root = min(cluster_ids)
 
@@ -1544,25 +1602,26 @@ def get_narrator_dossier(
             )
             or 0
         )
-        occ_rows = list(
-            db.scalars(
-                select(RijalOccurrence)
-                .where(RijalOccurrence.entry_id.in_(mujam_entry_ids))
-                .order_by(RijalOccurrence.direction, RijalOccurrence.id)
-                .limit(include_occurrences_limit)
+        if include_occurrences_limit > 0:
+            occ_rows = list(
+                db.scalars(
+                    select(RijalOccurrence)
+                    .where(RijalOccurrence.entry_id.in_(mujam_entry_ids))
+                    .order_by(RijalOccurrence.direction, RijalOccurrence.id)
+                    .limit(include_occurrences_limit)
+                )
             )
-        )
-        occurrences_payload = [
-            {
-                "entry_id": o.entry_id,
-                "direction": o.direction,
-                "related_name_raw": o.related_name_raw,
-                "source_ref_raw": o.source_ref_raw,
-                "evidence_text_raw": o.evidence_text_raw,
-                "confidence": o.confidence,
-            }
-            for o in occ_rows
-        ]
+            occurrences_payload = [
+                {
+                    "entry_id": o.entry_id,
+                    "direction": o.direction,
+                    "related_name_raw": o.related_name_raw,
+                    "source_ref_raw": o.source_ref_raw,
+                    "evidence_text_raw": o.evidence_text_raw,
+                    "confidence": o.confidence,
+                }
+                for o in occ_rows
+            ]
 
     # Corpus appearance counts across collections (fast indexed join on MentionResolution.person_id)
     mention_rows = list(
@@ -1620,7 +1679,65 @@ def get_narrator_dossier(
         db,
         target.canonical_name_ar,
         extra_query_names=extra_names,
+        max_per_book=max_primary_per_book,
+        window_radius=750 if verbose else 450,
     )
+
+    # Compact external witness & Mu'jam representations by default so a single
+    # prolific narrator (e.g. Zurara with 62 Kashshi index rows) does not dump
+    # 200 KB of repetitive metadata over stdio.
+    ext_book_counts = Counter(
+        (w.get("book_source_id") or "external", w.get("link_type") or "unknown")
+        for w in external_witnesses_resolved
+    )
+    if not verbose:
+        compact_mujam = [
+            {k: v for k, v in entry.items() if k != "statements"}
+            | {"statement_count": len(entry.get("statements", []))}
+            for entry in mujam_entries
+        ]
+        # Keep up to 3 external witnesses per source book (all counts still reported)
+        per_ext_book: Counter[str] = Counter()
+        compact_ext_resolved = []
+        for w in external_witnesses_resolved:
+            bk = w.get("book_source_id") or "external"
+            if per_ext_book[bk] < 3:
+                compact_ext_resolved.append(
+                    {
+                        "entry_id": w["entry_id"],
+                        "book_source_id": w["book_source_id"],
+                        "book_title_ar": w["book_title_ar"],
+                        "link_type": w["link_type"],
+                        "entry_number": w["entry_number"],
+                        "title_raw": w["title_raw"],
+                        "citation": w["citation"],
+                    }
+                )
+            per_ext_book[bk] += 1
+        compact_ext_candidates = [
+            {
+                "entry_id": w["entry_id"],
+                "book_source_id": w["book_source_id"],
+                "title_raw": w["title_raw"],
+                "citation": w["citation"],
+            }
+            for w in external_witnesses_candidate[:5]
+        ]
+        # Deduplicate repetitive metadata-only rows in statements_side_by_side
+        meta_per_source: Counter[str] = Counter()
+        compact_side_by_side = []
+        for row in statements_side_by_side:
+            if row["witness_layer"] == "external_rijal_metadata_witness":
+                src = row["source_name"]
+                if meta_per_source[src] >= 3:
+                    continue
+                meta_per_source[src] += 1
+            compact_side_by_side.append(row)
+    else:
+        compact_mujam = mujam_entries
+        compact_ext_resolved = external_witnesses_resolved
+        compact_ext_candidates = external_witnesses_candidate
+        compact_side_by_side = statements_side_by_side
 
     return {
         "status": "ok",
@@ -1660,14 +1777,19 @@ def get_narrator_dossier(
                 "shared_count": sf.shared_count,
                 "ambiguous_by_construction": sf.shared_count > 1,
             }
-            for sf in surface_forms
+            for sf in surface_forms[: (len(surface_forms) if verbose else 15)]
         ],
         "primary_rijal_witnesses": primary_rijal_witnesses,
-        "statements_side_by_side": statements_side_by_side,
-        "mujam_entries": mujam_entries,
+        "statements_side_by_side": compact_side_by_side,
+        "mujam_entries": compact_mujam,
         "external_rijal_witnesses": {
-            "resolved_or_typed": external_witnesses_resolved,
-            "ambiguous_candidates": external_witnesses_candidate,
+            "resolved_total": len(external_witnesses_resolved),
+            "resolved_by_book": {
+                f"{bk}:{lt}": cnt for (bk, lt), cnt in sorted(ext_book_counts.items())
+            },
+            "resolved_or_typed": compact_ext_resolved,
+            "ambiguous_candidates_total": len(external_witnesses_candidate),
+            "ambiguous_candidates": compact_ext_candidates,
         },
         "mujam_occurrences": {
             "total": occurrences_total,

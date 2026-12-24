@@ -17,23 +17,26 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, joinedload, sessionmaker
 from sqlalchemy.pool import NullPool
 
 import anyio
 
 from eshia_research.config import get_settings
 from eshia_research.mcp.audit import (
+    _attribution_metadata,
+    _manifest_for_book,
     audit_claim_cluster as _audit_claim_cluster,
     get_hadith_dossier as _get_hadith_dossier,
     get_narrator_dossier as _get_narrator_dossier,
     search_reference_texts as _search_reference_texts,
 )
-from eshia_research.models import Book, Page
+from eshia_research.models import Book, BookAuthor, Page
 from eshia_research.search import search_pages
 
 try:
@@ -45,6 +48,7 @@ except ImportError:  # pragma: no cover - fallback for mcp 1.x or missing extra
         _MCPServerClass = None  # type: ignore[assignment]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]  # .../eshia-research
+_FACTORY_LOCK = threading.Lock()
 _RO_ENGINE: Engine | None = None
 _RO_SESSION_FACTORY: sessionmaker[Session] | None = None
 _RO_ENGINE_KEY: str | None = None
@@ -110,15 +114,16 @@ def _get_readonly_session_factory() -> sessionmaker[Session]:
     global _RO_ENGINE, _RO_SESSION_FACTORY, _RO_ENGINE_KEY
     resolved = resolve_database_path()
     key = str(resolved) if resolved is not None else get_settings().database_url
-    if _RO_SESSION_FACTORY is None or _RO_ENGINE_KEY != key:
-        if _RO_ENGINE is not None:
-            _RO_ENGINE.dispose()
-        _RO_ENGINE = make_readonly_engine(resolved)
-        _RO_SESSION_FACTORY = sessionmaker(
-            bind=_RO_ENGINE, autoflush=False, autocommit=False
-        )
-        _RO_ENGINE_KEY = key
-    return _RO_SESSION_FACTORY
+    with _FACTORY_LOCK:
+        if _RO_SESSION_FACTORY is None or _RO_ENGINE_KEY != key:
+            if _RO_ENGINE is not None:
+                _RO_ENGINE.dispose()
+            _RO_ENGINE = make_readonly_engine(resolved)
+            _RO_SESSION_FACTORY = sessionmaker(
+                bind=_RO_ENGINE, autoflush=False, autocommit=False
+            )
+            _RO_ENGINE_KEY = key
+        return _RO_SESSION_FACTORY
 
 
 @contextmanager
@@ -173,19 +178,53 @@ def search_library(
         ]
 
 
-def get_page(
-    book_id: int,
-    volume: int,
-    page: int,
+def _resolve_book(
+    session: Session,
     *,
+    book_id: int | None = None,
+    source_book_id: str | None = None,
+) -> Book | None:
+    """Resolve a Book by explicit `source_book_id`, internal `Book.id`, or numeric `eshia_id`."""
+    if source_book_id and str(source_book_id).strip():
+        return session.scalar(
+            select(Book)
+            .options(joinedload(Book.category))
+            .where(Book.source_book_id == str(source_book_id).strip())
+        )
+    if book_id is None:
+        return None
+    book = session.get(Book, book_id)
+    if book is not None:
+        return book
+    # Convenience fallback: callers often pass the eShia ID (e.g. 86022 or 14028) as book_id
+    return session.scalar(
+        select(Book)
+        .options(joinedload(Book.category))
+        .where(Book.source_book_id == str(book_id))
+    )
+
+
+def get_page(
+    book_id: int | None = None,
+    volume: int = 1,
+    page: int = 1,
+    *,
+    source_book_id: str | None = None,
     db: Session | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch the exact text of one book/volume/page, with its citation."""
+    """Fetch the exact text of one book/volume/page, with citation and manifest caveats.
+
+    Accepts either internal `book_id` (e.g. 1178) or eShia `source_book_id`
+    (e.g. `"86022"` or `book_id=86022`).
+    """
     with readonly_session(db) as session:
+        book = _resolve_book(session, book_id=book_id, source_book_id=source_book_id)
+        if book is None:
+            return None
         row = (
             session.query(Page)
             .filter(
-                Page.book_id == book_id,
+                Page.book_id == book.id,
                 Page.volume_number == volume,
                 Page.page_number == page,
             )
@@ -193,36 +232,68 @@ def get_page(
         )
         if row is None:
             return None
+        manifest_meta = _manifest_for_book(book)
+        attr = _attribution_metadata(book.source_book_id, manifest_meta) if manifest_meta else {}
         return {
+            "book_id": book.id,
+            "eshia_id": book.source_book_id,
             "text": row.text_raw,
             "citation": Citation(
-                book_title=row.book.title_original,
-                authors=[a.name_original for a in row.book.authors],
+                book_title=manifest_meta.get("title_ar") or book.title_original,
+                authors=(
+                    [manifest_meta["author_ah"]]
+                    if manifest_meta.get("author_ah")
+                    else [a.name_original for a in book.authors]
+                ),
                 volume_number=row.volume_number,
                 page_number=row.page_number,
                 source_url=row.source_url,
             ).__dict__,
+            "provenance": {
+                "tier": manifest_meta.get("tier"),
+                "sprint": manifest_meta.get("sprint"),
+                "graph_partition": manifest_meta.get("graph_partition"),
+                **attr,
+            }
+            if manifest_meta
+            else None,
         }
 
 
 def get_book_metadata(
-    book_id: int,
+    book_id: int | None = None,
     *,
+    source_book_id: str | None = None,
     db: Session | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch a book's metadata (title, authors, category, volume count, source URL)."""
+    """Fetch a book's metadata by internal `book_id` or eShia `source_book_id`."""
     with readonly_session(db) as session:
-        book = session.get(Book, book_id)
+        book = _resolve_book(session, book_id=book_id, source_book_id=source_book_id)
         if book is None:
             return None
+        manifest_meta = _manifest_for_book(book)
+        attr = _attribution_metadata(book.source_book_id, manifest_meta) if manifest_meta else {}
         return {
             "id": book.id,
             "source_book_id": book.source_book_id,
-            "title": book.title_original,
-            "authors": [a.name_original for a in book.authors],
+            "title": manifest_meta.get("title_ar") or book.title_original,
+            "authors": (
+                [manifest_meta["author_ah"]]
+                if manifest_meta.get("author_ah")
+                else [a.name_original for a in book.authors]
+            ),
             "category": book.category.name_original if book.category else None,
             "volume_count": book.volume_count,
             "source_url": book.source_url,
+            "manifest": {
+                "tier": manifest_meta.get("tier"),
+                "sprint": manifest_meta.get("sprint"),
+                "edition_note": manifest_meta.get("edition_note"),
+                "graph_partition": manifest_meta.get("graph_partition"),
+                **attr,
+            }
+            if manifest_meta
+            else None,
         }
 
 
@@ -261,7 +332,8 @@ def get_narrator_dossier(
     person_id: int | None = None,
     name: str | None = None,
     max_matches: int = 10,
-    include_occurrences_limit: int = 40,
+    include_occurrences_limit: int = 15,
+    verbose: bool = False,
     *,
     db: Session | None = None,
 ) -> dict[str, Any]:
@@ -277,6 +349,7 @@ def get_narrator_dossier(
             name=name,
             max_matches=max_matches,
             include_occurrences_limit=include_occurrences_limit,
+            verbose=verbose,
         )
 
 
@@ -358,13 +431,27 @@ def build_mcp_server() -> Any:
         ),
     )
 
+    # Bound concurrent worker threads so huge parallel tool bursts (e.g. 50+ calls
+    # in one turn) queue smoothly without starving the stdio event loop or SQLite.
+    db_semaphore = anyio.Semaphore(8)
+
+    async def _run_safe(fn):
+        async with db_semaphore:
+            try:
+                return await anyio.to_thread.run_sync(fn)
+            except Exception as exc:
+                return {
+                    "status": "error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
     @mcp_app.tool(name="get_hadith_dossier")
     async def mcp_get_hadith_dossier(
         public_id: str,
         include_unmatched_commentaries: bool = False,
     ) -> dict[str, Any]:
         """Retrieve a complete source-verifiable hadith dossier: raw/effective isnad & matn, parsed chain_nodes, ranked Person resolutions + dalil, Mashyakha proposals, gradings, and aligned Mir'at/Mazandarani sharh."""
-        dossier = await anyio.to_thread.run_sync(
+        dossier = await _run_safe(
             lambda: get_hadith_dossier(
                 public_id=public_id,
                 include_unmatched_commentaries=include_unmatched_commentaries,
@@ -379,15 +466,17 @@ def build_mcp_server() -> Any:
         person_id: int | None = None,
         name: str | None = None,
         max_matches: int = 10,
-        include_occurrences_limit: int = 40,
+        include_occurrences_limit: int = 15,
+        verbose: bool = False,
     ) -> dict[str, Any]:
-        """Retrieve a canonical Person dossier by `person_id` or Arabic `name`: same_person cluster, tabaqat intervals, surface-form ambiguity, and all Mu'jam + external rijal statements side by side."""
-        return await anyio.to_thread.run_sync(
+        """Retrieve a canonical Person dossier by `person_id` or Arabic `name`: same_person cluster, tabaqat intervals, surface-form ambiguity, and Mu'jam + Sprint 1/2 primary rijal statements side by side (compact by default; set verbose=True for full raw dumps)."""
+        return await _run_safe(
             lambda: get_narrator_dossier(
                 person_id=person_id,
                 name=name,
                 max_matches=max_matches,
                 include_occurrences_limit=include_occurrences_limit,
+                verbose=verbose,
             )
         )
 
@@ -400,7 +489,7 @@ def build_mcp_server() -> Any:
         include_uncertain: bool = False,
     ) -> dict[str, Any]:
         """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats."""
-        return await anyio.to_thread.run_sync(
+        return await _run_safe(
             lambda: audit_claim_cluster(
                 query=query,
                 public_ids=public_ids,
@@ -422,7 +511,7 @@ def build_mcp_server() -> Any:
         limit: int = 20,
     ) -> dict[str, Any]:
         """Search staged classical rijal, hadith/ghayba, tafsir/qira'at, and kalam/usul texts (Sprints 1-2; optionally 14036) via FTS5 with optional tiers/sprints/actions filters, returning verbatim passages with action, graph_partition, digital_warning, and trap metadata."""
-        return await anyio.to_thread.run_sync(
+        return await _run_safe(
             lambda: search_reference_texts(
                 query=query,
                 source_book_ids=source_book_ids,
@@ -437,29 +526,53 @@ def build_mcp_server() -> Any:
 
     @mcp_app.tool(name="search_library")
     async def mcp_search_library(query: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Search the mirrored library for Arabic or English text, returning citable snippets."""
-        return await anyio.to_thread.run_sync(
-            lambda: search_library(query=query, limit=limit)
-        )
+        """Search the mirrored public library for Arabic or English text, returning citable snippets."""
+        res = await _run_safe(lambda: search_library(query=query, limit=limit))
+        if isinstance(res, dict) and res.get("status") == "error":
+            return [res]
+        return res
 
     @mcp_app.tool(name="get_page")
-    async def mcp_get_page(book_id: int, volume: int, page: int) -> dict[str, Any]:
-        """Fetch the verbatim printed text of one book/volume/page with its citation."""
-        result = await anyio.to_thread.run_sync(
-            lambda: get_page(book_id=book_id, volume=volume, page=page)
+    async def mcp_get_page(
+        volume: int,
+        page: int,
+        book_id: int | None = None,
+        source_book_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the verbatim printed text of one book/volume/page with citation and manifest caveats. Accepts internal `book_id` OR eShia `source_book_id` (e.g. '86022' or book_id=86022)."""
+        result = await _run_safe(
+            lambda: get_page(
+                book_id=book_id,
+                volume=volume,
+                page=page,
+                source_book_id=source_book_id,
+            )
         )
         if result is None:
-            return {"status": "not_found", "book_id": book_id, "volume": volume, "page": page}
+            return {
+                "status": "not_found",
+                "book_id": book_id,
+                "source_book_id": source_book_id,
+                "volume": volume,
+                "page": page,
+            }
         return result
 
     @mcp_app.tool(name="get_book_metadata")
-    async def mcp_get_book_metadata(book_id: int) -> dict[str, Any]:
-        """Fetch metadata (title, authors, category, volume count, source URL) for one book."""
-        result = await anyio.to_thread.run_sync(
-            lambda: get_book_metadata(book_id=book_id)
+    async def mcp_get_book_metadata(
+        book_id: int | None = None,
+        source_book_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch metadata (title, authors, category, volume count, source URL, manifest caveats) by internal `book_id` or eShia `source_book_id`."""
+        result = await _run_safe(
+            lambda: get_book_metadata(book_id=book_id, source_book_id=source_book_id)
         )
         if result is None:
-            return {"status": "not_found", "book_id": book_id}
+            return {
+                "status": "not_found",
+                "book_id": book_id,
+                "source_book_id": source_book_id,
+            }
         return result
 
     return mcp_app
