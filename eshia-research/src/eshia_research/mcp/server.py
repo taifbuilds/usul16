@@ -22,6 +22,9 @@ from typing import Any
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
+
+import anyio
 
 from eshia_research.config import get_settings
 from eshia_research.mcp.audit import (
@@ -89,10 +92,10 @@ def make_readonly_engine(db_path: str | Path | None = None) -> Engine:
             conn.execute("PRAGMA query_only = ON")
             return conn
 
-        engine = create_engine("sqlite://", creator=_connect)
+        engine = create_engine("sqlite://", creator=_connect, poolclass=NullPool)
     else:
         url = get_settings().database_url
-        engine = create_engine(url)
+        engine = create_engine(url, poolclass=NullPool if url.startswith("sqlite") else None)
         if url.startswith("sqlite"):
             @event.listens_for(engine, "connect")
             def _set_query_only(dbapi_conn, _record) -> None:
@@ -356,36 +359,40 @@ def build_mcp_server() -> Any:
     )
 
     @mcp_app.tool(name="get_hadith_dossier")
-    def mcp_get_hadith_dossier(
+    async def mcp_get_hadith_dossier(
         public_id: str,
         include_unmatched_commentaries: bool = False,
     ) -> dict[str, Any]:
         """Retrieve a complete source-verifiable hadith dossier: raw/effective isnad & matn, parsed chain_nodes, ranked Person resolutions + dalil, Mashyakha proposals, gradings, and aligned Mir'at/Mazandarani sharh."""
-        dossier = get_hadith_dossier(
-            public_id=public_id,
-            include_unmatched_commentaries=include_unmatched_commentaries,
+        dossier = await anyio.to_thread.run_sync(
+            lambda: get_hadith_dossier(
+                public_id=public_id,
+                include_unmatched_commentaries=include_unmatched_commentaries,
+            )
         )
         if dossier is None:
             return {"status": "not_found", "public_id": public_id}
         return dossier
 
     @mcp_app.tool(name="get_narrator_dossier")
-    def mcp_get_narrator_dossier(
+    async def mcp_get_narrator_dossier(
         person_id: int | None = None,
         name: str | None = None,
         max_matches: int = 10,
         include_occurrences_limit: int = 40,
     ) -> dict[str, Any]:
         """Retrieve a canonical Person dossier by `person_id` or Arabic `name`: same_person cluster, tabaqat intervals, surface-form ambiguity, and all Mu'jam + external rijal statements side by side."""
-        return get_narrator_dossier(
-            person_id=person_id,
-            name=name,
-            max_matches=max_matches,
-            include_occurrences_limit=include_occurrences_limit,
+        return await anyio.to_thread.run_sync(
+            lambda: get_narrator_dossier(
+                person_id=person_id,
+                name=name,
+                max_matches=max_matches,
+                include_occurrences_limit=include_occurrences_limit,
+            )
         )
 
     @mcp_app.tool(name="audit_claim_cluster")
-    def mcp_audit_claim_cluster(
+    async def mcp_audit_claim_cluster(
         query: str | None = None,
         public_ids: list[str] | None = None,
         source_book_ids: list[str] | None = None,
@@ -393,16 +400,18 @@ def build_mcp_server() -> Any:
         include_uncertain: bool = False,
     ) -> dict[str, Any]:
         """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats."""
-        return audit_claim_cluster(
-            query=query,
-            public_ids=public_ids,
-            source_book_ids=source_book_ids,
-            limit=limit,
-            include_uncertain=include_uncertain,
+        return await anyio.to_thread.run_sync(
+            lambda: audit_claim_cluster(
+                query=query,
+                public_ids=public_ids,
+                source_book_ids=source_book_ids,
+                limit=limit,
+                include_uncertain=include_uncertain,
+            )
         )
 
     @mcp_app.tool(name="search_reference_texts")
-    def mcp_search_reference_texts(
+    async def mcp_search_reference_texts(
         query: str,
         source_book_ids: list[str] | None = None,
         tiers: list[str] | None = None,
@@ -413,34 +422,42 @@ def build_mcp_server() -> Any:
         limit: int = 20,
     ) -> dict[str, Any]:
         """Search staged classical rijal, hadith/ghayba, tafsir/qira'at, and kalam/usul texts (Sprints 1-2; optionally 14036) via FTS5 with optional tiers/sprints/actions filters, returning verbatim passages with action, graph_partition, digital_warning, and trap metadata."""
-        return search_reference_texts(
-            query=query,
-            source_book_ids=source_book_ids,
-            tiers=tiers,
-            sprints=sprints,
-            actions=actions,
-            include_mujam=include_mujam,
-            phrase=phrase,
-            limit=limit,
+        return await anyio.to_thread.run_sync(
+            lambda: search_reference_texts(
+                query=query,
+                source_book_ids=source_book_ids,
+                tiers=tiers,
+                sprints=sprints,
+                actions=actions,
+                include_mujam=include_mujam,
+                phrase=phrase,
+                limit=limit,
+            )
         )
 
     @mcp_app.tool(name="search_library")
-    def mcp_search_library(query: str, limit: int = 20) -> list[dict[str, Any]]:
+    async def mcp_search_library(query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search the mirrored library for Arabic or English text, returning citable snippets."""
-        return search_library(query=query, limit=limit)
+        return await anyio.to_thread.run_sync(
+            lambda: search_library(query=query, limit=limit)
+        )
 
     @mcp_app.tool(name="get_page")
-    def mcp_get_page(book_id: int, volume: int, page: int) -> dict[str, Any]:
+    async def mcp_get_page(book_id: int, volume: int, page: int) -> dict[str, Any]:
         """Fetch the verbatim printed text of one book/volume/page with its citation."""
-        result = get_page(book_id=book_id, volume=volume, page=page)
+        result = await anyio.to_thread.run_sync(
+            lambda: get_page(book_id=book_id, volume=volume, page=page)
+        )
         if result is None:
             return {"status": "not_found", "book_id": book_id, "volume": volume, "page": page}
         return result
 
     @mcp_app.tool(name="get_book_metadata")
-    def mcp_get_book_metadata(book_id: int) -> dict[str, Any]:
+    async def mcp_get_book_metadata(book_id: int) -> dict[str, Any]:
         """Fetch metadata (title, authors, category, volume count, source URL) for one book."""
-        result = get_book_metadata(book_id=book_id)
+        result = await anyio.to_thread.run_sync(
+            lambda: get_book_metadata(book_id=book_id)
+        )
         if result is None:
             return {"status": "not_found", "book_id": book_id}
         return result

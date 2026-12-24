@@ -387,34 +387,52 @@ def _query_primary_rijal_witnesses(
             select(Book).where(Book.source_book_id.in_(ALL_RIJAL_SPINE_SOURCE_BOOK_IDS))
         )
     }
-    witnesses: list[dict[str, Any]] = []
+    present_sids = [sid for sid in ALL_RIJAL_SPINE_SOURCE_BOOK_IDS if sid in books_by_sid]
+    if not present_sids:
+        return []
+
     candidate_pool_size = max(max_per_book * 4, 12)
+    # Batch FTS5 across all rijal spine books in ONE query per name variant
+    # (instead of 12+ sequential per-book SQLite round trips) so parallel bursts
+    # of get_narrator_dossier stay sub-second and never stall stdio MCP clients.
+    page_ids_by_sid: dict[str, list[int]] = defaultdict(list)
+    matched_term_by_page: dict[int, str] = {}
 
-    for sid in ALL_RIJAL_SPINE_SOURCE_BOOK_IDS:
-        book = books_by_sid.get(sid)
-        if book is None:
-            continue
-        manifest_meta = _manifest_for_book(book)
-        attr = _attribution_metadata(sid, manifest_meta)
-
-        matched_page_ids: list[int] = []
-        matched_term_by_page: dict[int, str] = {}
-
+    if use_fts:
+        all_found_pids: list[int] = []
+        seen_pids: set[int] = set()
         for term in query_terms:
-            if use_fts:
-                pids = search_pages_fts(
-                    db,
-                    term,
-                    source_book_ids=[sid],
-                    limit=candidate_pool_size,
-                    phrase=True,
-                )
-            else:
+            pids = search_pages_fts(
+                db,
+                term,
+                source_book_ids=present_sids,
+                limit=candidate_pool_size * len(present_sids),
+                phrase=True,
+            )
+            for pid in pids:
+                if pid not in seen_pids:
+                    seen_pids.add(pid)
+                    all_found_pids.append(pid)
+                    matched_term_by_page[pid] = term
+        if not all_found_pids:
+            return []
+        order_map = {pid: idx for idx, pid in enumerate(all_found_pids)}
+        pages_by_sid: dict[str, list[Page]] = defaultdict(list)
+        for page in db.scalars(
+            select(Page).options(joinedload(Page.book)).where(Page.id.in_(all_found_pids))
+        ):
+            pages_by_sid[page.book.source_book_id].append(page)
+    else:
+        order_map = {}
+        pages_by_sid = defaultdict(list)
+        for sid in present_sids:
+            book = books_by_sid[sid]
+            seen_book_pids: set[int] = set()
+            for term in query_terms:
                 norm_t = normalise_arabic_persian(term)
-                pids = [
-                    int(pid)
-                    for (pid,) in db.execute(
-                        select(Page.id)
+                rows = list(
+                    db.scalars(
+                        select(Page)
                         .where(
                             Page.book_id == book.id,
                             Page.text_normalised.ilike(f"%{norm_t}%"),
@@ -422,21 +440,24 @@ def _query_primary_rijal_witnesses(
                         .order_by(Page.volume_number, Page.page_number)
                         .limit(candidate_pool_size)
                     )
-                ]
-            for pid in pids:
-                if pid not in matched_page_ids:
-                    matched_page_ids.append(pid)
-                    matched_term_by_page[pid] = term
-            if len(matched_page_ids) >= candidate_pool_size:
-                break
+                )
+                for page in rows:
+                    if page.id not in seen_book_pids:
+                        seen_book_pids.add(page.id)
+                        order_map[page.id] = len(order_map)
+                        matched_term_by_page[page.id] = term
+                        pages_by_sid[sid].append(page)
+                if len(seen_book_pids) >= candidate_pool_size:
+                    break
 
-        if not matched_page_ids:
+    witnesses: list[dict[str, Any]] = []
+    for sid in present_sids:
+        pages = pages_by_sid.get(sid, [])
+        if not pages:
             continue
-
-        order_map = {pid: idx for idx, pid in enumerate(matched_page_ids)}
-        pages = list(
-            db.scalars(select(Page).where(Page.id.in_(matched_page_ids)))
-        )
+        book = books_by_sid[sid]
+        manifest_meta = _manifest_for_book(book)
+        attr = _attribution_metadata(sid, manifest_meta)
         pages.sort(
             key=lambda p: _page_entry_priority_score(
                 p.text_raw or "", query_terms, order_map.get(p.id, 999)
