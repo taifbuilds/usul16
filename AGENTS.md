@@ -1,6 +1,6 @@
 ## Engineering Laws (Abdi, 23 Dec 2026)
 
-Before editing ANY code, prompt, or workflow file, read `ENGINEERING-LAWS.md` at the repository root and pass its 5-Question Pre-Edit Gate below. ENGINEERING-LAWS.md is governance for coding agents and architects only: NEVER inject it into production customer-facing LLM prompts (clinician chat, support reply prompts, ad copy prompts, reply banks).
+Before editing ANY code, prompt, or workflow file, read `ENGINEERING-LAWS.md` at the repository root and pass its 5-Question Pre-Edit Gate below. ENGINEERING-LAWS.md is governance for coding agents and architects only: NEVER inject it into production customer-facing LLM prompts (clinician chat, support reply prompts, ad copy prompts, reply banks). Also read the whole of `ZERO-SPAGHETTI-ARCHITECTURE.md` at the repository root; like ENGINEERING-LAWS.md, it is governance for coding agents and architects only and must never be injected into production customer-facing LLM prompts.
 
 ## Anti-Spaghetti & Root-Cause Protocol
 
