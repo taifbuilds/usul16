@@ -31,6 +31,9 @@ from eshia_research.config import get_settings
 from eshia_research.forensic_sweep import (
     run_forensic_sweep as _run_forensic_sweep,
 )
+from eshia_research.witness_ledger import (
+    compute_witness_ledger as _compute_witness_ledger,
+)
 from eshia_research.mcp.audit import (
     _attribution_metadata,
     _manifest_for_book,
@@ -469,6 +472,21 @@ def run_forensic_sweep(
     return result
 
 
+def compute_witness_ledger(
+    witness_ids: list[str],
+    *,
+    mode: str = "most_probable",
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Deterministically compute witness counts, distinct endpoints, shared lower links, and snippet hashes."""
+    with readonly_session(db) as session:
+        return _compute_witness_ledger(
+            session,
+            witness_ids=witness_ids,
+            mode=mode,
+        )
+
+
 def build_mcp_server() -> Any:
     """Create and configure the stdio MCP server with all read-only audit tools."""
     if _MCPServerClass is None:  # pragma: no cover
@@ -480,16 +498,26 @@ def build_mcp_server() -> Any:
         "usul16-audit-engine",
         instructions=(
             "Read-only scholarly audit engine over the local Usul16 / eShia corpus "
-            "(eshia_research.db). Enforce docs/audits/AUDIT_PROTOCOL.md on every session: "
-            "(1) zero prior religious commitments & no forced school labels — raw Pass 1 "
-            "evidence before Pass 2 rijal/theological overlays; "
-            "(2) mandatory 4-way conflict taxonomy: tanaqud (تناقض), taarud_zahiri "
+            "(eshia_research.db). Enforce docs/audits/AUDIT_PROTOCOL.md (v3.1 Judge Mode) "
+            "on every session: "
+            "(1) zero prior religious commitments & strict neutral judicial register "
+            "(no prosecutorial framing like 'kalam override', 'rebranding', 'weaponised', "
+            "or 'a priori axiom'); "
+            "(2) deterministic counts only — copy every witness total, distinct endpoint "
+            "count, and shared lower-link / dual-role transmitter claim verbatim from "
+            "compute_witness_ledger / run_forensic_sweep JSON (never hand-count in prose); "
+            "(3) strict witness & causal hygiene — never blend narrative details across "
+            "witnesses and never infer causation from biographical co-occurrence or "
+            "contested rijal text variants without independent proof; "
+            "(4) mandatory 4-way conflict taxonomy: tanaqud (تناقض), taarud_zahiri "
             "(تعارض ظاهري), ikhtilaf (اختلاف), adam_mulazama (عدم الملازمة); "
-            "(3) strict corpus-scoped negative statements citing exact source_book_id & "
+            "(5) strict corpus-scoped negative statements citing exact source_book_id & "
             "digital_warning (never 'Scholar X overlooked Y'); "
-            "(4) 4-level evidential separation (early circulation / attribution / "
+            "(6) 4-level evidential separation (early circulation / attribution / "
             "intended meaning / historical reality); "
-            "(5) symmetric cross-pillar comparisons only (raw vs raw, audited vs audited). "
+            "(7) mandatory Logical Reduction stage steelmanning competing schools, "
+            "stress-testing premises, and isolating irreducible axioms; "
+            "(8) symmetric cross-pillar comparisons only (raw vs raw, audited vs audited). "
             "Always cite hadith public_id, printed volume/page, source_url, digital_warning, "
             "action/QUARANTINE, attribution_status, and manifest trap notes."
         ),
@@ -661,7 +689,7 @@ def build_mcp_server() -> Any:
         include_supplemental_layers: bool = False,
         include_full_rijal_matrix: bool = False,
     ) -> dict[str, Any]:
-        """Run a 100% deterministic full-corpus forensic sweep across Four Books + all 37 Stage 2 chained books. Returns census totals, matn clustering & high_textual_coupling, split gap taxonomy, 3 sensitivity modes with vertex-disjoint independent paths, chronological strata, and programmatic Rijal chain survival buckets."""
+        """Run a 100% deterministic full-corpus forensic sweep across Four Books + all 41 Stage 2 chained books. Returns census totals, matn clustering & high_textual_coupling, split gap taxonomy, 3 sensitivity modes with vertex-disjoint independent paths, chronological strata, and programmatic Rijal chain survival buckets."""
         return await _run_safe(
             lambda: run_forensic_sweep(
                 queries=queries,
@@ -671,6 +699,19 @@ def build_mcp_server() -> Any:
                 include_quarantined=include_quarantined,
                 include_supplemental_layers=include_supplemental_layers,
                 include_full_rijal_matrix=include_full_rijal_matrix,
+            )
+        )
+
+    @mcp_app.tool(name="compute_witness_ledger")
+    async def mcp_compute_witness_ledger(
+        witness_ids: list[str],
+        mode: str = "most_probable",
+    ) -> dict[str, Any]:
+        """Deterministically compute exact witness counts, per-book breakdown, deduplicated companion endpoints below the Imam, shared lower links across both endpoint & intermediary roles, narrator profiles, and per-witness verbatim snippet hashes for any list of verified witness UIDs (`alkafi-*`, `tahdhib-*`, `faqih-*`, `istibsar-*`, `staged:*`)."""
+        return await _run_safe(
+            lambda: compute_witness_ledger(
+                witness_ids=witness_ids,
+                mode=mode,
             )
         )
 

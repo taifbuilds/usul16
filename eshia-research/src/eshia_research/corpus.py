@@ -175,6 +175,8 @@ SPRINT34_KALAM_USUL_SOURCE_BOOK_IDS = (
     "15176",  # Rasa'il fi al-Ghayba (al-Mufid)
     "10040",  # al-Masa'il al-Sarawiyya (al-Mufid)
     "15171",  # Rasa'il al-Sharif al-Murtada
+    "10431",  # Tanzih al-Anbiya' (al-Sharif al-Murtada)
+    "15202",  # 'Adam Sahw al-Nabi (al-Shaykh al-Mufid)
     "71402",  # Kashf al-Murad fi Sharh Tajrid al-I'tiqad (al-'Allama al-Hilli)
     "27005",  # Mabadi' al-Wusul ila 'Ilm al-Usul (al-'Allama al-Hilli)
     "27782",  # al-Fawa'id al-Madaniyya (al-Astarabadi)
