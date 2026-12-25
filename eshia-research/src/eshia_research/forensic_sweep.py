@@ -73,6 +73,7 @@ from eshia_research.models import (
     Page,
     Person,
     PersonEntryLink,
+    PersonSurfaceForm,
     RijalEntry,
     RijalStatement,
     StagedChain,
@@ -216,6 +217,25 @@ SWEEP_PRESETS: dict[str, list[str]] = {
 }
 
 # Optional precision regexes per surgical claim preset (applied on normalised matn_norm)
+_INLINE_HAMISH_STRIP_RE = re.compile(
+    r"(?:\*\s*\(\s*هامش\s*\)|\(\s*هامش\s*\)\s*(?:\[\s*[0-9٠-٩۰-۹]+\s*\]|\(\s*[0-9٠-٩۰-۹]+\s*\))).*$",
+    re.DOTALL,
+)
+_LIST_SUCCESSION_CUE_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:الائمة|الاوصياء|اثنا\s+عشر|اثني\s+عشر|لوح|احد\s+عشر|القائم|الخلف|"
+        r"اسماء|اولهم|اخرهم|التاسع|الثاني\s+عشر|الحج[ةه]|اكمل\s+ذلك\s+بابنه|لا\s+يكني|م\s*ح\s*م\s*د)"
+    )
+)
+_CLAIM_B_MULTI_IMAM_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:"
+        r"(?:الحسن\s+بن\s+علي|ابو\s+محمد).{0,90}(?:الخلف|الحج[ةه]|القائم|ابنه)|"
+        r"علي\s+بن\s+محمد.{0,70}الحسن\s+بن\s+علي|"
+        r"موسي\s+بن\s+جعفر.{0,90}علي\s+بن\s+موسي.{0,90}محمد\s+بن\s+علي"
+        r")"
+    )
+)
 SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
     "twelve-count": re.compile(
         normalise_arabic_persian(
@@ -233,9 +253,6 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
             r"(?:"
             r"لوح\s+فاطم|اللوح\s+الذي|اسماء\s+الاوصياء|اسم\s+ابي\s+واسم\s+بعلي|"
             r"لا\s+يكني\s+ولا\s+يسمي|م\s*ح\s*م\s*د|اكمل\s+ذلك\s+بابنه|"
-            r"(?:الحسن\s+بن\s+علي|ابو\s+محمد).{0,90}(?:الخلف|الحج[ةه]|القائم|ابنه)|"
-            r"علي\s+بن\s+محمد.{0,70}الحسن\s+بن\s+علي|"
-            r"موسي\s+بن\s+جعفر.{0,90}علي\s+بن\s+موسي.{0,90}محمد\s+بن\s+علي|"
             r"(?:ثلاث[ةه]|اربع[ةه])\s+اسماوهم\s+علي|اربع[ةه]\s+محمد|"
             r"اولهم\s+علي\s+بن\s+ابي\s+طالب.{0,120}(?:واخرهم|التاسع|القائم|الحسن)"
             r")"
@@ -255,6 +272,32 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
         )
     ),
 }
+
+
+def _strip_inline_hamish(text: str) -> str:
+    """Strip inline `* (هامش)` / `(هامش) [1]` footnote apparatus blocks from raw text."""
+    if not text or "هامش" not in text:
+        return text
+    return _INLINE_HAMISH_STRIP_RE.sub("", text).strip()
+
+
+def _matches_preset_filter(topic_preset: str | None, matn_norm: str) -> bool:
+    """Apply surgical precision filter for targeted sub-claim presets."""
+    if not topic_preset:
+        return True
+    pat = SWEEP_PRESET_FILTERS.get(topic_preset)
+    if pat is None:
+        return True
+    if pat.search(matn_norm):
+        return True
+    # For Claim B, multi-Imam mentions only qualify when accompanied by an explicit
+    # list/succession cue (preventing unrelated khums / anti-Waqifi anecdotes).
+    if topic_preset == "twelve-named-list":
+        return bool(
+            _CLAIM_B_MULTI_IMAM_RE.search(matn_norm)
+            and _LIST_SUCCESSION_CUE_RE.search(matn_norm)
+        )
+    return False
 
 # Normalised filler words & wrappers stripped before matn shingling
 _HONORIFIC_STRIP_RE = re.compile(
@@ -1078,6 +1121,151 @@ def _compute_sensitivity_mode(
     }
 
 
+_RIJAL_BIO_MAX_PAGE: dict[str, int] = {
+    "14028": 462,  # Najashi alphabetical index begins at p. 463
+    "12146": 452,  # Rijal al-Tusi indexes begin at p. 453
+    "14010": 284,  # Fihrist route-rating appendix begins at p. 285
+    "27444": 126,  # Ibn al-Ghada'iri indexes begin at p. 127
+    "14022": 446,  # Khulasa indexes begin at p. 447
+}
+_EXT_RIJAL_BOOK_TO_SBID: dict[str, str] = {
+    "ext-rijal-al-najashi": "14028",
+    "ext-rijal-al-kashshi": "10241",
+    "ext-rijal-al-tusi": "12146",
+    "ext-rijal-al-fihrist": "14010",
+    "ext-rijal-al-hilli": "14022",
+}
+_RIJAL_STMT_SOURCE_TO_SBID: dict[str, str] = {
+    "najashi": "14028",
+    "kashshi": "10241",
+    "tusi": "12146",
+    "ibn_al_ghadairi": "27444",
+    "allama_hilli": "14022",
+}
+_KUNYA_STRIP_MID_RE = re.compile(
+    normalise_arabic_persian(r"\s+(?:ابو|ابي|ابا)\s+(?:ال)?\S+")
+)
+_NISBA_TAIL_WORDS = frozenset(
+    normalise_arabic_persian(w)
+    for w in (
+        "القمي", "الكوفي", "البصري", "الرازي", "الهمداني", "الأشعري", "العطار",
+        "الأسدي", "الزيات", "الأهوازي", "الجعفي", "الثمالي", "البغدادي", "النيسابوري",
+        "التميمي", "الواسطي", "الساباطي", "الحلبي", "الدهقان", "الطحان", "السراج",
+        "البزاز", "الوشاء", "الخزاز", "الطيالسي", "الصيرفي", "المكفوف", "الضرير",
+        "الأعمى", "الأحول", "العبدي", "النخعي", "البجلي", "الكندي", "القرشي",
+        "الهاشمي", "العلوي", "الأزدي", "الطائي", "الخثعمي", "الثقفي", "الأنصاري",
+        "المدائني", "الحميري", "الشعيري", "الكناني", "العبسي", "الجوهري", "اللؤلؤي",
+        "الصائغ", "القطان", "الحذاء", "البياع", "الزراري", "البرقي", "الكليني",
+        "الصدوق", "القزويني", "الحناط", "البرنسي", "البطائني", "الماجلوي",
+        "ماجيلويه", "الكاهلي", "التغلبي", "القرشي", "المخزومي", "الفزاري",
+        "العجلي", "السلولي", "السلمي", "الخولاني", "الحضرمي", "الأنماطي",
+    )
+)
+_RIJAL_ROUTE_SPLIT_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:اخبرنا به|اخبرنا بكتابه|اخبرنا بكتبه|اخبرنا برواياته|اخبرنا بجميع|"
+        r"رويناه بالاسناد|رويناه بهذا الاسناد|وطريقه|طريقه|الطريق اليه|طريق الشيخ|"
+        r"رواه عنه|ضعيف ب|مجهول ب|=\s*ضعيف|=\s*مجهول)"
+    )
+)
+_TRANSMISSION_PREFIX_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:عن|حدثنا|حدثني|اخبرنا|اخبرني|طريق|رواه|روي عنه|روى عنه|مسموعة عن|في ترجمة|اخو|ذكره|من اصحاب)\s*$"
+    )
+)
+_ENTRY_HEADING_BEFORE_RE = re.compile(
+    r"(?:^|\n|[\[\(]\s*[0-9٠-٩۰-۹]+\s*[\]\)]|[0-9٠-٩۰-۹]{1,4}\s*[-–ـ.]\s*|[0-9٠-٩۰-۹]{1,4}\s+)\s*$"
+)
+_NEXT_ENTRY_BOUNDARY_RE = re.compile(
+    r"(?:\[\s*[0-9٠-٩۰-۹]{1,4}\s*\]|\n\s*[0-9٠-٩۰-۹]{1,4}\s*[-–ـ])"
+)
+_FIHRIST_BOOK_CUE_RE = re.compile(
+    normalise_arabic_persian(r"(?:له كتاب|له كتب|له اصل|اخبرنا به|رويناه)")
+)
+
+
+def _strip_kunya_and_laqab(name_norm: str) -> list[str]:
+    """Derive clean `ism + nasab` lookup phrases from a kunya/laqab-decorated name."""
+    if not name_norm:
+        return []
+    keys: list[str] = []
+
+    def _add(k: str) -> None:
+        k = " ".join(k.split()).strip()
+        if k and k not in keys:
+            keys.append(k)
+
+    tokens = name_norm.split()
+    # 1. Strip mid-string kunya (`محمد بن يحيى أبو جعفر العطار` -> `محمد بن يحيى العطار`)
+    no_kunya = " ".join(_KUNYA_STRIP_MID_RE.sub(" ", name_norm).split())
+    if no_kunya and no_kunya != name_norm:
+        _add(no_kunya)
+    _add(name_norm)
+
+    # 2. Strip trailing nisba/laqab tokens from both full and kunya-stripped forms
+    for base in (no_kunya, name_norm):
+        btoks = base.split()
+        while len(btoks) > 2 and btoks[-1] in _NISBA_TAIL_WORDS:
+            btoks = btoks[:-1]
+        if len(btoks) >= 2:
+            _add(" ".join(btoks))
+        # Special case: `محمد بن أبي عمير زياد` -> `محمد بن أبي عمير`
+        if (
+            len(btoks) >= 5
+            and btoks[1] == "بن"
+            and btoks[2] in (normalise_arabic_persian("أبي"), normalise_arabic_persian("أبو"))
+        ):
+            _add(" ".join(btoks[:4]))
+        # Core `ism + بن + father (+ بن + grandfather)`
+        if len(btoks) >= 5 and btoks[1] == "بن" and btoks[3] == "بن":
+            _add(" ".join(btoks[:5]))
+        if len(btoks) >= 3 and btoks[1] == "بن":
+            _add(" ".join(btoks[:3]))
+
+    return keys
+
+
+def _statement_matches_person(
+    quote_norm: str,
+    entry_name_norm: str,
+    core_keys: list[str],
+    expected_third_gen: str | None,
+) -> bool:
+    """Guard against homonym cross-bleed in linked `RijalStatement` rows."""
+    head = quote_norm[:110]
+    if expected_third_gen:
+        # If this person has `X بن Y بن Z`, reject a quote explicitly opening `X بن Y بن W` (W != Z)
+        m_q = re.match(r"^\S+\s+بن\s+\S+\s+بن\s+(\S+)", head)
+        if m_q and m_q.group(1) != expected_third_gen:
+            return False
+    for key in core_keys:
+        if len(key.split()) >= 2 and (key in head or (entry_name_norm and key == entry_name_norm)):
+            return True
+    # Allow single-word distinctive laqab/kunya (e.g. `السياري`, `الأعمش`) only if exact entry match
+    if core_keys and entry_name_norm and core_keys[0] == entry_name_norm:
+        return True
+    return False
+
+
+def _slice_fihrist_verdict(verdict_slice: str, book_route_ratings: dict[str, str]) -> str:
+    """Strictly isolate Fihrist (14010) route-transmission/rating clauses from personal verdicts."""
+    parts = _RIJAL_ROUTE_SPLIT_RE.split(verdict_slice, maxsplit=1)
+    bio_slice = parts[0]
+    if len(parts) > 1:
+        book_route_ratings.setdefault(
+            "14010", verdict_slice[len(bio_slice) :].strip()[:240]
+        )
+    clean_sents = []
+    for sent in re.split(r"[.،؛\n]+", bio_slice):
+        if re.search(normalise_arabic_persian(r"طريق"), sent) and re.search(
+            normalise_arabic_persian(r"(?:ضعيف|مجهول|صحيح|حسن)"), sent
+        ):
+            book_route_ratings.setdefault("14010", sent.strip()[:240])
+            continue
+        clean_sents.append(sent)
+    return " ".join(clean_sents)
+
+
 def _programmatic_rijal_join(
     db: Session,
     person_roots: set[int],
@@ -1086,6 +1274,14 @@ def _programmatic_rijal_join(
 ) -> dict[int, dict[str, Any]]:
     """Programmatically join every resolved narrator root against 14028, 10241, 12146,
     14010, 27444 (flagged disputed_attribution), 14022, and 14036 (Mu'jam).
+
+    Combines:
+      A) Person-linked structured `RijalStatement` rows (Najashi, Kashshi, Tusi,
+         Ibn al-Ghada'iri, Allama al-Hilli, Mu'jam) with homonym-grandfather guard.
+      B) Per-book exact-phrase Sprint 1 `pages_fts` lookups using stripped `ism + nasab`,
+         `PersonSurfaceForm` aliases, and linked `ext-rijal-*` entry headings, with strict
+         index-page exclusions and next-entry boundary slicing so neighbouring entries
+         cannot bleed verdicts across.
 
     Never collapses conflicting verdicts into a single boolean.
     """
@@ -1099,32 +1295,79 @@ def _programmatic_rijal_join(
             expanded_pids.add(mid)
             root_of[mid] = root
 
-    # 1. Structured RijalStatements from Mu'jam (14036) via PersonEntryLink
-    entry_links = list(
-        db.execute(
-            select(PersonEntryLink.person_id, PersonEntryLink.entry_id)
-            .where(PersonEntryLink.person_id.in_(expanded_pids))
+    # 1. Load PersonEntryLinks + linked RijalEntry metadata (both Mu'jam & ext-rijal-*)
+    expanded_list = sorted(expanded_pids)
+    entry_links: list[tuple[int, int]] = []
+    for i in range(0, len(expanded_list), 500):
+        entry_links.extend(
+            db.execute(
+                select(PersonEntryLink.person_id, PersonEntryLink.entry_id).where(
+                    PersonEntryLink.person_id.in_(expanded_list[i : i + 500])
+                )
+            )
         )
-    )
-    entry_ids = {eid for _, eid in entry_links}
+    entry_ids = sorted({eid for _, eid in entry_links})
     entry_to_roots: dict[int, set[int]] = defaultdict(set)
     for pid, eid in entry_links:
         if pid in root_of:
             entry_to_roots[eid].add(root_of[pid])
 
-    mujam_statements_by_root: dict[int, list[tuple[str, str]]] = defaultdict(list)
-    if entry_ids:
-        for eid, st_type, st_text in db.execute(
+    # Load linked RijalEntry names/books (for per-book ext-rijal headings + statement guard)
+    entry_meta: dict[int, tuple[str, str]] = {}
+    ext_headings_by_root: dict[int, dict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for i in range(0, len(entry_ids), 500):
+        for eid, sbid_ext, cname_norm in db.execute(
+            select(
+                RijalEntry.id,
+                Book.source_book_id,
+                RijalEntry.canonical_name_normalised,
+            )
+            .join(Book, Book.id == RijalEntry.book_id)
+            .where(RijalEntry.id.in_(entry_ids[i : i + 500]))
+        ):
+            cn = normalise_arabic_persian(cname_norm or "")
+            entry_meta[eid] = (sbid_ext or "", cn)
+            mapped_sbid = _EXT_RIJAL_BOOK_TO_SBID.get(sbid_ext or "")
+            if mapped_sbid and cn:
+                for rpid in entry_to_roots.get(eid, set()):
+                    if cn not in ext_headings_by_root[rpid][mapped_sbid]:
+                        ext_headings_by_root[rpid][mapped_sbid].append(cn)
+
+    # Load PersonSurfaceForm (`derivation == 'full'`) aliases for all cluster members
+    surface_aliases_by_root: dict[int, list[str]] = defaultdict(list)
+    for i in range(0, len(expanded_list), 500):
+        for pid, fnorm in db.execute(
+            select(PersonSurfaceForm.person_id, PersonSurfaceForm.form_norm).where(
+                PersonSurfaceForm.person_id.in_(expanded_list[i : i + 500]),
+                PersonSurfaceForm.derivation == "full",
+            )
+        ):
+            rpid = root_of.get(pid)
+            fn = normalise_arabic_persian(fnorm or "")
+            if rpid is not None and fn and 2 <= len(fn.split()) <= 5:
+                if fn not in surface_aliases_by_root[rpid]:
+                    surface_aliases_by_root[rpid].append(fn)
+
+    # Load structured RijalStatements (Mu'jam + classical quoted statements tied to entries)
+    statements_by_root: dict[int, list[tuple[str, str, str, str]]] = defaultdict(list)
+    for i in range(0, len(entry_ids), 500):
+        for eid, src_name, st_type, st_text in db.execute(
             select(
                 RijalStatement.entry_id,
+                RijalStatement.source_name,
                 RijalStatement.statement_type,
                 RijalStatement.quote_raw,
-            ).where(RijalStatement.entry_id.in_(entry_ids))
+            ).where(RijalStatement.entry_id.in_(entry_ids[i : i + 500]))
         ):
+            _, ename_norm = entry_meta.get(eid, ("", ""))
             for rpid in entry_to_roots.get(eid, set()):
-                mujam_statements_by_root[rpid].append((st_type or "", st_text or ""))
+                statements_by_root[rpid].append(
+                    (src_name or "", st_type or "", st_text or "", ename_norm)
+                )
 
-    # 2. Check if Sprint 1 primary rijal pages exist in pages_fts
+    # 2. Check Sprint 1 primary rijal books in pages_fts
     has_pages_fts = fts_table_exists(db, FTS_PAGES_TABLE)
     rijal_books = {
         b.source_book_id: b
@@ -1132,20 +1375,46 @@ def _programmatic_rijal_join(
             select(Book).where(Book.source_book_id.in_(_ALL_MATRIX_RIJAL_IDS))
         )
     }
+    fts_cache: dict[tuple[str, str, bool], list[int]] = {}
+    page_obj_cache: dict[int, Page] = {}
+
+    def _fetch_pages_for_book(sbid: str, query_phrase: str, *, phrase: bool) -> list[Page]:
+        ck = (sbid, query_phrase, phrase)
+        if ck not in fts_cache:
+            fts_cache[ck] = search_pages_fts(
+                db,
+                query_phrase,
+                source_book_ids=[sbid],
+                limit=14,
+                phrase=phrase,
+            )
+        pids = fts_cache[ck]
+        missing = [pid for pid in pids if pid not in page_obj_cache]
+        if missing:
+            for pg in db.scalars(
+                select(Page)
+                .options(joinedload(Page.book))
+                .where(Page.id.in_(missing))
+            ):
+                page_obj_cache[pg.id] = pg
+        return [page_obj_cache[pid] for pid in pids if pid in page_obj_cache]
 
     matrix: dict[int, dict[str, Any]] = {}
     for root in sorted(person_roots):
         person = persons_by_id.get(root)
-        if person is None:
-            continue
-        if person.kind == "masum":
+        if person is None or person.kind == "masum":
             continue
 
         name_ar = person.canonical_name_ar
-        name_norm = person.canonical_name_norm or normalise_arabic_persian(name_ar)
-        # Use up to 4 core tokens for primary rijal FTS5 lookup
-        q_tokens = [w for w in name_norm.split() if len(w) >= 2]
-        search_q = " ".join(q_tokens[:4]) if len(q_tokens) >= 2 else name_norm
+        name_norm = normalise_arabic_persian(person.canonical_name_norm or name_ar)
+        core_keys = _strip_kunya_and_laqab(name_norm)
+        for alias in surface_aliases_by_root.get(root, []):
+            if alias not in core_keys:
+                core_keys.append(alias)
+
+        # Expected 3rd-generation grandfather token (e.g. `هاشم` in `علي بن إبراهيم بن هاشم`)
+        m_gen = re.match(r"^\S+\s+بن\s+\S+\s+بن\s+(\S+)", core_keys[0] if core_keys else name_norm)
+        expected_third_gen = m_gen.group(1) if m_gen else None
 
         tawthiq_sources: list[str] = []
         tadif_sources: list[str] = []
@@ -1153,150 +1422,186 @@ def _programmatic_rijal_join(
         book_route_ratings: dict[str, str] = {}
         proof_excerpts: dict[str, dict[str, Any]] = {}
 
-        # A) Primary Sprint 1 verbatim rijal texts via batched FTS5 across all 6 books
-        if has_pages_fts and search_q and rijal_books:
-            page_ids = search_pages_fts(
-                db,
-                search_q,
-                source_book_ids=list(rijal_books.keys()),
-                limit=40,
-            )
-            if page_ids:
-                pages = list(
-                    db.scalars(
-                        select(Page)
-                        .options(joinedload(Page.book))
-                        .where(Page.id.in_(page_ids))
-                    )
-                )
-                by_book: dict[str, list[Page]] = defaultdict(list)
-                for pg in pages:
-                    by_book[pg.book.source_book_id].append(pg)
+        def _add_unique(lst: list[str], val: str) -> None:
+            if val not in lst:
+                lst.append(val)
 
-                for sbid in _ALL_MATRIX_RIJAL_IDS:
-                    cands = by_book.get(sbid)
-                    if not cands:
-                        continue
-                    order_map = {pid: idx for idx, pid in enumerate(page_ids)}
-                    # In Fihrist (14010), pages >= 285 are the appended modern route-rating
-                    # table (`324 - سعيد بن غزوان. = ضعيف بأبي المفضل`). Keep those strictly
-                    # in `book_route_ratings` and prefer pages < 285 for actual biography text.
-                    if sbid == "14010":
-                        route_appendix = [p for p in cands if (p.page_number or 0) >= 285]
-                        bio_cands = [p for p in cands if (p.page_number or 0) < 285]
-                        if route_appendix:
-                            app_ex = _extract_verbatim_window(
-                                route_appendix[0].text_raw or "", [search_q], radius=160
-                            )
-                            book_route_ratings["14010"] = app_ex[:240]
-                        if not bio_cands:
-                            continue
-                        cands = bio_cands
-
-                    cands.sort(
-                        key=lambda p: (
-                            _page_entry_priority_score(
-                                p.text_raw or "",
-                                [search_q],
-                                order_map.get(p.id, 99),
-                            ),
-                            p.volume_number or 0,
-                            p.page_number,
-                        )
-                    )
-                    best_pg = cands[0]
-                    raw = best_pg.text_raw or ""
-                    excerpt = _extract_verbatim_window(raw, [search_q], radius=220)
-                    excerpt_norm = normalise_arabic_persian(strip_diacritics(excerpt))
-
-                    # Verify subject match in excerpt AND ensure it is a biography
-                    # entry rather than a passing transmission-chain mention
-                    core_hits = sum(1 for t in q_tokens[:3] if t in excerpt_norm)
-                    if len(q_tokens) >= 2 and core_hits < 2:
-                        continue
-
-                    idx_hit = excerpt_norm.find(q_tokens[0]) if q_tokens else 0
-                    # Reject mentions immediately preceded by 'عن ' / 'حدثنا ' / 'اخبرنا '
-                    # (that means the person is a link in someone ELSE's route!)
-                    prefix_before = excerpt_norm[max(0, idx_hit - 22) : idx_hit]
-                    if re.search(
-                        normalise_arabic_persian(r"(?:عن|حدثنا|حدثني|اخبرنا|اخبرني|طريق)\s*$"),
-                        prefix_before,
-                    ):
-                        continue
-
-                    verdict_slice = excerpt_norm[max(0, idx_hit) : max(0, idx_hit) + 280]
-                    # For Fihrist (14010), strictly isolate ALL route-transmission
-                    # and route-rating sentences (e.g. `طريقه إليه ضعيف بـ...`,
-                    # `= ضعيف بأبي المفضل`, `أخبرنا بكتابه`) under `book_route_ratings`
-                    # so route weakness NEVER leaks into personal `explicit_tadif_sources`.
-                    if sbid == "14010":
-                        route_split_re = re.compile(
-                            normalise_arabic_persian(
-                                r"(?:اخبرنا به|اخبرنا بكتابه|اخبرنا بكتبه|اخبرنا برواياته|اخبرنا بجميع|"
-                                r"وطريقه|طريقه|الطريق اليه|طريق الشيخ|رواه عنه|ضعيف ب|مجهول ب|=\s*ضعيف|=\s*مجهول)"
-                            )
-                        )
-                        parts_14010 = route_split_re.split(verdict_slice, maxsplit=1)
-                        bio_slice = parts_14010[0]
-                        if len(parts_14010) > 1:
-                            book_route_ratings.setdefault(
-                                "14010", verdict_slice[len(bio_slice) :].strip()[:240]
-                            )
-                        clean_sents = []
-                        for sent in re.split(r"[.،؛\n]+", bio_slice):
-                            if re.search(normalise_arabic_persian(r"طريق"), sent) and re.search(
-                                normalise_arabic_persian(r"(?:ضعيف|مجهول|صحيح|حسن)"), sent
-                            ):
-                                book_route_ratings.setdefault("14010", sent.strip()[:240])
-                                continue
-                            clean_sents.append(sent)
-                        verdict_slice = " ".join(clean_sents)
-
-                    has_taw = bool(_TAWTHIQ_RE.search(verdict_slice))
-                    has_tad = bool(_TADIF_RE.search(verdict_slice))
-                    if has_taw:
-                        tag = f"{sbid}[disputed]" if sbid == "27444" else sbid
-                        tawthiq_sources.append(tag)
-                    if has_tad:
-                        tag = f"{sbid}[disputed]" if sbid == "27444" else sbid
-                        tadif_sources.append(tag)
-                    for lbl, pat in _DOCTRINAL_PATTERNS:
-                        if pat.search(verdict_slice):
-                            doctrinal_labels.add(f"{lbl}({sbid})")
-
-                    proof_excerpts[sbid] = {
-                        "source_label": _RIJAL_LABELS.get(sbid, sbid),
-                        "volume": best_pg.volume_number,
-                        "page": best_pg.page_number,
-                        "source_url": best_pg.source_url,
-                        "digital_warning": "uncorrected" if sbid == "14028" else None,
-                        "attribution_status": (
-                            "disputed_attribution" if sbid == "27444" else "primary"
-                        ),
-                        "excerpt": excerpt[:360],
-                    }
-
-        # B) Mu'jam (14036) structured statements
-        mujam_rows = mujam_statements_by_root.get(root, [])
+        # A) Structured person-linked RijalStatements (Najashi, Kashshi, Tusi, Ibn al-Ghada'iri, Hilli, Mu'jam)
         mujam_taw = False
         mujam_tad = False
         mujam_snippets: list[str] = []
-        for st_type, st_text in mujam_rows:
+        for src_name, st_type, st_text, ename_norm in statements_by_root.get(root, []):
+            if not st_text or src_name == "tusi_rijal":
+                continue
             st_norm = normalise_arabic_persian(strip_diacritics(st_text))
-            if st_type in ("tawthiq", "praise") or _TAWTHIQ_RE.search(st_norm):
-                mujam_taw = True
-            if st_type in ("tadif", "criticism") or _TADIF_RE.search(st_norm):
-                mujam_tad = True
-            for lbl, pat in _DOCTRINAL_PATTERNS:
-                if pat.search(st_norm):
-                    doctrinal_labels.add(f"{lbl}(14036)")
-            if st_text and len(mujam_snippets) < 2:
-                mujam_snippets.append(" ".join(st_text.split())[:180])
+            if src_name in _RIJAL_STMT_SOURCE_TO_SBID:
+                if not _statement_matches_person(
+                    st_norm, ename_norm, core_keys, expected_third_gen
+                ):
+                    continue
+                sbid = _RIJAL_STMT_SOURCE_TO_SBID[src_name]
+                if src_name == "tusi" and _FIHRIST_BOOK_CUE_RE.search(st_norm):
+                    sbid = "14010"
+                verdict_slice = st_norm[:320]
+                if sbid == "14010":
+                    verdict_slice = _slice_fihrist_verdict(verdict_slice, book_route_ratings)
+                tag = f"{sbid}[disputed]" if sbid == "27444" else sbid
+                if _TAWTHIQ_RE.search(verdict_slice):
+                    _add_unique(tawthiq_sources, tag)
+                if _TADIF_RE.search(verdict_slice):
+                    _add_unique(tadif_sources, tag)
+                for lbl, pat in _DOCTRINAL_PATTERNS:
+                    if pat.search(verdict_slice):
+                        doctrinal_labels.add(f"{lbl}({sbid})")
+                proof_excerpts.setdefault(
+                    sbid,
+                    {
+                        "source_label": _RIJAL_LABELS.get(sbid, sbid),
+                        "attribution_status": (
+                            "disputed_attribution" if sbid == "27444" else "primary_via_mujam_quote"
+                        ),
+                        "digital_warning": "uncorrected" if sbid == "14028" else None,
+                        "excerpt": " ".join(st_text.split())[:340],
+                    },
+                )
+            elif src_name == "khui" or st_type in ("tawthiq", "praise", "tadif", "criticism"):
+                if st_type in ("tawthiq", "praise") or _TAWTHIQ_RE.search(st_norm):
+                    mujam_taw = True
+                if st_type in ("tadif", "criticism") or _TADIF_RE.search(st_norm):
+                    mujam_tad = True
+                for lbl, pat in _DOCTRINAL_PATTERNS:
+                    if pat.search(st_norm):
+                        doctrinal_labels.add(f"{lbl}(14036)")
+                if len(mujam_snippets) < 2:
+                    mujam_snippets.append(" ".join(st_text.split())[:180])
+
+        # B) Verbatim Sprint 1 pages_fts per-book exact-phrase lookup (index-excluded, boundary-sliced)
+        if has_pages_fts and core_keys and rijal_books:
+            for sbid in _ALL_MATRIX_RIJAL_IDS:
+                if sbid not in rijal_books:
+                    continue
+                book_keys: list[str] = []
+                for hk in ext_headings_by_root.get(root, {}).get(sbid, []):
+                    if hk not in book_keys:
+                        book_keys.append(hk)
+                for ck in core_keys:
+                    if ck not in book_keys:
+                        book_keys.append(ck)
+                # Prefer 2..5 word phrases for fast exact-phrase FTS5 matching
+                candidate_phrases = [k for k in book_keys if 2 <= len(k.split()) <= 5][:4]
+                if not candidate_phrases:
+                    candidate_phrases = book_keys[:2]
+
+                max_bio_page = _RIJAL_BIO_MAX_PAGE.get(sbid, 10**9)
+                best_match: tuple[int, Page, str, str, int] | None = None
+
+                for q_phrase in candidate_phrases:
+                    pages = _fetch_pages_for_book(sbid, q_phrase, phrase=True)
+                    if not pages:
+                        continue
+                    for rank_idx, pg in enumerate(pages):
+                        pnum = pg.page_number or 0
+                        if sbid == "14010" and pnum >= 285:
+                            app_ex = _extract_verbatim_window(
+                                pg.text_raw or "", [q_phrase], radius=160
+                            )
+                            book_route_ratings.setdefault("14010", app_ex[:240])
+                            continue
+                        if pnum > max_bio_page:
+                            continue
+
+                        raw = pg.text_raw or ""
+                        raw_norm = normalise_arabic_persian(strip_diacritics(raw))
+                        pos = raw_norm.find(q_phrase)
+                        if pos == -1:
+                            continue
+
+                        # Scan occurrences on the page for a true biography heading (not a chain mention)
+                        chosen_pos = -1
+                        chosen_heading = False
+                        search_start = 0
+                        while True:
+                            occ = raw_norm.find(q_phrase, search_start)
+                            if occ == -1:
+                                break
+                            search_start = occ + len(q_phrase)
+                            prefix_before = raw_norm[max(0, occ - 30) : occ]
+                            if _TRANSMISSION_PREFIX_RE.search(prefix_before):
+                                continue
+                            # Guard against matching `X بن Y` inside `X بن Y بن <wrong grandfather>`
+                            if expected_third_gen:
+                                after_occ = raw_norm[occ : occ + 60]
+                                m_occ = re.match(r"^\S+\s+بن\s+\S+\s+بن\s+(\S+)", after_occ)
+                                if m_occ and m_occ.group(1) != expected_third_gen:
+                                    continue
+                            is_heading = bool(_ENTRY_HEADING_BEFORE_RE.search(prefix_before))
+                            if is_heading:
+                                chosen_pos = occ
+                                chosen_heading = True
+                                break
+                            if chosen_pos == -1:
+                                chosen_pos = occ
+
+                        if chosen_pos == -1:
+                            continue
+                        # For Ibn al-Ghada'iri (27444), strictly require an actual entry heading
+                        # so passing citations (e.g. `مسموعة عن محمد بن أبي عمير`) never trigger tadif!
+                        if sbid == "27444" and not chosen_heading:
+                            continue
+
+                        score = (
+                            (0 if chosen_heading else 50)
+                            - min(len(q_phrase.split()), 5) * 3
+                            + rank_idx
+                        )
+                        if best_match is None or score < best_match[0]:
+                            best_match = (score, pg, raw_norm, q_phrase, chosen_pos)
+                    if best_match is not None and best_match[0] < 10:
+                        break
+
+                if best_match is None:
+                    continue
+
+                _, best_pg, raw_norm, matched_phrase, chosen_pos = best_match
+                # Slice verdict strictly up to the NEXT numbered entry header (max 340 chars)
+                tail_slice = raw_norm[chosen_pos : chosen_pos + 360]
+                m_next = _NEXT_ENTRY_BOUNDARY_RE.search(tail_slice[max(12, len(matched_phrase)) :])
+                if m_next:
+                    verdict_slice = tail_slice[: max(12, len(matched_phrase)) + m_next.start()]
+                else:
+                    verdict_slice = tail_slice[:320]
+
+                if sbid == "14010":
+                    verdict_slice = _slice_fihrist_verdict(verdict_slice, book_route_ratings)
+
+                tag = f"{sbid}[disputed]" if sbid == "27444" else sbid
+                if _TAWTHIQ_RE.search(verdict_slice):
+                    _add_unique(tawthiq_sources, tag)
+                if _TADIF_RE.search(verdict_slice):
+                    _add_unique(tadif_sources, tag)
+                for lbl, pat in _DOCTRINAL_PATTERNS:
+                    if pat.search(verdict_slice):
+                        doctrinal_labels.add(f"{lbl}({sbid})")
+
+                excerpt = _extract_verbatim_window(
+                    best_pg.text_raw or "", [matched_phrase], radius=220
+                )
+                proof_excerpts[sbid] = {
+                    "source_label": _RIJAL_LABELS.get(sbid, sbid),
+                    "volume": best_pg.volume_number,
+                    "page": best_pg.page_number,
+                    "source_url": best_pg.source_url,
+                    "digital_warning": "uncorrected" if sbid == "14028" else None,
+                    "attribution_status": (
+                        "disputed_attribution" if sbid == "27444" else "primary"
+                    ),
+                    "excerpt": excerpt[:360],
+                }
+
         if mujam_taw:
-            tawthiq_sources.append("14036")
+            _add_unique(tawthiq_sources, "14036")
         if mujam_tad:
-            tadif_sources.append("14036")
+            _add_unique(tadif_sources, "14036")
         if mujam_snippets:
             proof_excerpts["14036"] = {
                 "source_label": _RIJAL_LABELS["14036"],
@@ -1858,6 +2163,12 @@ def run_forensic_sweep(
                 non_primary_excluded[f"{sr.source_book_id}:{sr.layer}"] += 1
                 continue
             ruid = f"staged:{sr.source_book_id}:{sr.volume}:{sr.start_page}:{sr.id}"
+            clean_matn_raw = _strip_inline_hamish(sr.matn_raw or "")
+            clean_matn_norm = (
+                normalise_arabic_persian(clean_matn_raw)
+                if clean_matn_raw != (sr.matn_raw or "")
+                else (sr.matn_norm or "")
+            )
             rep = SweepReport(
                 report_uid=ruid,
                 origin="stage2",
@@ -1869,8 +2180,8 @@ def run_forensic_sweep(
                 report_number=sr.report_number,
                 layer=sr.layer,
                 isnad_raw=sr.isnad_raw,
-                matn_raw=sr.matn_raw,
-                matn_norm=sr.matn_norm,
+                matn_raw=clean_matn_raw,
+                matn_norm=clean_matn_norm,
                 source_url=sr.source_url,
                 matched_queries=staged_hits_queries[sr.id],
             )
@@ -1929,12 +2240,11 @@ def run_forensic_sweep(
             reports.append(rep)
 
     # Apply optional surgical precision filter for targeted sub-claim presets
-    preset_filter_re = SWEEP_PRESET_FILTERS.get(topic_preset or "")
     precision_filtered_out = 0
-    if preset_filter_re is not None:
+    if topic_preset in SWEEP_PRESET_FILTERS:
         kept_reports: list[SweepReport] = []
         for rep in reports:
-            if preset_filter_re.search(rep.matn_norm or ""):
+            if _matches_preset_filter(topic_preset, rep.matn_norm or ""):
                 kept_reports.append(rep)
             else:
                 precision_filtered_out += 1
@@ -2012,13 +2322,47 @@ def run_forensic_sweep(
         ],
     }
 
-    # --- 5. Three reversible sensitivity modes ---
+    # --- 5. Programmatic Rijāl matrix join & 4-bucket chain classification ---
+    non_masum_roots = {
+        nd.cluster_root_id
+        for ch in all_chains
+        for nd in ch.nodes
+        if not nd.is_masum
+        and nd.cluster_root_id is not None
+        and nd.cluster_root_id in persons_by_id
+        and persons_by_id[nd.cluster_root_id].kind != "masum"
+    }
+    rijal_matrix = _programmatic_rijal_join(db, non_masum_roots, all_clusters, persons_by_id)
+    chain_buckets, conditional_breakdown = _classify_chains(all_chains, rijal_matrix)
+
+    # --- 6. Three reversible sensitivity modes (stratified by survival tier) ---
+    unbroken_chains = [ch for ch in all_chains if ch.classification == "unbroken_individually_attested"]
+    non_broken_chains = [
+        ch
+        for ch in all_chains
+        if ch.classification in ("unbroken_individually_attested", "conditional_only")
+    ]
     sensitivity = {
         mode: _compute_sensitivity_mode(all_chains, mode, coupled_family_ids, person_labels)
         for mode in ("conservative", "most_probable", "max_dependence")
     }
+    stratified_sensitivity = {
+        "unbroken_individually_attested": {
+            mode: _compute_sensitivity_mode(
+                unbroken_chains, mode, coupled_family_ids, person_labels
+            )
+            for mode in ("conservative", "most_probable", "max_dependence")
+        },
+        "non_broken": {
+            mode: _compute_sensitivity_mode(
+                non_broken_chains, mode, coupled_family_ids, person_labels
+            )
+            for mode in ("conservative", "most_probable", "max_dependence")
+        },
+        "all_resolved_chains": sensitivity,
+    }
 
-    # --- 6. Chronological stratification ---
+    # --- 7. Chronological stratification ---
     stratum_order = ("<=300 AH", "301-350 AH", "351-400 AH", "401-460 AH", ">460 AH", "unknown")
     reports_by_stratum: Counter[str] = Counter()
     families_by_earliest_stratum: Counter[str] = Counter()
@@ -2037,20 +2381,7 @@ def run_forensic_sweep(
         "excluded_non_primary_layers": dict(non_primary_excluded.most_common()),
     }
 
-    # --- 7. Programmatic Rijāl matrix join & 4-bucket chain classification ---
-    non_masum_roots = {
-        nd.cluster_root_id
-        for ch in all_chains
-        for nd in ch.nodes
-        if not nd.is_masum
-        and nd.cluster_root_id is not None
-        and nd.cluster_root_id in persons_by_id
-        and persons_by_id[nd.cluster_root_id].kind != "masum"
-    }
-    rijal_matrix = _programmatic_rijal_join(db, non_masum_roots, all_clusters, persons_by_id)
-    chain_buckets, conditional_breakdown = _classify_chains(all_chains, rijal_matrix)
-
-    # Attach provenance URL and matn snippet to every unbroken chain (and top conditional chains)
+    # Attach provenance URL and matn snippet to every unbroken chain (and all conditional chains)
     report_by_uid = {r.report_uid: r for r in reports}
     for bucket_name in ("unbroken_individually_attested", "conditional_only"):
         for item in chain_buckets[bucket_name]:
@@ -2061,6 +2392,21 @@ def run_forensic_sweep(
                 item["page_start"] = rep.page_start
                 item["source_url"] = rep.source_url
                 item["matn_snippet"] = " ".join(rep.matn_raw.split())[:260]
+
+    # Extract near-miss `conditional_only` chains failing on ONLY ONE condition
+    near_miss_single = [
+        item
+        for item in chain_buckets["conditional_only"]
+        if len(item.get("reasons") or []) == 1
+    ]
+    near_miss_single.sort(
+        key=lambda x: (
+            x.get("compiler_death_ah") or 9999,
+            0 if x["source_book_id"] in CANONICAL_FOUR_BOOK_SOURCE_IDS else 1,
+            x.get("family_id", 99999),
+            x["chain_uid"],
+        )
+    )
 
     # Top Rijāl killers summary
     killer_counts: Counter[str] = Counter()
@@ -2097,17 +2443,21 @@ def run_forensic_sweep(
             "chain_classification_counts": {
                 k: len(v) for k, v in chain_buckets.items()
             },
+            "near_miss_single_condition_total": len(near_miss_single),
             "conditional_reason_breakdown": conditional_breakdown,
         },
         "chronology": chronology,
         "gap_taxonomy": gap_taxonomy,
         "sensitivity": sensitivity,
+        "stratified_sensitivity": stratified_sensitivity,
         "top_rijal_killers": [
             {"narrator_and_verdict": k, "chains_broken": v}
             for k, v in killer_counts.most_common(25)
         ],
         "chain_classification": {
             "unbroken_individually_attested": chain_buckets["unbroken_individually_attested"],
+            "near_miss_single_condition_chains": near_miss_single[:25],
+            "near_miss_single_condition_total": len(near_miss_single),
             "conditional_only_sample": chain_buckets["conditional_only"][:100],
             "conditional_only_total": len(chain_buckets["conditional_only"]),
             "conditional_reason_breakdown": conditional_breakdown,
@@ -2197,21 +2547,28 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
             lines.append(f"| `{row['surface_norm']}` | {row['occurrences']:,} |")
         lines.append("")
 
-    lines.append("## 4. Sensitivity Analysis & Vertex-Disjoint Independent Paths")
+    lines.append("## 4. Sensitivity Analysis & Vertex-Disjoint Independent Paths (Stratified by Survival)")
     lines.append("")
-    lines.append("| Mode | Resolved Chains | All Chains w/ Narrators | Unique Signatures | Route Components | Per-Chain Vertex-Disjoint | Family-Capped (Tier 1, cap 1/fam) | Family-Capped (Tier 2) | All-Chains Upper Bound |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for mode in ("conservative", "most_probable", "max_dependence"):
-        sm = sens[mode]
-        lines.append(
-            f"| `{mode}` | {sm['chains_with_resolved_vertices']:,} | {sm['chains_with_internal_vertices']:,} | "
-            f"{sm['unique_chain_signatures']:,} | {sm['connected_route_components']:,} | "
-            f"**{sm['vertex_disjoint_independent_paths']:,}** | **{sm['family_capped_independent_paths']:,}** | "
-            f"**{sm['tier2_family_capped_independent_paths']:,}** | {sm['vertex_disjoint_all_chains_upper_bound']:,} |"
-        )
+    strat = result.get("stratified_sensitivity") or {"all_resolved_chains": sens}
+    lines.append("| Survival Tier | Mode | Resolved Chains | Per-Chain Disjoint | Tier 1 Family-Capped | Tier 2 Family-Capped | All-Chains Upper Bound |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for tier_key, tier_label in (
+        ("unbroken_individually_attested", "`unbroken_individually_attested`"),
+        ("non_broken", "`non_broken` (unbroken + conditional)"),
+        ("all_resolved_chains", "`all_resolved_chains`"),
+    ):
+        if tier_key not in strat:
+            continue
+        for mode in ("conservative", "most_probable", "max_dependence"):
+            sm = strat[tier_key][mode]
+            lines.append(
+                f"| {tier_label} | `{mode}` | {sm['chains_with_resolved_vertices']:,} | "
+                f"**{sm['vertex_disjoint_independent_paths']:,}** | **{sm['family_capped_independent_paths']:,}** | "
+                f"**{sm['tier2_family_capped_independent_paths']:,}** | {sm['vertex_disjoint_all_chains_upper_bound']:,} |"
+            )
     lines.append("")
 
-    lines.append("### Top *Madār* / Bottleneck Concentrations (`conservative`)")
+    lines.append("### Top *Madār* / Bottleneck Concentrations (`conservative`, all chains)")
     lines.append("")
     lines.append("| Narrator | Distinct Reports | Distinct Chains | Distinct Books |")
     lines.append("|---|---:|---:|---:|")
@@ -2264,6 +2621,28 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
             loc = f"{item['source_book_id']} ({item.get('book_title_ar', '')}) v{item.get('volume')}:p{item.get('page_start')}"
             lines.append(
                 f"{idx}. **`{item['chain_uid']}`** — {loc} · AH≤{item.get('compiler_death_ah')} · fam `{item['family_id']}`"
+                + (f" · [source]({url})" if url else "")
+            )
+            lines.append(f"   - **Isnād:** {item['isnad_raw']}")
+            if item.get("matn_snippet"):
+                lines.append(f"   - **Matn:** {item['matn_snippet']}")
+    lines.append("")
+
+    near_miss = result["chain_classification"].get("near_miss_single_condition_chains") or []
+    near_miss_total = result["chain_classification"].get("near_miss_single_condition_total", len(near_miss))
+    lines.append(
+        f"### Top Near-Miss `conditional_only` Chains Failing on Exactly ONE Condition (showing {min(len(near_miss), 15)} of {near_miss_total})"
+    )
+    lines.append("")
+    if not near_miss:
+        lines.append("_None._")
+    else:
+        for idx, item in enumerate(near_miss[:15], 1):
+            url = item.get("source_url") or ""
+            loc = f"{item['source_book_id']} ({item.get('book_title_ar', '')}) v{item.get('volume')}:p{item.get('page_start')}"
+            reason = (item.get("reasons") or [""])[0]
+            lines.append(
+                f"{idx}. **`{item['chain_uid']}`** — {loc} · AH≤{item.get('compiler_death_ah')} · fam `{item['family_id']}` · **Single condition:** `{reason}`"
                 + (f" · [source]({url})" if url else "")
             )
             lines.append(f"   - **Isnād:** {item['isnad_raw']}")

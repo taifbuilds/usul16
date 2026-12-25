@@ -346,8 +346,15 @@ class Stage2RunStats:
     per_book: list[Stage2BookStats] = field(default_factory=list)
 
 
+_INLINE_HAMISH_RE = re.compile(r"\*\s*\(\s*هامش\s*\).*$", re.DOTALL)
+_MID_HAMISH_NOTE_RE = re.compile(
+    r"\(\s*هامش\s*\)\s*(?:\[\s*[0-9٠-٩۰-۹]+\s*\]|\(\s*[0-9٠-٩۰-۹]+\s*\)).*$",
+    re.DOTALL,
+)
+
+
 def _strip_page_footnotes(raw: str) -> str:
-    """Remove trailing apparatus footnote lines and divider-less cross-reference notes."""
+    """Remove trailing apparatus footnote lines, inline `* (هامش)` blocks, and divider-less notes."""
     if not raw:
         return ""
     lines = raw.splitlines()
@@ -365,7 +372,11 @@ def _strip_page_footnotes(raw: str) -> str:
         if _DIVIDERLESS_FOOTNOTE_LINE_RE.match(line):
             continue
         cleaned_lines.append(line)
-    return "\n".join(cleaned_lines).strip()
+    cleaned = "\n".join(cleaned_lines)
+    # 3. Strip inline `* (هامش) ...` footnote blocks (e.g. al-Mazar 15107:1:152)
+    cleaned = _INLINE_HAMISH_RE.sub("", cleaned)
+    cleaned = _MID_HAMISH_NOTE_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def _classify_page_layer(

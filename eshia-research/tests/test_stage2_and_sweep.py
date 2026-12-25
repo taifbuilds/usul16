@@ -521,6 +521,17 @@ def test_forensic_sweep_end_to_end_clustering_sensitivity_rijal_and_outputs(tmp_
         >= s_max["family_capped_independent_paths"]
     )
     assert "conditional_reason_breakdown" in res["summary"]
+    assert set(res["stratified_sensitivity"].keys()) == {
+        "unbroken_individually_attested",
+        "non_broken",
+        "all_resolved_chains",
+    }
+    assert (
+        res["stratified_sensitivity"]["unbroken_individually_attested"]["conservative"][
+            "vertex_disjoint_independent_paths"
+        ]
+        == 1
+    )
 
     json_p, md_p = write_sweep_outputs(
         res, output_dir=tmp_path, topic_slug="test-sweep", date_tag="20261224"
@@ -529,3 +540,54 @@ def test_forensic_sweep_end_to_end_clustering_sensitivity_rijal_and_outputs(tmp_
     md_text = md_p.read_text(encoding="utf-8")
     assert "unbroken_individually_attested" in md_text
     assert "high_textual_coupling" in md_text
+    assert "Stratified by Survival" in md_text
+    assert "Near-Miss `conditional_only`" in md_text
+
+
+def test_calibration_v21_kunya_keys_hamish_and_claim_b_filter():
+    from eshia_research.forensic_sweep import (
+        _matches_preset_filter,
+        _statement_matches_person,
+        _strip_inline_hamish,
+        _strip_kunya_and_laqab,
+    )
+    from eshia_research.stage2_extract import _strip_page_footnotes
+
+    # 1. Stripped kunya / laqab keys for early-rijal lookup
+    keys = _strip_kunya_and_laqab(normalise_arabic_persian("محمد بن يحيى أبو جعفر العطار"))
+    assert normalise_arabic_persian("محمد بن يحيى العطار") in keys
+    assert normalise_arabic_persian("محمد بن يحيى") in keys
+
+    keys_umayr = _strip_kunya_and_laqab(normalise_arabic_persian("محمد بن أبي عمير زياد"))
+    assert normalise_arabic_persian("محمد بن أبي عمير") in keys_umayr
+
+    # 2. Homonym grandfather guard prevents cross-bleed in linked statements
+    ali_keys = _strip_kunya_and_laqab(normalise_arabic_persian("علي بن إبراهيم بن هاشم"))
+    assert _statement_matches_person(
+        normalise_arabic_persian("علي بن إبراهيم بن هاشم أبو الحسن القمي ثقة في الحديث"),
+        "",
+        ali_keys,
+        normalise_arabic_persian("هاشم"),
+    )
+    assert not _statement_matches_person(
+        normalise_arabic_persian("علي بن إبراهيم بن أبي طالب الوراميني فاضل فقيه"),
+        "",
+        ali_keys,
+        normalise_arabic_persian("هاشم"),
+    )
+
+    # 3. Inline * (هامش) stripping (e.g. al-Mazar 15107:1:152)
+    sample = "قال: لا يخلو المؤمن من خمسة: مسواك وخاتم عقيق [3] . * (هامش) [1] المزار الكبير: علي بن موسى"
+    assert "هامش" not in _strip_inline_hamish(sample)
+    assert "علي بن موسى" not in _strip_inline_hamish(sample)
+    assert "هامش" not in _strip_page_footnotes(sample)
+
+    # 4. Claim B filter rejects unrelated khums / anti-Waqifi mentions without list cues
+    anti_waqifi = normalise_arabic_persian(
+        "قلت لعلي بن موسى الرضا إن عندنا رجلا يذكر أن أباك موسى بن جعفر حي"
+    )
+    assert not _matches_preset_filter("twelve-named-list", anti_waqifi)
+    real_list = normalise_arabic_persian(
+        "موسى بن جعفر ثم علي بن موسى ثم محمد بن علي ثم علي بن محمد ثم الحسن بن علي ثم القائم من الأئمة"
+    )
+    assert _matches_preset_filter("twelve-named-list", real_list)
