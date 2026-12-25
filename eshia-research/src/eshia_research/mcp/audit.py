@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from eshia_research.commentary.sources import COMMENTARY_SOURCES
 from eshia_research.corpus import (
     ALL_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    QUARANTINED_SOURCE_BOOK_IDS,
     STAGED_AUDIT_SOURCE_BOOK_IDS,
 )
 from eshia_research.corpus_ingest import load_manifest_records_by_eshia_id
@@ -139,17 +140,23 @@ _BOOK_ROUTE_MARKERS: tuple[tuple[str, str], ...] = (
 _MANIFEST_CACHE: dict[str, dict[str, Any]] | None = None
 
 
+def _get_manifest_index() -> dict[str, dict[str, Any]]:
+    """Return cached manifest records indexed by eShia source_book_id."""
+    global _MANIFEST_CACHE
+    if _MANIFEST_CACHE is None:
+        _MANIFEST_CACHE = load_manifest_records_by_eshia_id()
+    return _MANIFEST_CACHE
+
+
 def _manifest_for_book(book: Book | None) -> dict[str, Any]:
     """Return authoritative manifest metadata for a book (DB metadata_json first)."""
-    global _MANIFEST_CACHE
     if book is not None and isinstance(book.metadata_json, dict):
         embedded = book.metadata_json.get("usul16_manifest")
         if isinstance(embedded, dict):
             return embedded
-    if _MANIFEST_CACHE is None:
-        _MANIFEST_CACHE = load_manifest_records_by_eshia_id()
-    if book is not None and book.source_book_id in _MANIFEST_CACHE:
-        return _MANIFEST_CACHE[book.source_book_id]
+    manifest_idx = _get_manifest_index()
+    if book is not None and book.source_book_id in manifest_idx:
+        return manifest_idx[book.source_book_id]
     return {}
 
 
@@ -1804,6 +1811,15 @@ def get_narrator_dossier(
     }
 
 
+def quarantined_source_book_ids() -> set[str]:
+    """Return all quarantined source_book_ids (Biḥār 71860 + manifest action=QUARANTINE)."""
+    out = set(QUARANTINED_SOURCE_BOOK_IDS)
+    for eid, rec in _get_manifest_index().items():
+        if rec.get("action") == "QUARANTINE":
+            out.add(str(eid))
+    return out
+
+
 def _find_hadiths_for_cluster(
     db: Session,
     *,
@@ -1811,11 +1827,20 @@ def _find_hadiths_for_cluster(
     public_ids: list[str] | None = None,
     source_book_ids: list[str] | None = None,
     limit: int = 25,
-) -> tuple[list[Hadith], str]:
+    include_quarantined: bool = False,
+) -> tuple[list[Hadith], str, int]:
     """Locate hadiths by explicit public_ids and/or Arabic/English text query."""
     found: list[Hadith] = []
     seen_ids: set[int] = set()
     mode_parts: list[str] = []
+    excluded_quarantine = set() if include_quarantined else quarantined_source_book_ids()
+    # If caller explicitly named a quarantined source_book_id in source_book_ids, still require include_quarantined=True
+    effective_source_ids = (
+        [sid for sid in source_book_ids if sid not in excluded_quarantine]
+        if source_book_ids
+        else None
+    )
+    quarantined_excluded_count = 0
 
     base_opts = (
         joinedload(Hadith.book)
@@ -1840,11 +1865,16 @@ def _find_hadiths_for_cluster(
             by_pid = {h.public_id: h for h in rows}
             for pid in cleaned:
                 h = by_pid.get(pid)
-                if h is not None and h.id not in seen_ids:
+                if h is None:
+                    continue
+                if h.book.source_book_id in excluded_quarantine:
+                    quarantined_excluded_count += 1
+                    continue
+                if h.id not in seen_ids:
                     seen_ids.add(h.id)
                     found.append(h)
 
-    if query and query.strip() and len(found) < limit:
+    if query and query.strip() and len(found) < limit and (source_book_ids is None or effective_source_ids):
         q = query.strip()
         remaining = limit - len(found)
         has_arabic = bool(_ARABIC_RE.search(q))
@@ -1856,7 +1886,8 @@ def _find_hadiths_for_cluster(
                     fts_ids = search_hadiths_fts(
                         db,
                         q,
-                        source_book_ids=source_book_ids,
+                        source_book_ids=effective_source_ids,
+                        exclude_source_book_ids=sorted(excluded_quarantine) if excluded_quarantine else None,
                         limit=remaining + len(seen_ids),
                     )
                     if fts_ids:
@@ -1873,6 +1904,9 @@ def _find_hadiths_for_cluster(
                         )
                         rows.sort(key=lambda h: order_map.get(h.id, 999))
                         for h in rows:
+                            if h.book.source_book_id in excluded_quarantine:
+                                quarantined_excluded_count += 1
+                                continue
                             if h.id not in seen_ids:
                                 seen_ids.add(h.id)
                                 found.append(h)
@@ -1892,8 +1926,10 @@ def _find_hadiths_for_cluster(
                             ),
                         )
                     )
-                    if source_book_ids:
-                        stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
+                    if effective_source_ids:
+                        stmt = stmt.where(Book.source_book_id.in_(effective_source_ids))
+                    if excluded_quarantine:
+                        stmt = stmt.where(~Book.source_book_id.in_(excluded_quarantine))
                     if seen_ids:
                         stmt = stmt.where(~Hadith.id.in_(seen_ids))
                     stmt = stmt.order_by(Hadith.book_id, Hadith.sequence_in_book).limit(remaining)
@@ -1914,8 +1950,10 @@ def _find_hadiths_for_cluster(
                     Hadith.review_status != _REJECTED_HADITH_STATUS,
                 )
             )
-            if source_book_ids:
-                stmt = stmt.where(Book.source_book_id.in_(source_book_ids))
+            if effective_source_ids:
+                stmt = stmt.where(Book.source_book_id.in_(effective_source_ids))
+            if excluded_quarantine:
+                stmt = stmt.where(~Book.source_book_id.in_(excluded_quarantine))
             if seen_ids:
                 stmt = stmt.where(~Hadith.id.in_(seen_ids))
             stmt = stmt.order_by(
@@ -1936,7 +1974,7 @@ def _find_hadiths_for_cluster(
                 if len(found) >= limit:
                     break
 
-    return found[:limit], "+".join(mode_parts) if mode_parts else "none"
+    return found[:limit], "+".join(mode_parts) if mode_parts else "none", quarantined_excluded_count
 
 
 def audit_claim_cluster(
@@ -1947,6 +1985,7 @@ def audit_claim_cluster(
     source_book_ids: list[str] | None = None,
     limit: int = 25,
     include_uncertain: bool = False,
+    include_quarantined: bool = False,
     resolver_version: str = PERSON_RESOLVER_VERSION,
 ) -> dict[str, Any]:
     """Retrieve a cluster of reports and deduplicate shared madar / common links.
@@ -1954,9 +1993,8 @@ def audit_claim_cluster(
     Collapses resolved narrators through the `same_person_as` Person graph
     (applying authoritative admin overrides) so duplicate entries of one
     historical narrator never masquerade as independent transmission routes.
-    Computes common links (madar candidates with fan-out metrics), shared
-    chain signatures, connected route components, and explicit uncertainty
-    caveats (unresolved gaps, abbreviated/mursal openings, Mashyakha coverage).
+    Excludes quarantined works (71860 Bihar and manifest action=QUARANTINE)
+    by default unless `include_quarantined=True` is explicitly set.
     """
     limit = max(1, min(limit, 100))
     if (not query or not query.strip()) and not public_ids:
@@ -1965,18 +2003,21 @@ def audit_claim_cluster(
             "error": "Provide `query`, `public_ids`, or both.",
         }
 
-    hadiths, retrieval_mode = _find_hadiths_for_cluster(
+    hadiths, retrieval_mode, quarantined_excluded_count = _find_hadiths_for_cluster(
         db,
         query=query,
         public_ids=public_ids,
         source_book_ids=source_book_ids,
         limit=limit,
+        include_quarantined=include_quarantined,
     )
     if not hadiths:
         return {
             "status": "empty",
             "query": query,
             "public_ids": public_ids or [],
+            "include_quarantined": include_quarantined,
+            "quarantined_excluded_count": quarantined_excluded_count,
             "retrieval_mode": retrieval_mode,
             "report_count": 0,
             "reports": [],
@@ -2355,6 +2396,8 @@ def audit_claim_cluster(
         "public_ids_requested": public_ids or [],
         "source_book_ids_filter": source_book_ids or [],
         "include_uncertain": include_uncertain,
+        "include_quarantined": include_quarantined,
+        "quarantined_excluded_count": quarantined_excluded_count,
         "retrieval_mode": retrieval_mode,
         "summary": {
             "report_count": len(hadiths),

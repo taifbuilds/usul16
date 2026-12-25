@@ -34,6 +34,9 @@ mcp = [
     "mcp>=1.0",
 ]
 
+[project.scripts]
+usul16 = "eshia_research.cli:app"
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"

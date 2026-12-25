@@ -114,6 +114,41 @@ SPRINT2_AUDIT_SOURCE_BOOK_IDS = (
     *SPRINT2_KALAM_USUL_SOURCE_BOOK_IDS,
 )
 
+# Sprint 3 Tier 1B (21 verified lib.eshia.ir early musnad works):
+SPRINT3_TIER1B_SOURCE_BOOK_IDS = (
+    "14032",  # 'Uyun Akhbar al-Rida (al-Saduq)
+    "15257",  # Ma'ani al-Akhbar (al-Saduq)
+    "10107",  # 'Ilal al-Shara'i' (al-Saduq)
+    "15339",  # al-Khisal (al-Saduq)
+    "15151",  # Thawab al-A'mal wa-'Iqab al-A'mal (al-Saduq)
+    "15033",  # al-Amali (al-Saduq)
+    "15035",  # al-Amali (al-Mufid)
+    "27725",  # al-Amali (al-Tusi)
+    "10414",  # al-Zuhd (al-Husayn b. Sa'id)
+    "27013",  # al-Mu'min (attributed to al-Husayn b. Sa'id)
+    "15126",  # al-Nawadir (attributed to Ahmad b. Muhammad b. 'Isa)
+    "27036",  # al-Tamhis (attributed to Ibn Hammam)
+    "27040",  # Fada'il al-Ashhur al-Thalatha (al-Saduq)
+    "15197",  # Sifat al-Shi'a (al-Saduq)
+    "15213",  # Fada'il al-Shi'a (al-Saduq)
+    "15254",  # Musadaqat al-Ikhwan (al-Saduq)
+    "27035",  # al-Irshad (al-Mufid)
+    "15165",  # Dala'il al-Imama (attributed to younger Imami al-Tabari)
+    "16013",  # al-Mustarshid (Imami Ibn Jarir al-Tabari)
+    "15235",  # Mi'at Manqaba (Ibn Shadhan al-Qummi)
+    "15107",  # al-Mazar (al-Mufid)
+)
+
+# All 37 chained Sprint 2 + Sprint 3 books eligible for isolated Stage 2 parsing
+# (explicitly excludes 12013 Tafsir al-'Ayyashi which is QUARANTINE / text-only).
+STAGE2_CHAINED_SOURCE_BOOK_IDS = (
+    *SPRINT2_HADITH_GHAYBA_SOURCE_BOOK_IDS,
+    "12015",  # Tafsir al-Qummi
+    "27170",  # Tafsir Furat al-Kufi
+    "86698",  # Tafsir al-Hibari
+    *SPRINT3_TIER1B_SOURCE_BOOK_IDS,
+)
+
 ALL_RIJAL_SPINE_SOURCE_BOOK_IDS = (
     *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
     *SPRINT2_RIJAL_SPINE_SOURCE_BOOK_IDS,
@@ -123,6 +158,7 @@ STAGED_AUDIT_SOURCE_BOOK_IDS = (
     *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
     *SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
     *SPRINT2_AUDIT_SOURCE_BOOK_IDS,
+    *SPRINT3_TIER1B_SOURCE_BOOK_IDS,
 )
 
 # Every source id hidden from readers, for whatever reason. The catalogue, the
@@ -136,6 +172,13 @@ HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS = (
 )
 
 BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"
+
+# Quarantined works excluded by default from audit_claim_cluster, MCP search_library,
+# and full-corpus forensic sweeps unless `include_quarantined=True` is explicitly set.
+QUARANTINED_SOURCE_BOOK_IDS: tuple[str, ...] = (
+    BIHAR_DAR_IHYA_SOURCE_BOOK_ID,  # Bihar al-Anwar (late Safavid compendium)
+    "12013",  # Tafsir al-'Ayyashi (QUARANTINE: stripped chains, text-only)
+)
 
 # Books whose chains are resolved and *polished* enough to chart in the public
 # transmission graph. This is the single seam that lights a book up across the

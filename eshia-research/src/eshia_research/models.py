@@ -1,6 +1,6 @@
 import datetime as dt
 
-from sqlalchemy import Boolean, Float, JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Float, Index, JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from eshia_research.db import Base
@@ -1352,3 +1352,89 @@ class CrawlLog(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     scraped_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class StagedReport(Base):
+    """Isolated Stage 2 offline-extracted report from Sprint 2/3 chained books.
+
+    Strictly quarantined from production `hadiths`, `chains`, `chain_nodes`, and
+    `mention_resolutions` so Four Books graph tables remain untouched.
+    """
+
+    __tablename__ = "staged_reports"
+    __table_args__ = (
+        Index("ix_staged_reports_book_vol_page", "source_book_id", "volume", "start_page"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_book_id: Mapped[str] = mapped_column(String(64), index=True)
+    tier: Mapped[str] = mapped_column(String(16), index=True)
+    compiler_death_ah: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    volume: Mapped[int] = mapped_column(Integer, index=True)
+    start_page: Mapped[int] = mapped_column(Integer, index=True)
+    end_page: Mapped[int] = mapped_column(Integer)
+    report_number: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # primary_text | modern_mustadrak | editorial_supplement | author_commentary | embedded_letter
+    layer: Mapped[str] = mapped_column(String(32), default="primary_text", index=True)
+    isnad_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
+    matn_raw: Mapped[str] = mapped_column(Text)
+    matn_norm: Mapped[str] = mapped_column(Text)
+    source_url: Mapped[str] = mapped_column(String(1024))
+    parser_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    manifest_traps_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    chains: Mapped[list["StagedChain"]] = relationship(
+        back_populates="staged_report", cascade="all, delete-orphan"
+    )
+
+
+class StagedChain(Base):
+    """One parsed isnad chain belonging to a `StagedReport`."""
+
+    __tablename__ = "staged_chains"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    staged_report_id: Mapped[int] = mapped_column(
+        ForeignKey("staged_reports.id", ondelete="CASCADE"), index=True
+    )
+    chain_index: Mapped[int] = mapped_column(Integer, default=0)
+    isnad_raw: Mapped[str] = mapped_column(Text)
+    has_explicit_gap: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    gap_markers_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # full | mursal_opening | block_header_inherited | back_reference | compressed_muanan
+    opening_type: Mapped[str] = mapped_column(String(32), default="full", index=True)
+
+    staged_report: Mapped["StagedReport"] = relationship(back_populates="chains")
+    nodes: Mapped[list["StagedChainNode"]] = relationship(
+        back_populates="staged_chain", cascade="all, delete-orphan"
+    )
+
+
+class StagedChainNode(Base):
+    """One narrator or explicit gap token in a `StagedChain`."""
+
+    __tablename__ = "staged_chain_nodes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    staged_chain_id: Mapped[int] = mapped_column(
+        ForeignKey("staged_chains.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer)
+    surface_form: Mapped[str] = mapped_column(String(512))
+    surface_norm: Mapped[str] = mapped_column(String(512), index=True)
+    transmission_mode: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_gap: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    # irsal_raf | anonymous_rajul | collective_iddah | unnamed_intermediary |
+    # compressed_muanan | pronoun_unresolved
+    gap_kind: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    resolved_person_id: Mapped[int | None] = mapped_column(
+        ForeignKey("persons.id"), nullable=True, index=True
+    )
+    # resolved | ambiguous | unresolved | gap
+    resolution_status: Mapped[str] = mapped_column(String(32), default="unresolved", index=True)
+    candidate_person_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    resolution_rule: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    staged_chain: Mapped["StagedChain"] = relationship(back_populates="nodes")
+    resolved_person: Mapped["Person | None"] = relationship()

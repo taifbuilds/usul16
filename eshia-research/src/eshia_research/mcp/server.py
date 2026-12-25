@@ -28,12 +28,16 @@ from sqlalchemy.pool import NullPool
 import anyio
 
 from eshia_research.config import get_settings
+from eshia_research.forensic_sweep import (
+    run_forensic_sweep as _run_forensic_sweep,
+)
 from eshia_research.mcp.audit import (
     _attribution_metadata,
     _manifest_for_book,
     audit_claim_cluster as _audit_claim_cluster,
     get_hadith_dossier as _get_hadith_dossier,
     get_narrator_dossier as _get_narrator_dossier,
+    quarantined_source_book_ids as _quarantined_source_book_ids,
     search_reference_texts as _search_reference_texts,
 )
 from eshia_research.models import Book, BookAuthor, Page
@@ -153,13 +157,24 @@ def search_library(
     query: str,
     filters: dict[str, Any] | None = None,
     limit: int = 20,
+    include_quarantined: bool = False,
     *,
     db: Session | None = None,
 ) -> list[dict[str, Any]]:
-    """Search the mirrored library for `query`, returning citable snippets."""
+    """Search the mirrored library for `query`, returning citable snippets.
+
+    Excludes quarantined works (71860 Bihar and manifest action=QUARANTINE)
+    by default unless `include_quarantined=True` is passed.
+    """
     _ = filters  # reserved for future structured filters
+    excluded = None if include_quarantined else _quarantined_source_book_ids()
     with readonly_session(db) as session:
-        hits = search_pages(session, query, limit=max(1, min(limit, 100)))
+        hits = search_pages(
+            session,
+            query,
+            limit=max(1, min(limit, 100)),
+            exclude_source_book_ids=excluded,
+        )
         return [
             {
                 "match_type": hit.match_type,
@@ -359,6 +374,7 @@ def audit_claim_cluster(
     source_book_ids: list[str] | None = None,
     limit: int = 25,
     include_uncertain: bool = False,
+    include_quarantined: bool = False,
     *,
     db: Session | None = None,
 ) -> dict[str, Any]:
@@ -367,7 +383,9 @@ def audit_claim_cluster(
     Matches reports by `query` and/or explicit `public_ids`, collapses resolved
     narrators across the `same_person_as` Person graph, and returns ranked
     common links (madar candidates with fan-out), route components, shared
-    chain signatures, and explicit unresolved/Mashyakha caveats.
+    chain signatures, and explicit unresolved/Mashyakha caveats. Excludes
+    quarantined works (71860 Bihar and action=QUARANTINE) by default unless
+    `include_quarantined=True`.
     """
     with readonly_session(db) as session:
         return _audit_claim_cluster(
@@ -377,6 +395,7 @@ def audit_claim_cluster(
             source_book_ids=source_book_ids,
             limit=limit,
             include_uncertain=include_uncertain,
+            include_quarantined=include_quarantined,
         )
 
 
@@ -412,6 +431,42 @@ def search_reference_texts(
             phrase=phrase,
             limit=limit,
         )
+
+
+def run_forensic_sweep(
+    queries: list[str] | None = None,
+    topic_preset: str | None = None,
+    source_book_ids: list[str] | None = None,
+    tiers: list[str] | None = None,
+    include_quarantined: bool = False,
+    include_supplemental_layers: bool = False,
+    include_full_rijal_matrix: bool = False,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic 100% full-corpus forensic sweep over Four Books + Stage 2.
+
+    Excludes 71860 Bihar and QUARANTINE books by default unless
+    `include_quarantined=True`. Returns full census totals, chronological strata,
+    split gap taxonomy, 3 sensitivity modes with vertex-disjoint independent path
+    counts, programmatic Rijal survival classification, and all
+    `unbroken_individually_attested` chains.
+    """
+    with readonly_session(db) as session:
+        result = _run_forensic_sweep(
+            session,
+            queries=queries,
+            topic_preset=topic_preset,
+            source_book_ids=source_book_ids,
+            tiers=tiers,
+            include_quarantined=include_quarantined,
+            include_supplemental_layers=include_supplemental_layers,
+        )
+    if result.get("status") == "ok" and not include_full_rijal_matrix:
+        full_m = result.get("rijal_matrix") or []
+        result["rijal_matrix_total"] = len(full_m)
+        result["rijal_matrix"] = full_m[:60]
+    return result
 
 
 def build_mcp_server() -> Any:
@@ -487,8 +542,9 @@ def build_mcp_server() -> Any:
         source_book_ids: list[str] | None = None,
         limit: int = 25,
         include_uncertain: bool = False,
+        include_quarantined: bool = False,
     ) -> dict[str, Any]:
-        """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats."""
+        """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats. Excludes 71860 Bihar and QUARANTINE books by default unless include_quarantined=True."""
         return await _run_safe(
             lambda: audit_claim_cluster(
                 query=query,
@@ -496,6 +552,7 @@ def build_mcp_server() -> Any:
                 source_book_ids=source_book_ids,
                 limit=limit,
                 include_uncertain=include_uncertain,
+                include_quarantined=include_quarantined,
             )
         )
 
@@ -525,9 +582,19 @@ def build_mcp_server() -> Any:
         )
 
     @mcp_app.tool(name="search_library")
-    async def mcp_search_library(query: str, limit: int = 20) -> list[dict[str, Any]]:
-        """Search the mirrored public library for Arabic or English text, returning citable snippets."""
-        res = await _run_safe(lambda: search_library(query=query, limit=limit))
+    async def mcp_search_library(
+        query: str,
+        limit: int = 20,
+        include_quarantined: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search the mirrored public library for Arabic or English text, returning citable snippets. Excludes 71860 Bihar and QUARANTINE works by default unless include_quarantined=True."""
+        res = await _run_safe(
+            lambda: search_library(
+                query=query,
+                limit=limit,
+                include_quarantined=include_quarantined,
+            )
+        )
         if isinstance(res, dict) and res.get("status") == "error":
             return [res]
         return res
@@ -574,6 +641,29 @@ def build_mcp_server() -> Any:
                 "source_book_id": source_book_id,
             }
         return result
+
+    @mcp_app.tool(name="run_forensic_sweep")
+    async def mcp_run_forensic_sweep(
+        queries: list[str] | None = None,
+        topic_preset: str | None = None,
+        source_book_ids: list[str] | None = None,
+        tiers: list[str] | None = None,
+        include_quarantined: bool = False,
+        include_supplemental_layers: bool = False,
+        include_full_rijal_matrix: bool = False,
+    ) -> dict[str, Any]:
+        """Run a 100% deterministic full-corpus forensic sweep across Four Books + all 37 Stage 2 chained books. Returns census totals, matn clustering & high_textual_coupling, split gap taxonomy, 3 sensitivity modes with vertex-disjoint independent paths, chronological strata, and programmatic Rijal chain survival buckets."""
+        return await _run_safe(
+            lambda: run_forensic_sweep(
+                queries=queries,
+                topic_preset=topic_preset,
+                source_book_ids=source_book_ids,
+                tiers=tiers,
+                include_quarantined=include_quarantined,
+                include_supplemental_layers=include_supplemental_layers,
+                include_full_rijal_matrix=include_full_rijal_matrix,
+            )
+        )
 
     return mcp_app
 

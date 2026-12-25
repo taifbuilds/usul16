@@ -26,6 +26,7 @@ from eshia_research.normalise import normalise_arabic_persian
 FTS_HADITHS_TABLE = "hadiths_fts"
 FTS_COMMENTARIES_TABLE = "commentaries_fts"
 FTS_PAGES_TABLE = "pages_fts"
+FTS_STAGED_REPORTS_TABLE = "staged_reports_fts"
 ALL_FTS_TABLES = (FTS_HADITHS_TABLE, FTS_COMMENTARIES_TABLE, FTS_PAGES_TABLE)
 
 _TOKEN_RE = re.compile(r"[\w\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+", re.UNICODE)
@@ -37,6 +38,7 @@ class FtsBuildStats:
     hadiths_indexed: int = 0
     commentaries_indexed: int = 0
     pages_indexed: int = 0
+    staged_reports_indexed: int = 0
 
 
 def is_sqlite(db: Session) -> bool:
@@ -223,6 +225,8 @@ def rebuild_fts_indexes(
         stats.commentaries_indexed = _recreate_commentaries_fts(db)
     if FTS_PAGES_TABLE in wanted:
         stats.pages_indexed = _recreate_pages_fts(db)
+    if FTS_STAGED_REPORTS_TABLE in wanted:
+        stats.staged_reports_indexed = _recreate_staged_reports_fts(db)
 
     if commit:
         db.commit()
@@ -236,6 +240,7 @@ def search_hadiths_fts(
     query: str,
     *,
     source_book_ids: Sequence[str] | None = None,
+    exclude_source_book_ids: Sequence[str] | None = None,
     limit: int = 25,
     phrase: bool = False,
 ) -> list[int]:
@@ -253,6 +258,13 @@ def search_hadiths_fts(
             placeholders.append(f":{key}")
             params[key] = sid
         where_parts.append(f"source_book_id IN ({', '.join(placeholders)})")
+    if exclude_source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(exclude_source_book_ids):
+            key = f"ex_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id NOT IN ({', '.join(placeholders)})")
 
     sql = (
         f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} "
@@ -346,6 +358,105 @@ def search_commentaries_fts(
         f"SELECT commentary_id FROM {FTS_COMMENTARIES_TABLE} "
         f"WHERE {' AND '.join(where_parts)} "
         f"ORDER BY bm25({FTS_COMMENTARIES_TABLE}) "
+        f"LIMIT :limit"
+    )
+    rows = db.execute(text(sql), params).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def _recreate_staged_reports_fts(db: Session) -> int:
+    db.execute(text(f"DROP TABLE IF EXISTS {FTS_STAGED_REPORTS_TABLE}"))
+    db.execute(
+        text(
+            f"""
+            CREATE VIRTUAL TABLE {FTS_STAGED_REPORTS_TABLE} USING fts5(
+                staged_report_id UNINDEXED,
+                source_book_id UNINDEXED,
+                layer UNINDEXED,
+                isnad_norm,
+                matn_norm,
+                tokenize='unicode61 remove_diacritics 2'
+            )
+            """
+        )
+    )
+    db.execute(
+        text(
+            f"""
+            INSERT INTO {FTS_STAGED_REPORTS_TABLE} (
+                staged_report_id, source_book_id, layer, isnad_norm, matn_norm
+            )
+            SELECT
+                r.id,
+                r.source_book_id,
+                r.layer,
+                COALESCE(r.isnad_raw, ''),
+                COALESCE(r.matn_norm, '')
+            FROM staged_reports r
+            WHERE r.matn_norm IS NOT NULL AND length(trim(r.matn_norm)) > 0
+            """
+        )
+    )
+    return int(
+        db.execute(text(f"SELECT count(*) FROM {FTS_STAGED_REPORTS_TABLE}")).scalar() or 0
+    )
+
+
+def rebuild_staged_reports_fts(db: Session, *, commit: bool = True) -> int:
+    """Drop and rebuild `staged_reports_fts` over `staged_reports`."""
+    if not is_sqlite(db):
+        raise RuntimeError("FTS5 indexing is only supported on SQLite databases.")
+    count = _recreate_staged_reports_fts(db)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return count
+
+
+def search_staged_reports_fts(
+    db: Session,
+    query: str,
+    *,
+    source_book_ids: Sequence[str] | None = None,
+    exclude_source_book_ids: Sequence[str] | None = None,
+    layers: Sequence[str] | None = None,
+    limit: int = 10000,
+    phrase: bool = False,
+) -> list[int]:
+    """Return `staged_report_id`s matching `query` from `staged_reports_fts`."""
+    expr = build_fts_match_expression(query, phrase=phrase)
+    if not expr or not fts_table_exists(db, FTS_STAGED_REPORTS_TABLE):
+        return []
+
+    params: dict[str, object] = {"match_expr": expr, "limit": max(1, limit)}
+    where_parts = [f"{FTS_STAGED_REPORTS_TABLE} MATCH :match_expr"]
+    if source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(source_book_ids):
+            key = f"sb_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id IN ({', '.join(placeholders)})")
+    if exclude_source_book_ids:
+        placeholders = []
+        for idx, sid in enumerate(exclude_source_book_ids):
+            key = f"ex_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = sid
+        where_parts.append(f"source_book_id NOT IN ({', '.join(placeholders)})")
+    if layers:
+        placeholders = []
+        for idx, layer in enumerate(layers):
+            key = f"ly_{idx}"
+            placeholders.append(f":{key}")
+            params[key] = layer
+        where_parts.append(f"layer IN ({', '.join(placeholders)})")
+
+    sql = (
+        f"SELECT staged_report_id FROM {FTS_STAGED_REPORTS_TABLE} "
+        f"WHERE {' AND '.join(where_parts)} "
+        f"ORDER BY bm25({FTS_STAGED_REPORTS_TABLE}, 0.5, 2.0) "
         f"LIMIT :limit"
     )
     rows = db.execute(text(sql), params).fetchall()

@@ -2826,5 +2826,139 @@ def stage_manifest_sprint_cmd(
         )
 
 
+@app.command("extract-stage2")
+def extract_stage2_cmd(
+    source_book_ids: list[str] = typer.Option(
+        [],
+        "--book-id",
+        help="Optional subset of Stage 2 eShia IDs (defaults to all 37 chained books).",
+    ),
+    rebuild_fts: bool = typer.Option(
+        True,
+        "--rebuild-fts/--no-rebuild-fts",
+        help="Rebuild staged_reports_fts after extraction.",
+    ),
+) -> None:
+    """Offline Stage 2 parsing of Sprint 2+3 chained books into isolated tables."""
+    from eshia_research.stage2_extract import extract_stage2_corpus
+
+    _init_db()
+    db = SessionLocal()
+    try:
+        stats = extract_stage2_corpus(
+            db,
+            source_book_ids=source_book_ids or None,
+            rebuild_fts=rebuild_fts,
+        )
+    finally:
+        db.close()
+
+    typer.echo(
+        f"Stage 2 extraction complete across {stats.books_processed} book(s): "
+        f"reports={stats.total_reports:,}, chains={stats.total_chains:,}, "
+        f"nodes={stats.total_nodes:,}, fts_indexed={stats.fts_indexed:,}."
+    )
+    for b in stats.per_book:
+        res_pct = (
+            (100.0 * b.nodes_resolved / b.nodes_extracted)
+            if b.nodes_extracted
+            else 0.0
+        )
+        typer.echo(
+            f"  {b.source_book_id} ({b.title_ar}): pages={b.pages_scanned} "
+            f"reports={b.reports_extracted} (primary={b.primary_reports}, non_primary={b.non_primary_reports}) "
+            f"chains={b.chains_extracted} nodes={b.nodes_extracted} "
+            f"resolved={b.nodes_resolved} ({res_pct:.1f}%) ambig={b.nodes_ambiguous} "
+            f"gap={b.nodes_gap} layers={b.layers}"
+        )
+
+
+@app.command("sweep")
+def sweep_cmd(
+    queries: list[str] = typer.Option(
+        [], "--query", "-q", help="Arabic FTS5 query (repeatable)."
+    ),
+    preset: str | None = typer.Option(
+        None,
+        "--preset",
+        help="Named query preset (e.g. twelve_imams_ghayba).",
+    ),
+    source_book_ids: list[str] = typer.Option(
+        [], "--book-id", help="Optional filter to specific source_book_ids."
+    ),
+    tiers: list[str] = typer.Option(
+        [], "--tier", help="Optional tier filter (e.g. FOUR_BOOKS, 1B, 1C)."
+    ),
+    include_quarantined: bool = typer.Option(
+        False, "--include-quarantined", help="Include 71860 Bihar and QUARANTINE books."
+    ),
+    include_supplemental_layers: bool = typer.Option(
+        False,
+        "--include-supplemental-layers",
+        help="Include modern_mustadrak / editorial_supplement / author_commentary.",
+    ),
+    output_dir: str = typer.Option(
+        "../docs/audits/sweeps",
+        "--output-dir",
+        help="Directory for JSON + Markdown census outputs.",
+    ),
+    topic_slug: str = typer.Option(
+        "forensic-sweep",
+        "--slug",
+        help="Filename slug for sweep outputs.",
+    ),
+    title: str | None = typer.Option(None, "--title", help="Markdown report title."),
+) -> None:
+    """Run a 100% deterministic full-corpus forensic sweep over Four Books + Stage 2."""
+    from eshia_research.forensic_sweep import run_forensic_sweep, write_sweep_outputs
+
+    db = SessionLocal()
+    try:
+        result = run_forensic_sweep(
+            db,
+            queries=queries or None,
+            topic_preset=preset,
+            source_book_ids=source_book_ids or None,
+            tiers=tiers or None,
+            include_quarantined=include_quarantined,
+            include_supplemental_layers=include_supplemental_layers,
+        )
+    finally:
+        db.close()
+
+    if result.get("status") != "ok":
+        typer.echo(f"ERROR: {result.get('error')}", err=True)
+        raise typer.Exit(code=1)
+
+    json_path, md_path = write_sweep_outputs(
+        result, output_dir=output_dir, topic_slug=topic_slug, title=title
+    )
+    s = result["summary"]
+    cc = s["chain_classification_counts"]
+    sens = result["sensitivity"]
+    typer.echo(
+        f"Sweep complete: reports={s['total_reports']:,} "
+        f"(four_books={s['four_books_reports']:,}, stage2={s['stage2_reports']:,}), "
+        f"chains={s['total_chains']:,}, families={s['unique_narrative_families']:,} "
+        f"(coupled={s['high_textual_coupling_families']:,}), "
+        f"narrators_audited={s['unique_resolved_narrators_audited']:,}."
+    )
+    typer.echo(
+        "Vertex-disjoint independent paths: "
+        f"conservative={sens['conservative']['vertex_disjoint_independent_paths']}, "
+        f"most_probable={sens['most_probable']['vertex_disjoint_independent_paths']}, "
+        f"max_dependence={sens['max_dependence']['vertex_disjoint_independent_paths']}."
+    )
+    typer.echo(
+        "Chain survival buckets: "
+        f"unbroken={cc['unbroken_individually_attested']}, "
+        f"conditional={cc['conditional_only']}, "
+        f"broken_by_rijal={cc['broken_by_rijal']}, "
+        f"broken_by_gap={cc['broken_by_gap']}."
+    )
+    typer.echo(f"JSON: {json_path.resolve()}")
+    typer.echo(f"MD:   {md_path.resolve()}")
+
+
 if __name__ == "__main__":
     app()

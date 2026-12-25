@@ -191,6 +191,23 @@ The rebuilt research DB remains local; production data has not been replaced.
 - **`pages_fts` rebuilt (90.6s):** `135,196` indexed pages (`hadiths_fts`=90,366, `commentaries_fts`=18,637 unchanged).
 - **Strict isolation & invariants verified:** All 28 books added to `HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS` (`public_catalog_filters()` and public `search_library` untouched). `PRAGMA quick_check = ok`. Zero writes to graph/resolution tables (`hadiths=90,407`, `chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=605,900`, `persons=16,991` — identical to pre-Sprint-2 backup). Enhanced `search_reference_texts` with `tiers`/`sprints`/`actions` filters and mandatory `action`, `graph_partition`, `digital_warning`, and `trap` metadata. All 4 live read-only MCP acceptance checks pass; **597 backend tests pass**. Local research DB only; production data unchanged.
 
+**Audit Engine v2 — Phase 0 Override Fix, Sprint 3 Tier 1B Staging, Stage 2 Isolated Extraction & Full-Corpus Sweep (complete, 2026-12-25).**
+- **Pre-write backup:** `eshia-research/eshia_research.before-sprint3-stage2-sweep.20261224.db` (6,671,761,408 bytes).
+- **Phase 0 (Hygiene, Override Fix & Quarantine Guard):**
+  - Committed Pass 2 Twelve-Imam audit report (`cfef134`: `docs/audits/twelve-imams-pass2-20261224.md`).
+  - Fixed `alkafi-1391` (`person_resolution_decisions.id=180085`, `chain_node_id=613497`, `ابن محبوب`) from `person:705` (`أحمد بن علي بن محبوب`) to `person:3063` (`الحسن بن محبوب`) per explicit full-name parallels in `faqih-5400` and *Kamāl al-Dīn* 1:311/313.
+  - Read-only override collision sweep of all 3,953 `approve_external_override` rows logged in `eshia-research/scratch_audit/override_collisions_20261224.json` (NOT bulk-mutated): **41 total overrides** mapped `ابن محبوب` to `person:705` (16 directly colliding with explicit `الحسن بن محبوب` identical-neighbor parallels); **3 overrides** mapped `أبي حمزة الثمالي` to `person:3317` (`الحسين ابن بنت أبي حمزة الثمالي`); **33 overrides** mapped bare `أحمد بن محمد` to `person:901` (`الأشعري`) against explicit `person:860` (`أحمد بن محمد بن خالد`) parallels.
+  - Default-excluded `71860` (Biḥār) and all manifest `action == "QUARANTINE"` books (including `12013` ʿAyyāshī) from MCP `search_library`, `audit_claim_cluster`, and `run_forensic_sweep` (requiring explicit `include_quarantined=True`).
+- **Phase 1 (Sprint 3 Tier 1B — 21 eShia Books):**
+  - Crawled all **21/21** books (`14032`, `15257`, `10107`, `15339`, `15151`, `15033`, `15035`, `27725`, `10414`, `27013`, `15126`, `27036`, `27040`, `15197`, `15213`, `15254`, `27035`, `15165`, `16013`, `15235`, `15107`) in 13m 27s: **+8,682 new pages**, 0 errors, 0 redirect rejections, including `unit=0` pages; all 21 added to `HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS`. Rebuilt `pages_fts` (`143,824` indexed pages; total `pages = 144,925`).
+- **Phase 2 (Stage 2 Isolated Offline Parsing — 37 Chained Books):**
+  - Added Alembic migration `b2f7c8d9e104` (`staged_reports`, `staged_chains`, `staged_chain_nodes`) + `staged_reports_fts` + `src/eshia_research/stage2_extract.py` (`extract-stage2`).
+  - Strictly excluded `12013` (`0` rows in `staged_reports`). Extracted **25,578 reports**, **25,005 chains**, **108,511 chain nodes**, **0 orphans**, **25,578** indexed in `staged_reports_fts`.
+  - **Zero production graph mutations verified:** `PRAGMA quick_check = ok`, `hadiths = 90,407`, `chains = 89,536`, `chain_nodes = 405,799`, `mention_resolutions = 605,900`, `persons = 16,991` (byte-identical to pre-write baseline).
+- **Phases 3–4 (Deterministic Full-Corpus Forensic Sweep Engine & Benchmark):**
+  - Implemented `src/eshia_research/forensic_sweep.py`, CLI `sweep`, and read-only MCP tool `run_forensic_sweep`.
+  - Ran 100% benchmark sweep (`twelve_imams_ghayba`) across all 41 chained books -> `docs/audits/sweeps/twelve-imams-ghayba-20261225.{json,md}`: **795** primary matching reports (**101** Four Books, **694** Stage 2), **1,120** chains, **783** unique families (**3** `high_textual_coupling`), **544** unique narrators joined against 6 primary rijāl books + Muʿjam; monotonic vertex-disjoint independent paths (`conservative=219`, `most_probable=216`, `max_dependence=151`); chain buckets (`unbroken_individually_attested=5`, `conditional_only=695`, `broken_by_rijal=103`, `broken_by_gap=317`); **603 backend tests pass**.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)

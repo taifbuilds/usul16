@@ -163,9 +163,16 @@ _SEARCH_BOOK_PRIORITY = (
 _MAX_PER_BOOK = 2
 
 
-def _arabic_rows(db: Session, normalised_query: str, limit: int):
+def _arabic_rows(
+    db: Session,
+    normalised_query: str,
+    limit: int,
+    *,
+    exclude_source_book_ids: set[str] | None = None,
+):
     use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
     like = f"%{normalised_query}%"
+    excluded = set(exclude_source_book_ids or ())
 
     def matching(query):
         return query.filter(
@@ -180,15 +187,18 @@ def _arabic_rows(db: Session, normalised_query: str, limit: int):
         .join(Book, Page.book_id == Book.id)
         .filter(*public_catalog_filters())
     )
+    if excluded:
+        base = base.filter(~Book.source_book_id.in_(excluded))
 
+    priority_ids = [sid for sid in _SEARCH_BOOK_PRIORITY if sid not in excluded]
     rows: list = []
-    offsets = {source_id: 0 for source_id in _SEARCH_BOOK_PRIORITY}
+    offsets = {source_id: 0 for source_id in priority_ids}
     exhausted: set[str] = set()
 
     # Round-robin, so a second lap tops the page up from the same collections
     # rather than falling through to the corpus-wide scan.
     while len(rows) < limit and len(exhausted) < len(offsets):
-        for source_id in _SEARCH_BOOK_PRIORITY:
+        for source_id in priority_ids:
             if len(rows) >= limit or source_id in exhausted:
                 continue
             if use_fts:
@@ -231,7 +241,8 @@ def _arabic_rows(db: Session, normalised_query: str, limit: int):
                 db,
                 normalised_query,
                 exclude_source_book_ids=list(_SEARCH_BOOK_PRIORITY)
-                + list(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS),
+                + list(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS)
+                + sorted(excluded),
                 limit=remaining * 3,
                 order_by_position=True,
             )
@@ -264,15 +275,22 @@ def _arabic_rows(db: Session, normalised_query: str, limit: int):
     return rows
 
 
-def search_pages(db: Session, query: str, limit: int = 20) -> list[SearchHit]:
+def search_pages(
+    db: Session,
+    query: str,
+    limit: int = 20,
+    *,
+    exclude_source_book_ids: set[str] | tuple[str, ...] | list[str] | None = None,
+) -> list[SearchHit]:
     query = query.strip()
     normalised_query = normalise_arabic_persian(query)
     if not normalised_query:
         return []
 
+    excluded = set(exclude_source_book_ids or ())
     has_arabic = bool(_ARABIC_RE.search(query))
     if has_arabic:
-        rows = _arabic_rows(db, normalised_query, limit)
+        rows = _arabic_rows(db, normalised_query, limit, exclude_source_book_ids=excluded)
     else:
         rows = []
         folded_query = query.casefold()
@@ -281,6 +299,7 @@ def search_pages(db: Session, query: str, limit: int = 20) -> list[SearchHit]:
             for source_id, aliases in _BOOK_ALIASES.items()
             if folded_query in aliases
             and source_id not in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+            and source_id not in excluded
         ]
         for source_id in matching_source_ids:
             row = (
@@ -335,7 +354,9 @@ def search_pages(db: Session, query: str, limit: int = 20) -> list[SearchHit]:
             .filter(
                 or_(*(Topic.search_text.ilike(f"%{term}%") for term in topic_terms)),
                 Hadith.review_status != "rejected_non_hadith_fragment",
-                ~Book.source_book_id.in_(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS),
+                ~Book.source_book_id.in_(
+                    tuple(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS) + tuple(excluded)
+                ),
             )
             .order_by(
                 case(
@@ -396,7 +417,9 @@ def search_pages(db: Session, query: str, limit: int = 20) -> list[SearchHit]:
             *public_english_translation_candidate_filters(),
             HadithTranslation.matn_translation.ilike(f"%{query}%"),
             Hadith.review_status != "rejected",
-            ~Book.source_book_id.in_(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS),
+            ~Book.source_book_id.in_(
+                tuple(HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS) + tuple(excluded)
+            ),
         )
         .order_by(
             Book.id,
