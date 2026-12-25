@@ -2960,5 +2960,76 @@ def sweep_cmd(
     typer.echo(f"MD:   {md_path.resolve()}")
 
 
+@app.command("stage-ab")
+def stage_ab_cmd(
+    source_book_ids: list[str] = typer.Option(
+        [],
+        "--book-id",
+        help="Optional AB source_book_id filter (e.g. ab:9347). Repeatable; omit for all manifest AB books.",
+    ),
+    workers: int = typer.Option(6, "--workers", help="Concurrent page fetch workers."),
+    delay: float = typer.Option(0.08, "--delay", help="Polite per-request delay in seconds."),
+    refetch_existing: bool = typer.Option(False, "--refetch-existing", help="Re-fetch existing pages."),
+) -> None:
+    """Stage verbatim AB Library (`ablibrary.net`) manifest works into `pages`."""
+    from eshia_research.ab_ingest import stage_ab_manifest_books
+
+    db = SessionLocal()
+    try:
+        reports = stage_ab_manifest_books(
+            db,
+            source_book_ids=source_book_ids or None,
+            workers=workers,
+            delay_seconds=delay,
+            refetch_existing=refetch_existing,
+        )
+    finally:
+        db.close()
+
+    for r in reports:
+        typer.echo(
+            f"  {r.source_book_id} ({r.title_ar}): max_page={r.max_page_discovered} "
+            f"fetched={r.pages_fetched} updated={r.pages_updated} "
+            f"existing={r.pages_existing} empty={r.pages_empty} errors={len(r.errors)}"
+        )
+
+
+@app.command("ingest-local")
+def ingest_local_cmd(
+    book_id: str = typer.Option(..., "--book-id", help="Target source_book_id (e.g. sayyari:qiraat)."),
+    path: str = typer.Option(..., "--path", help="Path to local EPUB/PDF/HTML/TXT/DOCX file."),
+    source_url: str = typer.Option(
+        "https://archive.org/details/20221012_20221012_1359",
+        "--source-url",
+        help="Provenance URL recorded on book & pages.",
+    ),
+    title_ar: str | None = typer.Option(None, "--title-ar", help="Optional Arabic title override."),
+    digital_warning: str | None = typer.Option(
+        None, "--digital-warning", help="Optional digital warning tag (e.g. ocr_uncorrected)."
+    ),
+) -> None:
+    """Ingest a local/downloaded authorised text file verbatim into `pages`."""
+    from eshia_research.local_text_ingest import ingest_local_book
+
+    db = SessionLocal()
+    try:
+        rep = ingest_local_book(
+            db,
+            source_book_id=book_id,
+            file_path=path,
+            source_url=source_url,
+            title_ar=title_ar,
+            digital_warning=digital_warning,
+        )
+    finally:
+        db.close()
+
+    typer.echo(
+        f"Ingested {rep.source_book_id} ({rep.title_ar}): total={rep.pages_total} "
+        f"(arabic_primary={rep.pages_arabic_primary}, editorial_supplement={rep.pages_editorial_or_non_arabic}) "
+        f"digital_warning={rep.digital_warning}"
+    )
+
+
 if __name__ == "__main__":
     app()

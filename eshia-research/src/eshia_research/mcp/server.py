@@ -480,9 +480,18 @@ def build_mcp_server() -> Any:
         "usul16-audit-engine",
         instructions=(
             "Read-only scholarly audit engine over the local Usul16 / eShia corpus "
-            "(eshia_research.db). Always cite hadith public_id, printed volume/page, "
-            "source_url, and explicit uncertainty (ambiguous candidates, unresolved "
-            "chain gaps, positional commentary alignment, Mashyakha proposal status)."
+            "(eshia_research.db). Enforce docs/audits/AUDIT_PROTOCOL.md on every session: "
+            "(1) zero prior religious commitments & no forced school labels — raw Pass 1 "
+            "evidence before Pass 2 rijal/theological overlays; "
+            "(2) mandatory 4-way conflict taxonomy: tanaqud (تناقض), taarud_zahiri "
+            "(تعارض ظاهري), ikhtilaf (اختلاف), adam_mulazama (عدم الملازمة); "
+            "(3) strict corpus-scoped negative statements citing exact source_book_id & "
+            "digital_warning (never 'Scholar X overlooked Y'); "
+            "(4) 4-level evidential separation (early circulation / attribution / "
+            "intended meaning / historical reality); "
+            "(5) symmetric cross-pillar comparisons only (raw vs raw, audited vs audited). "
+            "Always cite hadith public_id, printed volume/page, source_url, digital_warning, "
+            "action/QUARANTINE, attribution_status, and manifest trap notes."
         ),
     )
 

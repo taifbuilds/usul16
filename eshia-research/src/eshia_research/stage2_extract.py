@@ -106,6 +106,15 @@ COMPILER_DEATH_AH: dict[str, int] = {
     "15235": 420,  # Mi'at Manqaba (Ibn Shadhan al-Qummi, early 5th c.)
     "15165": 450,  # Dala'il al-Imama (attributed to younger Imami al-Tabari, 5th c.)
     "27725": 460,  # al-Amali (al-Tusi)
+    # Sprint 4 Tier 1B + AB chained + al-Sayyari (Phase 1 completion)
+    "sayyari:qiraat": 268,  # Kitab al-Qira'at / al-Tanzil wa-l-Tahrif (al-Sayyari, ~268 AH)
+    "15032": 436,  # Amali al-Murtada (al-Sharif al-Murtada)
+    "10267": 460,  # Misbah al-Mutahajjid (al-Tusi)
+    "27197": 553,  # Bisharat al-Mustafa (al-Tabari al-Amuli, 6th c.)
+    "27025": 573,  # Qisas al-Anbiya' (Qutb al-Din al-Rawandi)
+    "ab:4860": 573,  # al-Nawadir (Fadl Allah al-Rawandi)
+    "15015": 585,  # al-Arba'un Hadithan
+    "27788": 610,  # al-Mazar al-Kabir (Ibn al-Mashhadi)
 }
 
 _AMALI_BOOK_IDS = frozenset({"15033", "15035", "27725"})
@@ -586,6 +595,52 @@ def _segment_page_block(text: str) -> list[tuple[str | None, str, int, int]]:
         if len(chunk) >= 20:
             chunks.append((num, chunk, raw_start, raw_end))
     return chunks
+
+
+_CROSS_REF_SUFFIX_RE = re.compile(
+    r"(?:\s+|،\s*)"
+    + _n(
+        r"(?:باسناده\s+مثله\s+سواء|باسناده\s+مثله|مثله\s+سواء|مثل\s+ذلك\s+سواء|"
+        r"مثل\s+ذلك|مثله|نحوه\s+سواء|نحوه|الحديث(?:\s+بطوله)?|الي\s+اخره)"
+    )
+    + r"\s*[.،؛:]*\s*$"
+)
+_SHORT_CROSS_REF_MATN_RE = re.compile(
+    r"^\s*"
+    + _n(
+        r"(?:قال\s*[:،]?\s*)?(?:مثله(?:\s+سواء)?|مثل\s+ذلك|نحوه(?:\s+سواء)?|"
+        r"ذكر\s+مثله|و\s*ذكر\s+مثله|و\s*ساق\s+الحديث)"
+    )
+    + r"(?:\s|$|[.،؛])"
+)
+
+
+def strip_cross_ref_suffix(surface_form: str, surface_norm: str) -> tuple[str, str, str | None]:
+    """Strip trailing cross-reference clauses (`مثله سواء`, `نحوه`, `مثل ذلك`, `الحديث`)
+    from narrator surface tokens before person resolution, returning
+    `(clean_surface_form, clean_surface_norm, cross_ref_kind)`."""
+    m = _CROSS_REF_SUFFIX_RE.search(surface_norm or "")
+    if not m:
+        return surface_form, surface_norm, None
+    clean_norm = surface_norm[: m.start()].strip(" ،؛.:-")
+    if not clean_norm or len(clean_norm) < 2:
+        return surface_form, surface_norm, None
+    matched = m.group(0).strip()
+    if _n("مثله سواء") in matched:
+        kind = "mithlahu_sawa"
+    elif _n("مثله") in matched or _n("مثل ذلك") in matched:
+        kind = "mithlahu"
+    elif _n("نحوه") in matched:
+        kind = "nahwahu"
+    else:
+        kind = "al_hadith"
+    # Trim approximate raw suffix while keeping verbatim raw text intact
+    clean_raw = re.sub(
+        r"[\s،]+(?:بإسناده\s+مثله(?:\s+سواء)?|مثله\s+سواء|مثل\s+ذلك|مثله|نحوه|الحديث(?:\s+بطوله)?)\s*[.،؛:]*\s*$",
+        "",
+        surface_form,
+    ).strip() or surface_form
+    return clean_raw, clean_norm, kind
 
 
 def _classify_gap_for_token(
@@ -1127,9 +1182,15 @@ def _extract_book_stage2(
                     stats.chains_extracted += 1
 
                     prev_resolved_pid: int | None = None
+                    chain_cross_ref_kinds: list[str] = []
                     for pos, tok in enumerate(tchain.tokens):
+                        clean_raw, clean_norm, xref_kind = strip_cross_ref_suffix(
+                            tok.raw, tok.norm
+                        )
+                        if xref_kind:
+                            chain_cross_ref_kinds.append(xref_kind)
                         is_gap, gap_kind = _classify_gap_for_token(
-                            tok.raw, tok.norm, tok.node_type, tok.phrase
+                            clean_raw, clean_norm, tok.node_type, tok.phrase
                         )
                         if is_gap:
                             res_pid = None
@@ -1147,7 +1208,7 @@ def _extract_book_stage2(
                                 pron_gap,
                                 pron_gap_kind,
                             ) = _resolve_node_against_persons(
-                                tok.norm,
+                                clean_norm,
                                 tok.node_type,
                                 tok.relation_kind,
                                 prev_resolved_pid,
@@ -1167,8 +1228,8 @@ def _extract_book_stage2(
                         chain_obj.nodes.append(
                             StagedChainNode(
                                 position=pos,
-                                surface_form=tok.raw[:512],
-                                surface_norm=tok.norm[:512],
+                                surface_form=clean_raw[:512],
+                                surface_norm=clean_norm[:512],
                                 transmission_mode=(tok.phrase or None),
                                 is_gap=is_gap,
                                 gap_kind=gap_kind,
@@ -1188,6 +1249,10 @@ def _extract_book_stage2(
                         else:
                             stats.nodes_unresolved += 1
 
+                    if chain_cross_ref_kinds:
+                        meta = dict(report_obj.metadata_json or {})
+                        meta["cross_ref_kinds"] = sorted(set(chain_cross_ref_kinds))
+                        report_obj.metadata_json = meta
                     if gap_markers:
                         chain_obj.has_explicit_gap = True
                         chain_obj.gap_markers_json = gap_markers

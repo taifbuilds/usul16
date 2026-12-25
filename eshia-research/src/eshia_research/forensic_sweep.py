@@ -87,7 +87,26 @@ from eshia_research.rijal.effective_resolution import (
     load_admin_decisions,
 )
 from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
-from eshia_research.stage2_extract import COMPILER_DEATH_AH
+from eshia_research.stage2_extract import COMPILER_DEATH_AH, strip_cross_ref_suffix
+
+AUDIT_PROTOCOL_SUMMARY: dict[str, Any] = {
+    "protocol_doc": "docs/audits/AUDIT_PROTOCOL.md",
+    "zero_prior_policy": "Evidence-first Pass 1 (non-circular graph/chronology) before Pass 2 rijal/theological overlays.",
+    "conflict_taxonomy": [
+        "tanaqud (تناقض — strict logical contradiction)",
+        "taarud_zahiri (تعارض ظاهري — apparent tension reconcilable with explicit extra premise)",
+        "ikhtilaf (اختلاف — textual/numerical/manuscript difference)",
+        "adam_mulazama (عدم الملازمة — non-entailment)",
+    ],
+    "evidential_levels": [
+        "L1: historical circulation in early books",
+        "L2: attribution to named Imam/Prophet",
+        "L3: intended meaning (ta'wil vs literal / interim vs normative)",
+        "L4: actual historical/physical reality",
+    ],
+    "negative_statement_rule": "Corpus-scoped only: cite exact source_book_id & digital_warning; never 'Scholar X overlooked Y'.",
+    "cross_pillar_rule": "Symmetric comparisons only (raw vs raw, audited vs audited, matched specificity bar).",
+}
 
 _REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
 _PRIMARY_LAYERS = frozenset({"primary_text", "embedded_letter"})
@@ -243,6 +262,12 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "محوا",
         "لو قرئ القران كما انزل",
         "اذهبوا",
+        "اخطات به الكتاب",
+        "اخطات فيه الكتاب",
+        "اية الرجم",
+        "الشيخ والشيخة",
+        "هكذا نقرؤها",
+        "هكذا تنزيلها",
     ],
     # Pillar 2 — Sweep T2: `هكذا نزلت` / variant-reading & wording-insertion formulations
     "tahrif-hakadha-qiraat": [
@@ -251,7 +276,10 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "هكذا نزل",
         "هكذا انزل",
         "هكذا والله",
+        "هكذا نقرؤها",
+        "هكذا تنزيلها",
         "هكذا هي في مصحف",
+        "نزل جبرئيل بهذه الاية",
         "في قراءتنا",
         "قرا ابو عبد الله",
         "قرا ابو جعفر",
@@ -261,6 +289,8 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "في مصحف علي",
         "بولاية علي هكذا",
         "قرا هذه الاية",
+        "اخطات به الكتاب",
+        "اخطات فيه الكتاب",
     ],
     # Pillar 2 — Sweep T3: Counter-evidence (preservation, recite-as-people, Qur'an criterion)
     "tahrif-counter-preservation": [
@@ -280,6 +310,35 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "ما بين الدفتين",
         "بين اللوحين",
         "كتاب الله بين اظهركم",
+        "لم يسم عليا",
+        "لا تجدون فيه اسم علي",
+    ],
+}
+
+# Hybrid Chapter/Bab selectors per preset (pulled 100% and deduplicated with FTS5
+# so load-bearing reports with indirect phrasing like alkafi-753 or alkafi-7443
+# are NEVER missed by keyword blindness; still gated by precision filters).
+SWEEP_CHAPTER_SELECTORS: dict[str, list[dict[str, Any]]] = {
+    "twelve-count": [
+        {"source_book_id": "11005", "volume": 1, "section_substrings": ["الاثني عشر", "الاثنى عشر"]},
+    ],
+    "twelve-named-list": [
+        {"source_book_id": "11005", "volume": 1, "section_substrings": ["الاثني عشر", "الاثنى عشر"]},
+    ],
+    "twelfth-birth-sightings": [
+        {"source_book_id": "11005", "volume": 1, "section_substrings": ["الغيبة", "تسمية من راه", "مولد الصاحب"]},
+    ],
+    "tahrif-explicit": [
+        {"source_book_id": "11005", "volume": 2, "page_min": 596, "page_max": 636},
+        {"source_book_id": "11005", "volume": 1, "page_min": 228, "page_max": 243},
+    ],
+    "tahrif-hakadha-qiraat": [
+        {"source_book_id": "11005", "volume": 1, "page_min": 412, "page_max": 436},
+        {"source_book_id": "11005", "volume": 2, "page_min": 596, "page_max": 636},
+    ],
+    "tahrif-counter-preservation": [
+        {"source_book_id": "11005", "volume": 2, "page_min": 596, "page_max": 636},
+        {"source_book_id": "11005", "volume": 1, "section_substrings": ["ما نص الله عز وجل ورسوله"]},
     ],
 }
 
@@ -342,6 +401,9 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
         normalise_arabic_persian(
             r"(?:"
             r"سبع[ةه]\s+عشر\s+الف\s+اي[ةه]|"
+            r"اخطات\s+(?:به|فيه)\s+الكتاب|"
+            r"اي[ةه]\s+الرجم|الشيخ\s+والشيخ[ةه]\s+فارجموهما|"
+            r"هكذا\s+نقر[ءؤ]ها|هكذا\s+تنزيلها|"
             r"مصحف\s+فاطم[ةه]|مصحف\s+امير\s+المومنين|مصحف\s+علي|"
             r"القران\s+الذي\s+جاء\s+به\s+جبر|"
             r"لو\s+قري\s+القران\s+كما\s+انزل|"
@@ -356,15 +418,14 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
     "tahrif-hakadha-qiraat": re.compile(
         normalise_arabic_persian(
             r"(?:"
-            r"هكذا\s+(?:نزلت|انزلت|نزل\s+بها|انزلها|انزل\s+الله|والله\s+نزلت|و\s+الله\s+نزلت|هي\s+في\s+مصحف|نزل\s+جبر)|"
+            r"هكذا\s+(?:نزلت|انزلت|نزل\s+بها|انزلها|انزل\s+الله|والله\s+نزلت|نقر[ءؤ]ها|تنزيلها|هي\s+في\s+مصحف|نزل\s+جبر)|"
             r"(?:نزل|نزلت|انزل|انزلت)\s+(?:جبر[ئي]يل|الله|بها|بهذه\s+الاي[ةه]|هذه\s+الاي[ةه]).{0,65}هكذا|"
+            r"اخطات\s+(?:به|فيه)\s+الكتاب|"
             r"في\s+قراءتنا|"
-            r"في\s+قراء[ةه]\s+(?:ابي\s+عبد\s+الله|ابي\s+جعفر|علي|امير\s+المومنين)|"
-            r"قراء[ةه]\s+(?:علي|امير\s+المومنين)|"
-            r"في\s+مصحف\s+علي|"
-            r"بولاي[ةه]\s+علي.{0,30}هكذا|"
-            r"(?:قرا|يقرا)\s+(?:ابو\s+عبد\s+الله|ابو\s+جعفر|امير\s+المومنين|الرضا)\s+(?:ع\s+)?(?:هذه\s+الاي|قوله|قول\s+الله)?|"
-            r"قرا\s+هذه\s+الاي[ةه]"
+            r"في\s+قراء[ةه]\s+(?:ابي\s+عبد\s+الله|ابي\s+جعفر|علي(?!ه)|امير\s+المومنين)|"
+            r"قراء[ةه]\s+(?:علي(?!ه)|امير\s+المومنين)|"
+            r"في\s+مصحف\s+علي(?!ه)|"
+            r"بولاي[ةه]\s+علي.{0,30}هكذا"
             r")"
         )
     ),
@@ -378,11 +439,36 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
             r"كذبوا\s+اعداء\s+الله.{0,80}(?:حرف\s+واحد|سبع[ةه]\s+احرف)|"
             r"لا\s+ياتيه\s+الباطل|"
             r"(?:ما\s+)?بين\s+(?:الدفتين|اللوحين)|"
-            r"كتاب\s+الله\s+بين\s+اظهركم"
+            r"كتاب\s+الله\s+بين\s+اظهركم|"
+            r"لم\s+يسم\s+عليا|لا\s+تجدون\s+فيه\s+اسم\s+علي"
             r")"
         )
     ),
 }
+
+_T2_RECITATION_VERB_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:(?:قرا|يقرا)\s+(?:ابو\s+عبد\s+الله|ابو\s+جعفر|امير\s+المومنين|الرضا)|قرا\s+هذه\s+الاي[ةه])"
+    )
+)
+_T2_VARIANT_CUE_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:هكذا|نزلت|انزلت|انزلها|نقر[ءؤ]ها|في\s+قراء|اخطات|حرف|سقط|مصحف\s+علي|تبديل|تنزيلها)"
+    )
+)
+_SPACED_WAW_ALLAH_RE = re.compile(normalise_arabic_persian(r"(?:^|\s)و\s+الله(?=\s|$)"))
+_SPACED_WAW_AL_RE = re.compile(normalise_arabic_persian(r"(?:^|\s)و\s+(?:ال|آل)([\u0600-\u06ff]*)"))
+
+
+def _normalise_spaced_conjunctions(text_norm: str) -> str:
+    """Normalise spaced Arabic conjunctions (`و الله` -> `والله`, `و ال...` -> `وال...`)
+    purely on search/filter text without altering verbatim stored Arabic."""
+    if not text_norm:
+        return ""
+    out = _SPACED_WAW_ALLAH_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + normalise_arabic_persian("والله"), text_norm)
+    out = _SPACED_WAW_AL_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + normalise_arabic_persian("وال") + m.group(1), out)
+    return out
+
 
 _TAHRIF_OMISSION_VERB_RE = re.compile(
     normalise_arabic_persian(
@@ -410,21 +496,29 @@ def _matches_preset_filter(topic_preset: str | None, matn_norm: str) -> bool:
     pat = SWEEP_PRESET_FILTERS.get(topic_preset)
     if pat is None:
         return True
-    if pat.search(matn_norm):
+    norm_clean = _normalise_spaced_conjunctions(matn_norm)
+    if pat.search(norm_clean):
         return True
     # For Claim B, multi-Imam mentions only qualify when accompanied by an explicit
     # list/succession cue (preventing unrelated khums / anti-Waqifi anecdotes).
     if topic_preset == "twelve-named-list":
         return bool(
-            _CLAIM_B_MULTI_IMAM_RE.search(matn_norm)
-            and _LIST_SUCCESSION_CUE_RE.search(matn_norm)
+            _CLAIM_B_MULTI_IMAM_RE.search(norm_clean)
+            and _LIST_SUCCESSION_CUE_RE.search(norm_clean)
         )
     # For T1 explicit omission/alteration, require explicit omission/alteration verb
     # co-occurring with Qur'anic/scriptural context (excluding unrelated fiqh drops).
     if topic_preset == "tahrif-explicit":
         return bool(
-            _TAHRIF_OMISSION_VERB_RE.search(matn_norm)
-            and _QURAN_SCRIPTURE_CUE_RE.search(matn_norm)
+            _TAHRIF_OMISSION_VERB_RE.search(norm_clean)
+            and _QURAN_SCRIPTURE_CUE_RE.search(norm_clean)
+        )
+    # For T2 recitation verbs (`قرأ ... هذه الآية`), gate on explicit wording/variant cue
+    # so routine legal citations (e.g. alkafi-9815) never pollute T2.
+    if topic_preset == "tahrif-hakadha-qiraat":
+        return bool(
+            _T2_RECITATION_VERB_RE.search(norm_clean)
+            and _T2_VARIANT_CUE_RE.search(norm_clean)
         )
     return False
 
@@ -507,6 +601,8 @@ class SweepNode:
     prior_inferred_person_id: int | None = None
     prior_rule: str | None = None
     resolution_rule: str | None = None
+    cross_ref_kind: str | None = None
+    is_inherited_upper: bool = False
 
 
 @dataclass
@@ -525,6 +621,12 @@ class SweepChain:
     paraphrase_cluster_id: int = -1
     classification: str = ""
     classification_reasons: list[str] = field(default_factory=list)
+    most_probable_classification: str = ""
+    most_probable_reasons: list[str] = field(default_factory=list)
+    applied_most_probable_priors: list[str] = field(default_factory=list)
+    inherits_upper_chain_from_uid: str | None = None
+    chain_inheritance_rule: str | None = None
+    inherited_upper_nodes: list[SweepNode] = field(default_factory=list)
 
 
 @dataclass
@@ -549,6 +651,8 @@ class SweepReport:
     words: list[str] = field(default_factory=list)
     shingles3: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
     shingles2: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
+    inherits_matn_from_uid: str | None = None
+    effective_matn_norm: str | None = None
 
 
 def _stratum_bucket(death_ah: int | None) -> str:
@@ -1760,12 +1864,184 @@ def _programmatic_rijal_join(
     return matrix
 
 
+_MITHLAHU_CROSS_REF_RE = re.compile(
+    normalise_arabic_persian(r"(?:مثله\s+سواء|مثله|مثل\s+ذلك|نحوه\s+سواء|نحوه)")
+)
+_KULAYNI_DIRECT_OPENERS = frozenset(
+    normalise_arabic_persian(x)
+    for x in (
+        "محمد بن يحيى",
+        "علي بن إبراهيم",
+        "عدة من أصحابنا",
+        "الحسين بن محمد",
+        "أبو علي الأشعري",
+        "علي بن محمد",
+        "محمد بن إسماعيل",
+        "أحمد بن إدريس",
+        "حميد بن زياد",
+        "محمد بن جعفر",
+        "الحسين بن الحسن",
+    )
+)
+_BI_HADHA_OPEN_RE = re.compile(
+    r"^\s*(?:و\s*)?" + normalise_arabic_persian(r"(?:بهذا\s+الاسناد|بالاسناد|عنه\s+عن|وعنه\s+عن)")
+)
+
+
+def _load_teacher_student_priors(
+    db: Session, clusters: dict[int, set[int]]
+) -> dict[str, int]:
+    """Resolve canonical cluster roots for verified Fihrist/Najashi teacher-student priors.
+
+    Used ONLY in `most_probable` mode and always explicitly tagged
+    `teacher_student_route_prior` (never mutates `conservative` mode).
+    """
+    specs: dict[str, str] = {
+        "dawud_b_qasim": "داود بن القاسم",
+        "ali_b_hakam_anbari": "علي بن الحكم الأنباري",
+        "attar": "محمد بن يحيى أبو جعفر العطار",
+        "ahmad_b_isa": "أحمد بن محمد بن عيسى",
+        "hasan_b_ali_faddal": "الحسن بن علي بن فضال",
+        "ibn_bukayr": "عبد الله بن بكير",
+        "hammad_b_uthman": "حماد بن عثمان",
+        "muhammad_b_isa_ubayd": "محمد بن عيسى بن عبيد",
+        "yunus_b_abdalrahman": "يونس بن عبد الرحمن",
+        "ibn_muskan": "عبد الله بن مسكان",
+        "hasan_b_mahbub": "الحسن بن محبوب",
+        "barqi": "أحمد بن محمد بن خالد",
+        "saffar": "محمد بن الحسن الصفار",
+        "ibn_abi_umayr": "محمد بن أبي عمير",
+        "husayn_b_said": "الحسين بن سعيد",
+        "himyari": "عبد الله بن جعفر الحميري",
+    }
+    out: dict[str, int] = {}
+    for key, name_ar in specs.items():
+        norm = normalise_arabic_persian(name_ar)
+        p = db.scalar(
+            select(Person)
+            .where(Person.canonical_name_norm == norm)
+            .order_by(Person.id)
+            .limit(1)
+        )
+        if p is None:
+            p = db.scalar(
+                select(Person)
+                .where(Person.canonical_name_norm.like(f"%{norm}%"))
+                .order_by(func.length(Person.canonical_name_norm), Person.id)
+                .limit(1)
+            )
+        if p is not None:
+            out[key] = min(clusters.get(p.id, {p.id}))
+    return out
+
+
+def _apply_most_probable_route_priors(
+    chains: list[SweepChain],
+    ts_priors: dict[str, int],
+    referenced_person_roots: set[int],
+) -> None:
+    """Attach reversible `teacher_student_route_prior` person IDs to unresolved/ambiguous
+    nodes when adjacent teacher-student context uniquely identifies them."""
+    if not ts_priors:
+        return
+    n_attar = normalise_arabic_persian("محمد بن يحيى")
+    n_muhammad = normalise_arabic_persian("محمد")
+    n_ahmad = normalise_arabic_persian("أحمد")
+    n_ahmad_b_m = normalise_arabic_persian("أحمد بن محمد")
+    n_ibn_faddal = normalise_arabic_persian("ابن فضال")
+    n_ibn_bukayr = normalise_arabic_persian("ابن بكير")
+    n_ali_hakam = normalise_arabic_persian("علي بن الحكم")
+    n_hisham_salim = normalise_arabic_persian("هشام بن سالم")
+    n_abu_hashim = normalise_arabic_persian("أبي هاشم")
+    n_barqi_cue = normalise_arabic_persian("أحمد بن أبي عبد الله")
+    n_barqi_cue2 = normalise_arabic_persian("البرقي")
+    n_hammad = normalise_arabic_persian("حماد")
+    n_halabi = normalise_arabic_persian("الحلبي")
+    n_ibn_umayr = normalise_arabic_persian("ابن أبي عمير")
+    n_husayn_said = normalise_arabic_persian("الحسين بن سعيد")
+    n_ibn_mahbub = normalise_arabic_persian("ابن محبوب")
+    n_himyari = normalise_arabic_persian("عبد الله بن جعفر الحميري")
+    n_m_abd_yahya = normalise_arabic_persian("محمد بن عبد الله ومحمد بن يحيى")
+    n_m_abd_yahya_sp = normalise_arabic_persian("محمد بن عبد الله و محمد بن يحيى")
+    n_muhammad_isa = normalise_arabic_persian("محمد بن عيسى")
+    n_yunus = normalise_arabic_persian("يونس")
+    n_ibn_muskan = normalise_arabic_persian("ابن مسكان")
+    n_ali_ibrahim = normalise_arabic_persian("علي بن إبراهيم")
+
+    def _set_prior(nd: SweepNode, key: str, rule_suffix: str) -> None:
+        pid = ts_priors.get(key)
+        if pid is not None and nd.prior_inferred_person_id is None and (
+            nd.resolution_status != "resolved" or nd.cluster_root_id is None
+        ):
+            nd.prior_inferred_person_id = pid
+            nd.prior_rule = f"teacher_student_route_prior:{rule_suffix}"
+            referenced_person_roots.add(pid)
+
+    for ch in chains:
+        seq = list(ch.inherited_upper_nodes) + list(ch.nodes)
+        surfs = [nd.surface_norm for nd in seq]
+        n = len(seq)
+        for i, nd in enumerate(seq):
+            if nd.is_masum:
+                continue
+            prev_s = surfs[i - 1] if i > 0 else ""
+            next_s = surfs[i + 1] if i + 1 < n else ""
+            s = surfs[i]
+
+            # 1. Barqi -> Abu Hashim (e.g. alkafi-1384 after stripping 'مثله سواء')
+            if s == n_abu_hashim and (n_barqi_cue in prev_s or n_barqi_cue2 in prev_s):
+                _set_prior(nd, "dawud_b_qasim", "barqi_to_abu_hashim_dawud_b_qasim")
+            # 2. Ahmad b. Muhammad -> Ali b. al-Hakam -> Hisham b. Salim (alkafi-3591)
+            elif s == n_ali_hakam and (
+                n_hisham_salim in next_s or n_ahmad_b_m in prev_s
+            ):
+                _set_prior(nd, "ali_b_hakam_anbari", "ahmad_to_ali_b_hakam_anbari")
+            # 3. Muhammad b. Yahya -> Ahmad b. Muhammad -> Ibn Faddal / Ali b. Hakam / Husayn b. Sa'id / Ibn Mahbub
+            elif s == n_ahmad_b_m and n_attar in prev_s and any(
+                k in next_s for k in (n_ibn_faddal, n_ali_hakam, n_husayn_said, n_ibn_mahbub)
+            ):
+                _set_prior(nd, "ahmad_b_isa", "attar_to_ahmad_b_isa")
+            # 4. Bare 'محمد' -> 'أحمد' -> 'ابن فضال' (alkafi-15329 in al-Rawda!)
+            elif s == n_muhammad and next_s == n_ahmad and i + 2 < n and n_ibn_faddal in surfs[i + 2]:
+                _set_prior(nd, "attar", "rawda_muhammad_ahmad_ibn_faddal_attar")
+            elif s == n_ahmad and prev_s == n_muhammad and n_ibn_faddal in next_s:
+                _set_prior(nd, "ahmad_b_isa", "rawda_muhammad_ahmad_ibn_faddal_ibn_isa")
+            # 5. Ahmad (b. Muhammad) -> Ibn Faddal -> Ibn Bukayr / al-Rida
+            elif s == n_ibn_faddal and (n_ahmad in prev_s or n_ahmad_b_m in prev_s):
+                _set_prior(nd, "hasan_b_ali_faddal", "ibn_isa_to_hasan_b_ali_faddal")
+            elif s == n_ibn_bukayr and n_ibn_faddal in prev_s:
+                _set_prior(nd, "ibn_bukayr", "ibn_faddal_to_abdallah_b_bukayr")
+            # 6. Ibn Abi 'Umayr -> Hammad -> al-Halabi (tahdhib-10831)
+            elif s == n_hammad and n_ibn_umayr in prev_s and n_halabi in next_s:
+                _set_prior(nd, "hammad_b_uthman", "ibn_abi_umayr_to_hammad_b_uthman")
+            # 7. Muhammad b. 'Abd Allah & Muhammad b. Yahya -> al-Himyari (alkafi-863)
+            elif s in (n_m_abd_yahya, n_m_abd_yahya_sp) and n_himyari in next_s:
+                _set_prior(nd, "attar", "co_narrator_attar_to_himyari")
+            # 8. 'Ali b. Ibrahim -> Muhammad b. 'Isa -> Yunus -> Ibn Muskan (alkafi-753)
+            elif s == n_muhammad_isa and n_ali_ibrahim in prev_s and n_yunus in next_s:
+                _set_prior(nd, "muhammad_b_isa_ubayd", "ali_b_ibrahim_to_muhammad_b_isa_ubayd")
+            elif s == n_yunus and n_muhammad_isa in prev_s and n_ibn_muskan in next_s:
+                _set_prior(nd, "yunus_b_abdalrahman", "muhammad_b_isa_to_yunus_b_abdalrahman")
+            elif s == n_ibn_muskan and n_yunus in prev_s:
+                _set_prior(nd, "ibn_muskan", "yunus_to_ibn_muskan")
+            elif s == n_attar and ch.source_book_id == "11005" and i == 0:
+                _set_prior(nd, "attar", "kulayni_opening_attar")
+
+
 def _classify_chains(
     chains: list[SweepChain],
     rijal_matrix: dict[int, dict[str, Any]],
+    *,
+    mode: str = "conservative",
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """Classify every chain into 4 deterministic structural buckets plus a split
-    reason breakdown for `conditional_only` chains."""
+    reason breakdown for `conditional_only` chains.
+
+    - `mode="conservative"`: zero priors, zero `ta'liq` upper-chain expansion.
+    - `mode="most_probable"`: applies explicit `ta'liq` inheritance,
+      `teacher_student_route_prior`, and `compiler_father_scope` priors while
+      logging every applied prior transparently in `applied_priors`.
+    """
     buckets: dict[str, list[dict[str, Any]]] = {
         "unbroken_individually_attested": [],
         "conditional_only": [],
@@ -1779,6 +2055,7 @@ def _classify_chains(
         rijal_fail_reasons: list[str] = []
         cond_reasons: list[str] = []
         cond_cats: set[str] = set()
+        applied_priors: list[str] = []
 
         for gm in ch.gap_markers:
             if gm in _TEXTUAL_GAP_KINDS or gm in ("raf", "compressed_isnad"):
@@ -1786,60 +2063,85 @@ def _classify_chains(
         if ch.opening_type in ("mursal_opening", "compressed_muanan"):
             gap_reasons.append(f"opening:{ch.opening_type}")
 
+        eval_nodes = (
+            list(ch.inherited_upper_nodes) + list(ch.nodes)
+            if mode == "most_probable" and ch.inherited_upper_nodes
+            else list(ch.nodes)
+        )
+        if mode == "most_probable" and ch.inherited_upper_nodes and ch.inherits_upper_chain_from_uid:
+            applied_priors.append(
+                f"{ch.chain_inheritance_rule or 'upper_chain_inherited'}:{ch.inherits_upper_chain_from_uid}"
+            )
+
         non_masum_count = 0
-        for nd in ch.nodes:
+        for nd in eval_nodes:
             if nd.is_masum:
                 continue
             non_masum_count += 1
             if nd.is_gap and nd.gap_kind in _TEXTUAL_GAP_KINDS:
                 gap_reasons.append(f"{nd.gap_kind}:{nd.surface_form}")
-            elif nd.node_type == "unknown_person":
+                continue
+            if nd.node_type == "unknown_person":
                 gap_reasons.append(f"unknown_person:{nd.surface_form}")
-            elif nd.is_defined_collective or nd.gap_kind == "collective_iddah":
+                continue
+            if nd.is_defined_collective or nd.gap_kind == "collective_iddah":
                 cond_reasons.append(f"collective_iddah:{nd.surface_form}")
                 cond_cats.add("collective_iddah")
+                continue
+
+            eff_root: int | None = None
+            if nd.resolution_status == "resolved" and nd.cluster_root_id is not None:
+                eff_root = nd.cluster_root_id
+                if nd.resolution_rule in _REVERSIBLE_PRIOR_RULES:
+                    if mode == "conservative":
+                        cond_reasons.append(f"{nd.resolution_rule}:{nd.surface_form}")
+                        cond_cats.add("compiler_father_or_qummi_prior")
+                    else:
+                        applied_priors.append(f"{nd.resolution_rule}:{nd.surface_form}")
+            elif mode == "most_probable" and nd.prior_inferred_person_id is not None:
+                eff_root = nd.prior_inferred_person_id
+                applied_priors.append(f"{nd.prior_rule or 'prior'}:{nd.surface_form}")
             elif nd.resolution_status == "ambiguous":
                 cond_reasons.append(f"ambiguous_homonym:{nd.surface_form}")
                 cond_cats.add("ambiguous_homonym")
-            elif nd.resolution_status != "resolved" or nd.cluster_root_id is None:
+                continue
+            else:
                 cond_reasons.append(f"unresolved:{nd.surface_form}")
                 cond_cats.add("unresolved_surface")
+                continue
+
+            rm = rijal_matrix.get(eff_root)
+            if rm is None:
+                cond_reasons.append(f"no_rijal_record:{nd.surface_form}")
+                cond_cats.add("unmentioned_or_late_only_tawthiq")
             else:
-                if nd.resolution_rule in _REVERSIBLE_PRIOR_RULES:
-                    cond_reasons.append(f"{nd.resolution_rule}:{nd.surface_form}")
-                    cond_cats.add("compiler_father_or_qummi_prior")
-                rm = rijal_matrix.get(nd.cluster_root_id)
-                if rm is None:
-                    cond_reasons.append(f"no_rijal_record:{nd.surface_form}")
-                    cond_cats.add("unmentioned_or_late_only_tawthiq")
-                else:
-                    early_tad = rm["early_tadif_sources"]
-                    early_taw = rm["early_tawthiq_sources"]
-                    if early_tad and not early_taw:
-                        rijal_fail_reasons.append(
-                            f"{rm['canonical_name_ar']} (early_tadif={','.join(early_tad)})"
-                        )
-                    elif early_tad and early_taw:
-                        rijal_fail_reasons.append(
-                            f"{rm['canonical_name_ar']} (conflicting_early: taw={','.join(early_taw)} vs tad={','.join(early_tad)})"
-                        )
-                    elif not early_taw:
-                        late_taw = [s for s in rm["explicit_tawthiq_sources"] if s not in _EARLY_RIJAL_IDS]
-                        disputed_tad = [s for s in rm["explicit_tadif_sources"] if "27444" in s]
-                        tag = f"late_only({','.join(late_taw)})" if late_taw else "unmentioned_in_early_rijal"
-                        if disputed_tad:
-                            tag += "+disputed_27444_tadif"
-                        cond_reasons.append(f"{rm['canonical_name_ar']}:{tag}")
-                        if "ابراهيم بن هاشم" in normalise_arabic_persian(rm["canonical_name_ar"]):
-                            cond_cats.add("ibrahim_b_hashim")
-                        else:
-                            cond_cats.add("unmentioned_or_late_only_tawthiq")
+                early_tad = rm["early_tadif_sources"]
+                early_taw = rm["early_tawthiq_sources"]
+                if early_tad and not early_taw:
+                    rijal_fail_reasons.append(
+                        f"{rm['canonical_name_ar']} (early_tadif={','.join(early_tad)})"
+                    )
+                elif early_tad and early_taw:
+                    rijal_fail_reasons.append(
+                        f"{rm['canonical_name_ar']} (conflicting_early: taw={','.join(early_taw)} vs tad={','.join(early_tad)})"
+                    )
+                elif not early_taw:
+                    late_taw = [s for s in rm["explicit_tawthiq_sources"] if s not in _EARLY_RIJAL_IDS]
+                    disputed_tad = [s for s in rm["explicit_tadif_sources"] if "27444" in s]
+                    tag = f"late_only({','.join(late_taw)})" if late_taw else "unmentioned_in_early_rijal"
+                    if disputed_tad:
+                        tag += "+disputed_27444_tadif"
+                    cond_reasons.append(f"{rm['canonical_name_ar']}:{tag}")
+                    if "ابراهيم بن هاشم" in normalise_arabic_persian(rm["canonical_name_ar"]):
+                        cond_cats.add("ibrahim_b_hashim")
                     else:
-                        if any("27444" in s for s in rm["explicit_tadif_sources"]):
-                            cond_reasons.append(
-                                f"{rm['canonical_name_ar']}:disputed_27444_criticism"
-                            )
-                            cond_cats.add("disputed_27444_criticism")
+                        cond_cats.add("unmentioned_or_late_only_tawthiq")
+                else:
+                    if any("27444" in s for s in rm["explicit_tadif_sources"]):
+                        cond_reasons.append(
+                            f"{rm['canonical_name_ar']}:disputed_27444_criticism"
+                        )
+                        cond_cats.add("disputed_27444_criticism")
 
         if ch.has_mashyakha_proposal or ch.opening_type in ("block_header_inherited", "back_reference"):
             cond_reasons.append(
@@ -1852,32 +2154,48 @@ def _classify_chains(
             gap_reasons.append("no_non_masum_transmitters")
 
         if gap_reasons:
-            ch.classification = "broken_by_gap"
-            ch.classification_reasons = gap_reasons[:8]
+            bucket_label = "broken_by_gap"
+            reasons_out = gap_reasons[:8]
         elif rijal_fail_reasons:
-            ch.classification = "broken_by_rijal"
-            ch.classification_reasons = rijal_fail_reasons[:8]
+            bucket_label = "broken_by_rijal"
+            reasons_out = rijal_fail_reasons[:8]
         elif cond_reasons:
-            ch.classification = "conditional_only"
-            ch.classification_reasons = cond_reasons[:8]
+            bucket_label = "conditional_only"
+            reasons_out = cond_reasons[:8]
             for cat in cond_cats:
                 cond_breakdown[cat] += 1
         else:
-            ch.classification = "unbroken_individually_attested"
-            ch.classification_reasons = ["all_internal_links_early_attested_without_conflict"]
+            bucket_label = "unbroken_individually_attested"
+            reasons_out = (
+                ["all_internal_links_early_attested_with_explicit_priors"]
+                if applied_priors
+                else ["all_internal_links_early_attested_without_conflict"]
+            )
 
-        buckets[ch.classification].append(
-            {
-                "chain_uid": ch.chain_uid,
-                "report_uid": ch.report_uid,
-                "source_book_id": ch.source_book_id,
-                "compiler_death_ah": ch.compiler_death_ah,
-                "family_id": ch.family_id,
-                "paraphrase_cluster_id": ch.paraphrase_cluster_id,
-                "isnad_raw": ch.isnad_raw,
-                "reasons": ch.classification_reasons,
-            }
-        )
+        if mode == "conservative":
+            ch.classification = bucket_label
+            ch.classification_reasons = reasons_out
+        else:
+            ch.most_probable_classification = bucket_label
+            ch.most_probable_reasons = reasons_out
+            ch.applied_most_probable_priors = applied_priors
+
+        entry: dict[str, Any] = {
+            "chain_uid": ch.chain_uid,
+            "report_uid": ch.report_uid,
+            "source_book_id": ch.source_book_id,
+            "compiler_death_ah": ch.compiler_death_ah,
+            "family_id": ch.family_id,
+            "paraphrase_cluster_id": ch.paraphrase_cluster_id,
+            "isnad_raw": ch.isnad_raw,
+            "reasons": reasons_out,
+        }
+        if ch.inherits_upper_chain_from_uid:
+            entry["inherits_upper_chain_from_uid"] = ch.inherits_upper_chain_from_uid
+            entry["chain_inheritance_rule"] = ch.chain_inheritance_rule
+        if mode == "most_probable" and applied_priors:
+            entry["applied_priors"] = applied_priors
+        buckets[bucket_label].append(entry)
 
     return buckets, dict(cond_breakdown.most_common())
 
@@ -2015,6 +2333,89 @@ def run_forensic_sweep(
                     search_pages_fts(db, q, source_book_ids=["12013"], limit=100000)
                 )
 
+    # --- 1B. Hybrid Chapter/Bab Retrieval (100% recall inside target chapters) ---
+    chapter_selectors = SWEEP_CHAPTER_SELECTORS.get(topic_preset or "", [])
+    for sel in chapter_selectors:
+        sb = str(sel.get("source_book_id") or "")
+        if sb not in four_book_filter:
+            continue
+        stmt = (
+            select(Hadith.id, Hadith.section_title)
+            .join(Book, Book.id == Hadith.book_id)
+            .where(
+                Book.source_book_id == sb,
+                Hadith.review_status != _REJECTED_HADITH_STATUS,
+            )
+        )
+        if sel.get("volume") is not None:
+            stmt = stmt.where(Hadith.volume_start == int(sel["volume"]))
+        if sel.get("page_min") is not None:
+            stmt = stmt.where(Hadith.page_start >= int(sel["page_min"]))
+        if sel.get("page_max") is not None:
+            stmt = stmt.where(Hadith.page_start <= int(sel["page_max"]))
+        sec_subs = [
+            normalise_arabic_persian(s) for s in (sel.get("section_substrings") or []) if s
+        ]
+        for hid, sec_title in db.execute(stmt):
+            if sec_subs:
+                sec_norm = normalise_arabic_persian(sec_title or "")
+                if not any(sub in sec_norm for sub in sec_subs):
+                    continue
+            if "chapter_selector" not in hadith_hits_queries[hid]:
+                hadith_hits_queries[hid].append("chapter_selector")
+
+    # --- 1C. Phase 2B Preceding-Matn Cross-Ref Expansion (`مثله` / `مثله سواء` / `نحوه`) ---
+    # Automatically pull immediate successor hadiths whose isnad or short matn references
+    # the preceding matched report (e.g. alkafi-1384 immediately following alkafi-1383).
+    inherited_matn_parent_by_hid: dict[int, int] = {}
+    if hadith_hits_queries:
+        seed_hids = sorted(hadith_hits_queries.keys())
+        parent_meta: dict[int, tuple[int, int | None, str | None, str, str]] = {}
+        cand_succ_ids: set[int] = set()
+        for i in range(0, len(seed_hids), 500):
+            for hid, bid, vol, sec, pub, mnorm in db.execute(
+                select(
+                    Hadith.id,
+                    Hadith.book_id,
+                    Hadith.volume_start,
+                    Hadith.section_title,
+                    Hadith.public_id,
+                    Hadith.matn_normalised,
+                ).where(Hadith.id.in_(seed_hids[i : i + 500]))
+            ):
+                parent_meta[hid] = (bid, vol, sec, pub, mnorm or "")
+                cand_succ_ids.add(hid + 1)
+        succ_list = sorted(cand_succ_ids)
+        for i in range(0, len(succ_list), 500):
+            for sid, bid, vol, sec, isn, mr, mn in db.execute(
+                select(
+                    Hadith.id,
+                    Hadith.book_id,
+                    Hadith.volume_start,
+                    Hadith.section_title,
+                    Hadith.isnad_raw,
+                    Hadith.matn_raw,
+                    Hadith.matn_normalised,
+                ).where(
+                    Hadith.id.in_(succ_list[i : i + 500]),
+                    Hadith.review_status != _REJECTED_HADITH_STATUS,
+                )
+            ):
+                pm = parent_meta.get(sid - 1)
+                if pm is None:
+                    continue
+                p_bid, p_vol, p_sec, _, _ = pm
+                if bid != p_bid or vol != p_vol or sec != p_sec:
+                    continue
+                isn_norm = normalise_arabic_persian(isn or "")
+                matn_n = mn or normalise_arabic_persian(mr or "")
+                if _MITHLAHU_CROSS_REF_RE.search(isn_norm) or (
+                    len(matn_n) <= 220 and _MITHLAHU_CROSS_REF_RE.search(matn_n[:80])
+                ):
+                    inherited_matn_parent_by_hid[sid] = sid - 1
+                    if "inherits_matn_cross_ref" not in hadith_hits_queries[sid]:
+                        hadith_hits_queries[sid].append("inherits_matn_cross_ref")
+
     # Load Person metadata, clusters, priors, and defined collective rosters
     all_clusters = _cached_same_person_clusters(db, set())
     if not all_clusters:
@@ -2023,6 +2424,7 @@ def run_forensic_sweep(
         all_clusters = same_person_clusters(db, None)
 
     compiler_priors = _load_compiler_priors(db, all_clusters)
+    ts_priors = _load_teacher_student_priors(db, all_clusters)
     defined_rosters = _load_defined_rosters(db)
 
     # --- 2. Materialise unified SweepReport / SweepChain / SweepNode objects ---
@@ -2124,9 +2526,98 @@ def run_forensic_sweep(
             ):
                 fb_person_kind[pid] = kind
 
+        # Map loaded hadiths by id for Phase 2B matn inheritance & Phase 2C upper-chain ta'liq
+        loaded_by_hid = {h.id: h for h in loaded_hadiths}
+
+        # Preload immediately preceding 1-2 hadiths for mid-chain ta'liq / bi-hadha al-isnad
+        taliq_prev_ids: set[int] = set()
+        for h in loaded_hadiths:
+            sbid = h.book.source_book_id
+            for c in chains_by_h.get(h.id, []):
+                if not c.nodes:
+                    continue
+                first_nd = min(c.nodes, key=lambda x: x.position)
+                first_norm = first_nd.token_normalised or normalise_arabic_persian(first_nd.raw_token)
+                is_bi_hadha = bool(_BI_HADHA_OPEN_RE.search(normalise_arabic_persian(c.raw_isnad or "")))
+                is_mid_kulayni = sbid == "11005" and not any(
+                    first_norm.startswith(op) for op in _KULAYNI_DIRECT_OPENERS
+                )
+                if is_bi_hadha or is_mid_kulayni:
+                    for back in (1, 2):
+                        if h.id - back > 0:
+                            taliq_prev_ids.add(h.id - back)
+
+        prev_hadiths_by_id: dict[int, Hadith] = {}
+        prev_chains_by_h: dict[int, list[Chain]] = defaultdict(list)
+        prev_rank1: dict[int, MentionResolution] = {}
+        prev_admin_decs: dict[int, Any] = {}
+        if taliq_prev_ids:
+            missing_prev = [pid for pid in sorted(taliq_prev_ids) if pid not in loaded_by_hid]
+            for i in range(0, len(missing_prev), 500):
+                for ph in db.scalars(
+                    select(Hadith)
+                    .options(joinedload(Hadith.book))
+                    .where(Hadith.id.in_(missing_prev[i : i + 500]))
+                ):
+                    prev_hadiths_by_id[ph.id] = ph
+            for pid in taliq_prev_ids:
+                if pid in loaded_by_hid:
+                    prev_hadiths_by_id[pid] = loaded_by_hid[pid]
+            prev_h_ids = sorted(prev_hadiths_by_id.keys())
+            prev_n_ids: list[int] = []
+            for i in range(0, len(prev_h_ids), 500):
+                for pc in db.scalars(
+                    select(Chain)
+                    .options(selectinload(Chain.nodes))
+                    .where(Chain.hadith_id.in_(prev_h_ids[i : i + 500]))
+                    .order_by(Chain.hadith_id, Chain.chain_number)
+                ):
+                    prev_chains_by_h[pc.hadith_id].append(pc)
+                    for pnd in pc.nodes:
+                        prev_n_ids.append(pnd.id)
+            for i in range(0, len(prev_n_ids), 500):
+                batch = prev_n_ids[i : i + 500]
+                for mr in db.scalars(
+                    select(MentionResolution).where(
+                        MentionResolution.chain_node_id.in_(batch),
+                        MentionResolution.resolver_version == resolver_version,
+                        MentionResolution.rank == 1,
+                    )
+                ):
+                    prev_rank1[mr.chain_node_id] = mr
+                    if mr.person_id:
+                        fb_pids.add(mr.person_id)
+                prev_admin_decs.update(
+                    load_admin_decisions(
+                        db,
+                        resolver_version=resolver_version,
+                        chain_node_ids=batch,
+                        reviewer=ADMIN_REVIEWER,
+                    )
+                )
+            for dec in prev_admin_decs.values():
+                if dec.selected_person_id:
+                    fb_pids.add(dec.selected_person_id)
+            extra_pids = [pid for pid in fb_pids if pid not in fb_person_kind]
+            for i in range(0, len(extra_pids), 500):
+                for pid, kind in db.execute(
+                    select(Person.id, Person.kind).where(Person.id.in_(extra_pids[i : i + 500]))
+                ):
+                    fb_person_kind[pid] = kind
+
         for h in loaded_hadiths:
             sbid = h.book.source_book_id
             death_ah = COMPILER_DEATH_AH.get(sbid)
+            parent_hid = inherited_matn_parent_by_hid.get(h.id)
+            parent_h = loaded_by_hid.get(parent_hid) if parent_hid is not None else None
+            base_matn_norm = h.matn_normalised or normalise_arabic_persian(h.matn_raw or "")
+            eff_matn_norm = (
+                (parent_h.matn_normalised or normalise_arabic_persian(parent_h.matn_raw or ""))
+                + " "
+                + base_matn_norm
+                if parent_h is not None
+                else base_matn_norm
+            )
             rep = SweepReport(
                 report_uid=h.public_id,
                 origin="four_books",
@@ -2139,9 +2630,11 @@ def run_forensic_sweep(
                 layer="primary_text",
                 isnad_raw=h.isnad_raw,
                 matn_raw=h.matn_raw or h.full_text_raw or "",
-                matn_norm=h.matn_normalised or normalise_arabic_persian(h.matn_raw or ""),
+                matn_norm=base_matn_norm,
                 source_url=h.source_url or "",
                 matched_queries=hadith_hits_queries[h.id],
+                inherits_matn_from_uid=parent_h.public_id if parent_h is not None else None,
+                effective_matn_norm=eff_matn_norm,
             )
             for c in chains_by_h.get(h.id, []):
                 cflags = [f for f in (c.flags or "").split(",") if f]
@@ -2174,7 +2667,67 @@ def run_forensic_sweep(
                     if root_pid is not None:
                         referenced_person_roots.add(root_pid)
 
-                    tok_norm = nd.token_normalised or normalise_arabic_persian(nd.raw_token)
+                    raw_tok = nd.raw_token
+                    tok_norm = nd.token_normalised or normalise_arabic_persian(raw_tok)
+                    # Phase 2A: strip trailing cross-reference suffix (e.g. 'ابی هاشم مثله سواء')
+                    # and re-match the cleaned surface form against PersonSurfaceForm / parent node.
+                    clean_raw, clean_norm, xref_kind = strip_cross_ref_suffix(raw_tok, tok_norm)
+                    node_cands = list(cands_by_node.get(nd.id, [])[:6])
+                    prior_pid, prior_rule = (None, None)
+                    if xref_kind:
+                        raw_tok = clean_raw
+                        tok_norm = clean_norm
+                        if root_pid is None and tok_norm:
+                            sf_pids = list(
+                                db.scalars(
+                                    select(PersonSurfaceForm.person_id).where(
+                                        PersonSurfaceForm.form_norm == tok_norm
+                                    )
+                                )
+                            )
+                            sf_roots = sorted(
+                                {min(all_clusters.get(p, {p})) for p in sf_pids}
+                            )
+                            if len(sf_roots) == 1:
+                                res_pid = sf_roots[0]
+                                root_pid = sf_roots[0]
+                                referenced_person_roots.add(root_pid)
+                                if root_pid not in fb_person_kind:
+                                    pk = db.scalar(
+                                        select(Person.kind).where(Person.id == root_pid)
+                                    )
+                                    if pk:
+                                        fb_person_kind[root_pid] = pk
+                            elif len(sf_roots) > 1:
+                                node_cands = sf_roots[:6]
+                                # If parent hadith resolved this exact surface token, attach as reversible prior
+                                if parent_h is not None:
+                                    for pc in chains_by_h.get(parent_h.id, []):
+                                        for pnd in pc.nodes:
+                                            ptn = pnd.token_normalised or normalise_arabic_persian(
+                                                pnd.raw_token
+                                            )
+                                            if ptn == tok_norm:
+                                                ptop = rank1_by_node.get(pnd.id)
+                                                pdec = admin_decs.get(pnd.id)
+                                                peff = apply_admin_decision(
+                                                    ptop.status if ptop else None,
+                                                    ptop.person_id if ptop else None,
+                                                    pdec,
+                                                )
+                                                if peff.confident and peff.person_id is not None:
+                                                    proot = min(
+                                                        all_clusters.get(
+                                                            peff.person_id, {peff.person_id}
+                                                        )
+                                                    )
+                                                    prior_pid = proot
+                                                    prior_rule = "cross_ref_parent_node_match"
+                                                    referenced_person_roots.add(proot)
+                                                    break
+                                        if prior_pid is not None:
+                                            break
+
                     is_masum = (
                         nd.node_type == "imam"
                         or (root_pid is not None and fb_person_kind.get(root_pid) == "masum")
@@ -2205,13 +2758,12 @@ def run_forensic_sweep(
                         rstatus = "resolved"
                     elif is_gap:
                         rstatus = "gap"
-                    elif cands_by_node.get(nd.id):
+                    elif node_cands:
                         rstatus = "ambiguous"
                     else:
                         rstatus = "unresolved"
 
-                    prior_pid, prior_rule = (None, None)
-                    if rstatus != "resolved" and nd.position == 0:
+                    if rstatus != "resolved" and prior_pid is None and nd.position == 0:
                         prior_pid, prior_rule = compiler_priors.get((sbid, tok_norm), (None, None))
                         if prior_pid is not None:
                             referenced_person_roots.add(prior_pid)
@@ -2219,7 +2771,7 @@ def run_forensic_sweep(
                     s_nodes.append(
                         SweepNode(
                             position=nd.position,
-                            surface_form=nd.raw_token,
+                            surface_form=raw_tok,
                             surface_norm=tok_norm,
                             node_type=nd.node_type,
                             is_gap=is_gap,
@@ -2227,14 +2779,91 @@ def run_forensic_sweep(
                             resolved_person_id=res_pid,
                             cluster_root_id=root_pid,
                             resolution_status=rstatus,
-                            candidate_cluster_ids=cands_by_node.get(nd.id, [])[:6],
+                            candidate_cluster_ids=node_cands,
                             is_masum=is_masum,
                             is_defined_collective=is_def_coll,
                             collective_key=coll_key,
                             prior_inferred_person_id=prior_pid,
                             prior_rule=prior_rule,
+                            cross_ref_kind=xref_kind,
                         )
                     )
+
+                # Phase 2C: Upper-chain ta'liq & bi-hadha al-isnad inheritance (transparent in most_probable)
+                inh_upper_uid: str | None = None
+                inh_upper_rule: str | None = None
+                inh_upper_nodes: list[SweepNode] = []
+                if s_nodes:
+                    opener_norm = s_nodes[0].surface_norm
+                    is_bi_hadha = bool(_BI_HADHA_OPEN_RE.search(normalise_arabic_persian(c.raw_isnad or "")))
+                    is_mid_kulayni = sbid == "11005" and not any(
+                        opener_norm.startswith(op) for op in _KULAYNI_DIRECT_OPENERS
+                    )
+                    if is_bi_hadha or is_mid_kulayni:
+                        for back in (1, 2):
+                            ph = prev_hadiths_by_id.get(h.id - back)
+                            if (
+                                ph is None
+                                or ph.book_id != h.book_id
+                                or ph.volume_start != h.volume_start
+                                or ph.section_title != h.section_title
+                            ):
+                                continue
+                            p_chains = prev_chains_by_h.get(ph.id, [])
+                            if not p_chains:
+                                continue
+                            p_sorted = sorted(p_chains[0].nodes, key=lambda x: x.position)
+                            match_idx = -1
+                            for idx_p, pnd in enumerate(p_sorted):
+                                pn = pnd.token_normalised or normalise_arabic_persian(pnd.raw_token)
+                                if pn == opener_norm and idx_p > 0:
+                                    match_idx = idx_p
+                                    break
+                            if match_idx > 0:
+                                inh_upper_uid = ph.public_id
+                                inh_upper_rule = (
+                                    "bi_hadha_al_isnad" if is_bi_hadha else "taliq_preceding_isnad"
+                                )
+                                for pnd in p_sorted[:match_idx]:
+                                    ptop = prev_rank1.get(pnd.id)
+                                    pdec = prev_admin_decs.get(pnd.id)
+                                    peff = apply_admin_decision(
+                                        ptop.status if ptop else None,
+                                        ptop.person_id if ptop else None,
+                                        pdec,
+                                    )
+                                    prpid = peff.person_id if peff.confident else None
+                                    proot = (
+                                        min(all_clusters.get(prpid, {prpid}))
+                                        if prpid is not None
+                                        else None
+                                    )
+                                    if proot is not None:
+                                        referenced_person_roots.add(proot)
+                                    ptn = pnd.token_normalised or normalise_arabic_persian(pnd.raw_token)
+                                    pp_pid, pp_rule = (None, None)
+                                    if proot is None and pnd.position == 0:
+                                        pp_pid, pp_rule = compiler_priors.get((sbid, ptn), (None, None))
+                                        if pp_pid is not None:
+                                            referenced_person_roots.add(pp_pid)
+                                    inh_upper_nodes.append(
+                                        SweepNode(
+                                            position=pnd.position,
+                                            surface_form=pnd.raw_token,
+                                            surface_norm=ptn,
+                                            node_type=pnd.node_type,
+                                            is_gap=False,
+                                            gap_kind=None,
+                                            resolved_person_id=prpid,
+                                            cluster_root_id=proot,
+                                            resolution_status="resolved" if proot is not None else "ambiguous",
+                                            is_masum=(pnd.node_type == "imam"),
+                                            prior_inferred_person_id=pp_pid,
+                                            prior_rule=pp_rule,
+                                            is_inherited_upper=True,
+                                        )
+                                    )
+                                break
 
                 rep.chains.append(
                     SweepChain(
@@ -2248,6 +2877,9 @@ def run_forensic_sweep(
                         has_explicit_gap=bool(gap_markers),
                         gap_markers=sorted(set(gap_markers)),
                         nodes=s_nodes,
+                        inherits_upper_chain_from_uid=inh_upper_uid,
+                        chain_inheritance_rule=inh_upper_rule,
+                        inherited_upper_nodes=inh_upper_nodes,
                     )
                 )
             reports.append(rep)
@@ -2369,15 +3001,21 @@ def run_forensic_sweep(
             reports.append(rep)
 
     # Apply optional surgical precision filter for targeted sub-claim presets
+    # (evaluating inherited parent matn when `inherits_matn_from_uid` is set!)
     precision_filtered_out = 0
     if topic_preset in SWEEP_PRESET_FILTERS:
         kept_reports: list[SweepReport] = []
         for rep in reports:
-            if _matches_preset_filter(topic_preset, rep.matn_norm or ""):
+            filter_target = rep.effective_matn_norm or rep.matn_norm or ""
+            if _matches_preset_filter(topic_preset, filter_target):
                 kept_reports.append(rep)
             else:
                 precision_filtered_out += 1
         reports = kept_reports
+
+    # Attach reversible teacher-student route priors (for most_probable mode only!)
+    all_chains_pre = [ch for rep in reports for ch in rep.chains]
+    _apply_most_probable_route_priors(all_chains_pre, ts_priors, referenced_person_roots)
 
     # Load canonical Person objects for all referenced cluster roots
     persons_by_id: dict[int, Person] = {}
@@ -2451,18 +3089,26 @@ def run_forensic_sweep(
         ],
     }
 
-    # --- 5. Programmatic Rijāl matrix join & 4-bucket chain classification ---
-    non_masum_roots = {
-        nd.cluster_root_id
-        for ch in all_chains
-        for nd in ch.nodes
-        if not nd.is_masum
-        and nd.cluster_root_id is not None
-        and nd.cluster_root_id in persons_by_id
-        and persons_by_id[nd.cluster_root_id].kind != "masum"
-    }
+    # --- 5. Programmatic Rijāl matrix join & 4-bucket chain classification (both conservative & most_probable) ---
+    non_masum_roots: set[int] = set()
+    for ch in all_chains:
+        for nd in list(ch.inherited_upper_nodes) + list(ch.nodes):
+            if nd.is_masum:
+                continue
+            for cand_root in (nd.cluster_root_id, nd.prior_inferred_person_id):
+                if (
+                    cand_root is not None
+                    and cand_root in persons_by_id
+                    and persons_by_id[cand_root].kind != "masum"
+                ):
+                    non_masum_roots.add(cand_root)
     rijal_matrix = _programmatic_rijal_join(db, non_masum_roots, all_clusters, persons_by_id)
-    chain_buckets, conditional_breakdown = _classify_chains(all_chains, rijal_matrix)
+    chain_buckets, conditional_breakdown = _classify_chains(
+        all_chains, rijal_matrix, mode="conservative"
+    )
+    mp_chain_buckets, mp_conditional_breakdown = _classify_chains(
+        all_chains, rijal_matrix, mode="most_probable"
+    )
 
     # --- 6. Three reversible sensitivity modes (stratified by survival tier) ---
     unbroken_chains = [ch for ch in all_chains if ch.classification == "unbroken_individually_attested"]
@@ -2512,15 +3158,18 @@ def run_forensic_sweep(
 
     # Attach provenance URL and matn snippet to every unbroken chain (and all conditional chains)
     report_by_uid = {r.report_uid: r for r in reports}
-    for bucket_name in ("unbroken_individually_attested", "conditional_only"):
-        for item in chain_buckets[bucket_name]:
-            rep = report_by_uid.get(item["report_uid"])
-            if rep is not None:
-                item["book_title_ar"] = rep.book_title_ar
-                item["volume"] = rep.volume
-                item["page_start"] = rep.page_start
-                item["source_url"] = rep.source_url
-                item["matn_snippet"] = " ".join(rep.matn_raw.split())[:260]
+    for bdict in (chain_buckets, mp_chain_buckets):
+        for bucket_name in ("unbroken_individually_attested", "conditional_only"):
+            for item in bdict[bucket_name]:
+                rep = report_by_uid.get(item["report_uid"])
+                if rep is not None:
+                    item["book_title_ar"] = rep.book_title_ar
+                    item["volume"] = rep.volume
+                    item["page_start"] = rep.page_start
+                    item["source_url"] = rep.source_url
+                    item["matn_snippet"] = " ".join(rep.matn_raw.split())[:260]
+                    if rep.inherits_matn_from_uid:
+                        item["inherits_matn_from_uid"] = rep.inherits_matn_from_uid
 
     # Extract near-miss `conditional_only` chains failing on ONLY ONE condition
     near_miss_single = [
@@ -2546,6 +3195,7 @@ def run_forensic_sweep(
     return {
         "status": "ok",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "audit_protocol": AUDIT_PROTOCOL_SUMMARY,
         "topic_preset": topic_preset,
         "queries": query_list,
         "include_quarantined": include_quarantined,
@@ -2555,6 +3205,10 @@ def run_forensic_sweep(
             "four_books_reports": sum(1 for r in reports if r.origin == "four_books"),
             "stage2_reports": sum(1 for r in reports if r.origin == "stage2"),
             "off_topic_filtered_out": precision_filtered_out,
+            "inherited_matn_reports": sum(1 for r in reports if r.inherits_matn_from_uid),
+            "inherited_upper_chain_count": sum(
+                1 for ch in all_chains if ch.inherits_upper_chain_from_uid
+            ),
             "total_chains": len(all_chains),
             "unique_narrative_families": len(families),
             "tier2_paraphrase_clusters": len(paraphrase_clusters),
@@ -2572,8 +3226,12 @@ def run_forensic_sweep(
             "chain_classification_counts": {
                 k: len(v) for k, v in chain_buckets.items()
             },
+            "most_probable_classification_counts": {
+                k: len(v) for k, v in mp_chain_buckets.items()
+            },
             "near_miss_single_condition_total": len(near_miss_single),
             "conditional_reason_breakdown": conditional_breakdown,
+            "most_probable_conditional_reason_breakdown": mp_conditional_breakdown,
         },
         "chronology": chronology,
         "gap_taxonomy": gap_taxonomy,
@@ -2585,6 +3243,7 @@ def run_forensic_sweep(
         ],
         "chain_classification": {
             "unbroken_individually_attested": chain_buckets["unbroken_individually_attested"],
+            "most_probable_unbroken": mp_chain_buckets["unbroken_individually_attested"],
             "near_miss_single_condition_chains": near_miss_single[:25],
             "near_miss_single_condition_total": len(near_miss_single),
             "conditional_only_sample": chain_buckets["conditional_only"][:100],
@@ -2740,7 +3399,7 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
         lines.append("")
 
     unbroken = result["chain_classification"]["unbroken_individually_attested"]
-    lines.append(f"### Complete Verbatim List of `unbroken_individually_attested` Chains ({len(unbroken)})")
+    lines.append(f"### Complete Verbatim List of `unbroken_individually_attested` Chains (`conservative`, {len(unbroken)})")
     lines.append("")
     if not unbroken:
         lines.append("_None._")
@@ -2756,6 +3415,26 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
             if item.get("matn_snippet"):
                 lines.append(f"   - **Matn:** {item['matn_snippet']}")
     lines.append("")
+
+    mp_unbroken = result["chain_classification"].get("most_probable_unbroken") or []
+    if mp_unbroken:
+        lines.append(
+            f"### `most_probable` Mode Unbroken Chains (Explicit Priors & `Taʿlīq` / `Mithlahu` Inheritance Applied, {len(mp_unbroken)})"
+        )
+        lines.append("")
+        for idx, item in enumerate(mp_unbroken, 1):
+            url = item.get("source_url") or ""
+            loc = f"{item['source_book_id']} ({item.get('book_title_ar', '')}) v{item.get('volume')}:p{item.get('page_start')}"
+            priors = ", ".join(item.get("applied_priors") or []) or "none"
+            inh_m = f" · inherits matn from `{item['inherits_matn_from_uid']}`" if item.get("inherits_matn_from_uid") else ""
+            lines.append(
+                f"{idx}. **`{item['chain_uid']}`** — {loc} · AH≤{item.get('compiler_death_ah')} · fam `{item['family_id']}`{inh_m} · **Priors:** `{priors}`"
+                + (f" · [source]({url})" if url else "")
+            )
+            lines.append(f"   - **Isnād:** {item['isnad_raw']}")
+            if item.get("matn_snippet"):
+                lines.append(f"   - **Matn:** {item['matn_snippet']}")
+        lines.append("")
 
     near_miss = result["chain_classification"].get("near_miss_single_condition_chains") or []
     near_miss_total = result["chain_classification"].get("near_miss_single_condition_total", len(near_miss))

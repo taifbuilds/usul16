@@ -139,19 +139,110 @@ SPRINT3_TIER1B_SOURCE_BOOK_IDS = (
     "15107",  # al-Mazar (al-Mufid)
 )
 
-# All 37 chained Sprint 2 + Sprint 3 books eligible for isolated Stage 2 parsing
-# (explicitly excludes 12013 Tafsir al-'Ayyashi which is QUARANTINE / text-only).
+# Sprint 3/4 remaining eShia works (Tier 1A encyclopaedic rijal, Tier 1B
+# remaining musnad, Tier 1C classical tafsir/qira'at controls, Tier 1D early &
+# late kalam/usul + explicitly requested Baghdad works 10040 & 15171).
+SPRINT34_REMAINING_RIJAL_SOURCE_BOOK_IDS = (
+    "11789",  # Majma' al-Rijal (al-Qahpa'i)
+    "27185",  # Naqd al-Rijal (al-Tafrishi)
+    "14021",  # Jami' al-Ruwat (al-Ardabili)
+    "14008",  # al-Fawa'id al-Rijaliyya (Bahr al-'Ulum)
+    "11011",  # Khatimat Mustadrak al-Wasa'il (al-Nuri)
+    "27486",  # Sharh Turuq al-Shaykh al-Tusi
+    "10508",  # Qamus al-Rijal (al-Tustari)
+    "27184",  # Manhaj al-Maqal (al-Astarabadi)
+)
+
+SPRINT4_TIER1B_SOURCE_BOOK_IDS = (
+    "10267",  # Misbah al-Mutahajjid (al-Tusi)
+    "15032",  # Amali al-Murtada
+    "27197",  # Bisharat al-Mustafa (al-Tabari al-Amuli)
+    "27025",  # Qisas al-Anbiya' (al-Rawandi)
+    "15015",  # al-Arba'un Hadithan (Muntajab al-Din / al-Shahid)
+    "27788",  # al-Mazar al-Kabir (Ibn al-Mashhadi)
+    "15249",  # Mustatrafat al-Sara'ir (Ibn Idris)
+)
+
+SPRINT34_TAFSIR_QIRAAT_SOURCE_BOOK_IDS = (
+    "41851",  # al-Hujja fi al-Qira'at al-Sab' (Ibn Khalawayh)
+    "86666",  # Ta'wil al-Ayat al-Zahira (al-Astarabadi)
+    "86469",  # al-Tibyan fi Tafsir al-Qur'an (al-Tusi)
+    "12023",  # Majma' al-Bayan fi Tafsir al-Qur'an (al-Tabrisi)
+)
+
+SPRINT34_KALAM_USUL_SOURCE_BOOK_IDS = (
+    "15089",  # al-Fusul al-Mukhtara (al-Mufid / al-Murtada)
+    "15176",  # Rasa'il fi al-Ghayba (al-Mufid)
+    "10040",  # al-Masa'il al-Sarawiyya (al-Mufid)
+    "15171",  # Rasa'il al-Sharif al-Murtada
+    "71402",  # Kashf al-Murad fi Sharh Tajrid al-I'tiqad (al-'Allama al-Hilli)
+    "27005",  # Mabadi' al-Wusul ila 'Ilm al-Usul (al-'Allama al-Hilli)
+    "27782",  # al-Fawa'id al-Madaniyya (al-Astarabadi)
+    "13031",  # Durus fi 'Ilm al-Usul (al-Sadr)
+    "13056",  # Fara'id al-Usul (al-Ansari)
+    "27004",  # Kifayat al-Usul (al-Khurasani)
+)
+
+TIER23_QUARANTINE_ESHIA_SOURCE_BOOK_IDS = (
+    "15139",  # Tuhaf al-'Uqul (QUARANTINE)
+    "10412",  # al-Ihtijaj (QUARANTINE)
+    "15224",  # Kitab Sulaym b. Qays (QUARANTINE)
+    "10419",  # Nahj al-Balagha (QUARANTINE)
+    "12008",  # al-Tafsir al-Mansub ila al-Imam al-'Askari (QUARANTINE)
+    "11001",  # al-Ikhtisas (QUARANTINE)
+    "71546",  # Sahifat al-Rida (QUARANTINE)
+    "71525",  # al-Ja'fariyyat / al-Ash'athiyyat (QUARANTINE)
+    "71404",  # Tawhid al-Mufaddal (QUARANTINE)
+    "10112",  # Fiqh al-Rida (QUARANTINE)
+    "15255",  # Misbah al-Shari'a (QUARANTINE)
+    "86423",  # Ithbat al-Wasiyya (QUARANTINE)
+    "86907",  # Muntakhab al-Anwar (QUARANTINE)
+    "27046",  # Mukhtasar al-Basa'ir (QUARANTINE)
+    "71542",  # Da'a'im al-Islam (QUARANTINE)
+    "16045",  # Sharh al-Akhbar (QUARANTINE)
+    "15052",  # al-Khara'ij wa-l-Jara'ih (QUARANTINE)
+    "16066",  # Manaqib Al Abi Talib (QUARANTINE)
+    "15047",  # al-Thaqib fi al-Manaqib (QUARANTINE)
+    "15056",  # al-Da'awat (QUARANTINE)
+)
+
+AB_LIBRARY_SOURCE_BOOK_IDS = (
+    "ab:9347",   # Firaq al-Shi'a (al-Nawbakhti)
+    "ab:9461",   # al-Maqalat wa-l-Firaq (Sa'd b. 'Abd Allah al-Qummi)
+    "ab:3087",   # al-Idah (al-Fadl b. Shadhan)
+    "ab:4860",   # al-Nawadir (al-Rawandi)
+    "ab:2820",   # al-Gharat (al-Thaqafi)
+    "ab:6590",   # Waq'at Siffin (Ibn Muzahim)
+    "ab:13367",  # al-Ayat al-Nasikha / al-Muhkam wa-l-Mutashabih (QUARANTINE)
+    "ab:2975",   # al-Hidaya al-Kubra (al-Khasibi, QUARANTINE)
+)
+
+EXTERNAL_LOCAL_AUDIT_SOURCE_BOOK_IDS = (
+    "sayyari:qiraat",  # Kitab al-Qira'at / al-Tanzil wa-l-Tahrif (al-Sayyari)
+)
+
+# All chained primary books eligible for isolated Stage 2 parsing
+# (explicitly excludes all QUARANTINE works and kalam/usul/tafsir treatises).
 STAGE2_CHAINED_SOURCE_BOOK_IDS = (
     *SPRINT2_HADITH_GHAYBA_SOURCE_BOOK_IDS,
     "12015",  # Tafsir al-Qummi
     "27170",  # Tafsir Furat al-Kufi
     "86698",  # Tafsir al-Hibari
     *SPRINT3_TIER1B_SOURCE_BOOK_IDS,
+    "10267",
+    "15032",
+    "27197",
+    "27025",
+    "15015",
+    "27788",
+    "ab:4860",
+    "sayyari:qiraat",
 )
 
 ALL_RIJAL_SPINE_SOURCE_BOOK_IDS = (
     *SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
     *SPRINT2_RIJAL_SPINE_SOURCE_BOOK_IDS,
+    *SPRINT34_REMAINING_RIJAL_SOURCE_BOOK_IDS,
 )
 
 STAGED_AUDIT_SOURCE_BOOK_IDS = (
@@ -159,6 +250,13 @@ STAGED_AUDIT_SOURCE_BOOK_IDS = (
     *SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
     *SPRINT2_AUDIT_SOURCE_BOOK_IDS,
     *SPRINT3_TIER1B_SOURCE_BOOK_IDS,
+    *SPRINT34_REMAINING_RIJAL_SOURCE_BOOK_IDS,
+    *SPRINT4_TIER1B_SOURCE_BOOK_IDS,
+    *SPRINT34_TAFSIR_QIRAAT_SOURCE_BOOK_IDS,
+    *SPRINT34_KALAM_USUL_SOURCE_BOOK_IDS,
+    *TIER23_QUARANTINE_ESHIA_SOURCE_BOOK_IDS,
+    *AB_LIBRARY_SOURCE_BOOK_IDS,
+    *EXTERNAL_LOCAL_AUDIT_SOURCE_BOOK_IDS,
 )
 
 # Every source id hidden from readers, for whatever reason. The catalogue, the
@@ -178,6 +276,9 @@ BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"
 QUARANTINED_SOURCE_BOOK_IDS: tuple[str, ...] = (
     BIHAR_DAR_IHYA_SOURCE_BOOK_ID,  # Bihar al-Anwar (late Safavid compendium)
     "12013",  # Tafsir al-'Ayyashi (QUARANTINE: stripped chains, text-only)
+    "ab:13367",
+    "ab:2975",
+    *TIER23_QUARANTINE_ESHIA_SOURCE_BOOK_IDS,
 )
 
 # Books whose chains are resolved and *polished* enough to chart in the public

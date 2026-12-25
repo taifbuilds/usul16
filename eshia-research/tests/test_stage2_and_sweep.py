@@ -125,7 +125,7 @@ def _seed_person(
 
 def test_sprint3_books_hidden_from_public_and_ayyashi_excluded_from_stage2():
     assert len(SPRINT3_TIER1B_SOURCE_BOOK_IDS) == 21
-    assert len(STAGE2_CHAINED_SOURCE_BOOK_IDS) == 37
+    assert len(STAGE2_CHAINED_SOURCE_BOOK_IDS) == 45
     assert "12013" not in STAGE2_CHAINED_SOURCE_BOOK_IDS
     for sid in SPRINT3_TIER1B_SOURCE_BOOK_IDS:
         assert sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
@@ -613,3 +613,358 @@ def test_calibration_v21_kunya_keys_hamish_and_claim_b_filter():
         "tahrif-counter-preservation",
         normalise_arabic_persian("اقرأ كما يقرأ الناس وما وافق كتاب الله فخذوه"),
     )
+
+
+def test_v3_ab_parser_and_local_text_ingest(tmp_path):
+    import zipfile
+    from eshia_research.ab_ingest import parse_ab_page_html
+    from eshia_research.local_text_ingest import extract_local_file_pages, ingest_local_book
+
+    # 1. AB Library HTML parser strips banner h1 and extracts max pagination link
+    html = """
+    <html><body>
+      <nav><a href="/book_content/b/9347/1?lang=ar">1</a><a href="/book_content/b/9347/162?lang=ar">162</a></nav>
+      <div id="book-page-plain-text">
+        <h1>فرق الشيعة — صفحة 12</h1>
+        <p>وافترقت الشيعة بعد وفاة الحسن بن علي العسكري أربع عشرة فرقة.</p>
+      </div>
+    </body></html>
+    """
+    text, max_pg = parse_ab_page_html(html, "9347")
+    assert max_pg == 162
+    assert "صفحة 12" not in text
+    assert "أربع عشرة فرقة" in text
+
+    # 2. Local EPUB importer separates non-Arabic editorial matter (vol 0) from Arabic primary (vol 1)
+    epub_path = tmp_path / "sample.epub"
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr(
+            "OEBPS/page_1.xhtml",
+            "<html><body><p>Page 1</p><p>English editorial introduction discussing manuscript witnesses and critical apparatus.</p></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/page_2.xhtml",
+            "<html><body><p>Page 2</p><p>حدثنا أحمد بن محمد السياري عن أبي عبد الله عليه السلام في قراءة هذه الآية الكريمة من كتاب الله تعالى بلفظ واضح متواتر.</p></body></html>",
+        )
+    extracted = extract_local_file_pages(epub_path)
+    assert len(extracted) == 2
+    assert extracted[0][0] == 1 and extracted[1][0] == 2
+
+    db = _make_session()
+    try:
+        rep = ingest_local_book(
+            db,
+            source_book_id="sayyari:test",
+            file_path=epub_path,
+            source_url="https://archive.org/details/example",
+            title_ar="كتاب القراءات",
+            digital_warning="ocr_uncorrected",
+            arabic_only_primary=True,
+        )
+        assert rep.pages_total == 2
+        assert rep.pages_arabic_primary == 1
+        assert rep.pages_editorial_or_non_arabic == 1
+        vols = {p.volume_number for p in db.scalars(select(Page)).all()}
+        assert vols == {0, 1}
+    finally:
+        db.close()
+
+
+def test_v3_cross_ref_stripping_spaced_conj_and_p2_filters():
+    from eshia_research.forensic_sweep import (
+        AUDIT_PROTOCOL_SUMMARY,
+        SWEEP_CHAPTER_SELECTORS,
+        _matches_preset_filter,
+        _normalise_spaced_conjunctions,
+    )
+    from eshia_research.stage2_extract import strip_cross_ref_suffix
+
+    # 1. Cross-ref suffix stripping (alkafi-1384 bug fix)
+    cleaned, cleaned_norm, suffix = strip_cross_ref_suffix(
+        "أبي هاشم مثله سواء", normalise_arabic_persian("أبي هاشم مثله سواء")
+    )
+    assert cleaned == "أبي هاشم"
+    assert suffix == "mithlahu_sawa"
+    cleaned2, cleaned_norm2, suffix2 = strip_cross_ref_suffix(
+        "أحمد بن محمد", normalise_arabic_persian("أحمد بن محمد")
+    )
+    assert cleaned2 == "أحمد بن محمد" and suffix2 is None
+
+    # 2. Spaced conjunction normalisation (operates on normalised Arabic)
+    assert "والله" in _normalise_spaced_conjunctions(normalise_arabic_persian("هكذا و الله نزلت"))
+    assert "وال" in _normalise_spaced_conjunctions(normalise_arabic_persian("محمد و آل محمد"))
+    assert "والقران" in _normalise_spaced_conjunctions(normalise_arabic_persian("الكتاب و القرآن"))
+
+    # 3. Pillar 2 precision & recall fixes
+    # qira'at 'alayh (false positive) rejected, qira'at 'Ali accepted
+    assert not _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("في قراءة عليه السلام للسورة في الصلاة"),
+    )
+    assert _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("في قراءة علي عليه السلام هكذا نزلت"),
+    )
+    # T1 newly captured explicit patterns
+    assert _matches_preset_filter(
+        "tahrif-explicit",
+        normalise_arabic_persian("قال أبو عبد الله عليه السلام هذا مما أخطأت به الكتاب"),
+    )
+    assert _matches_preset_filter(
+        "tahrif-explicit",
+        normalise_arabic_persian("آية الرجم الشيخ والشيخة فارجموهما البتة"),
+    )
+    # T3 newly captured alkafi-753 counter-pattern
+    assert _matches_preset_filter(
+        "tahrif-counter-preservation",
+        normalise_arabic_persian("سمى الله الصلاة ولم يسم عليا في كتاب الله"),
+    )
+    # T2 recitation cue gating: plain liturgical reading rejected, variant reading accepted
+    assert not _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("قرأ أبو عبد الله هذه الآية في صلاة الفجر ثم ركع"),
+    )
+    assert _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("قرأ أبو عبد الله هذه الآية في قراءة أبي وهكذا نقرؤها"),
+    )
+
+    # 4. Hybrid chapter selectors & audit protocol summary present
+    assert "tahrif-explicit" in SWEEP_CHAPTER_SELECTORS
+    assert "tahrif-counter-preservation" in SWEEP_CHAPTER_SELECTORS
+    assert AUDIT_PROTOCOL_SUMMARY["protocol_doc"] == "docs/audits/AUDIT_PROTOCOL.md"
+    assert "AUDIT_PROTOCOL" in (mcp_server.build_mcp_server().instructions or "")
+
+
+def test_v3_matn_inheritance_and_taliq_and_most_probable_unbroken():
+    """Verify Phase 2B (mithlahu matn inheritance), Phase 2C (ta'liq chain inheritance),
+    and Phase 3C (teacher_student_route_prior in most_probable vs conservative mode)."""
+    db = _make_session()
+    try:
+        # Build minimal Kafi book + Najashi (14028) attesting all transmitters
+        kafi, pg1 = _add_book_page(
+            db,
+            source_book_id="11005",
+            title_ar="الكافي",
+            volume=1,
+            page=525,
+            text_raw="باب ما جاء في الاثني عشر",
+        )
+        _add_book_page(
+            db,
+            source_book_id="14028",
+            title_ar="رجال النجاشي",
+            volume=1,
+            page=10,
+            text_raw=(
+                "أحمد بن محمد بن خالد البرقي ثقة في الحديث.\n"
+                "داود بن القاسم أبو هاشم الجعفري ثقة جليل القدر.\n"
+                "الحسين بن محمد الأشعري ثقة.\n"
+                "علي بن محمد بن إبراهيم ثقة.\n"
+                "سعد بن عبد الله القمي ثقة جليل.\n"
+                "هشام بن سالم الجواليقي ثقة ثقة.\n"
+            ),
+        )
+        p_barqi = _seed_person(db, "أحمد بن محمد بن خالد البرقي", forms=[("أحمد بن محمد", "short", 3)])
+        p_barqi2 = _seed_person(db, "أحمد بن محمد بن عيسى", forms=[("أحمد بن محمد", "short", 3)])
+        p_hashim = _seed_person(db, "داود بن القاسم أبو هاشم الجعفري", forms=[("أبي هاشم", "kunya", 1)])
+        p_hussain = _seed_person(db, "الحسين بن محمد الأشعري")
+        p_ali_m = _seed_person(db, "علي بن محمد بن إبراهيم")
+        p_hisham = _seed_person(db, "هشام بن سالم الجواليقي", forms=[("هشام بن سالم", "full", 1)])
+        p_sadiq = _seed_person(db, "جعفر بن محمد الصادق", kind="masum", forms=[("أبي عبد الله", "kunya", 1)])
+
+        # Hadith 1383 (full matn) -> Hadith 1384 (truncated matn + 'أبي هاشم مثله سواء' in chain)
+        h1383 = Hadith(
+            book_id=kafi.id,
+            sequence_in_book=1383,
+            sequence_in_page=1,
+            volume_start=1,
+            page_start=525,
+            page_end=525,
+            page_start_id=pg1.id,
+            public_id="alkafi-1383",
+            section_title="باب ما جاء في الاثني عشر",
+            isnad_raw="أحمد بن محمد عن أبي هاشم عن أبي عبد الله",
+            matn_raw="سمعت أبا عبد الله عليه السلام يذكر اللوح الذي فيه أسماء الأوصياء الاثني عشر والخضر.",
+            matn_normalised=normalise_arabic_persian(
+                "سمعت أبا عبد الله عليه السلام يذكر اللوح الذي فيه أسماء الأوصياء الاثني عشر والخضر."
+            ),
+            full_text_raw="full",
+            full_text_normalised=normalise_arabic_persian("full"),
+            source_url=pg1.source_url,
+        )
+        h1384 = Hadith(
+            book_id=kafi.id,
+            sequence_in_book=1384,
+            sequence_in_page=2,
+            volume_start=1,
+            page_start=525,
+            page_end=525,
+            page_start_id=pg1.id,
+            public_id="alkafi-1384",
+            section_title="باب ما جاء في الاثني عشر",
+            isnad_raw="الحسين بن محمد عن أبي هاشم مثله سواء",
+            matn_raw="مثله سواء.",
+            matn_normalised=normalise_arabic_persian("مثله سواء."),
+            full_text_raw="short",
+            full_text_normalised=normalise_arabic_persian("short"),
+            source_url=pg1.source_url,
+        )
+        # Hadith 3590 (upper chain) -> Hadith 3591 (ta'liq 'عن هشام بن سالم' with 17,000 verses)
+        h3590 = Hadith(
+            book_id=kafi.id,
+            sequence_in_book=3590,
+            sequence_in_page=3,
+            volume_start=2,
+            page_start=634,
+            page_end=634,
+            page_start_id=pg1.id,
+            public_id="alkafi-3590",
+            section_title="باب النوادر",
+            isnad_raw="علي بن محمد عن هشام بن سالم عن أبي عبد الله",
+            matn_raw="قال أبو عبد الله عليه السلام اقرأ كما يقرأ الناس.",
+            matn_normalised=normalise_arabic_persian("قال أبو عبد الله عليه السلام اقرأ كما يقرأ الناس."),
+            full_text_raw="t3590",
+            full_text_normalised=normalise_arabic_persian("t3590"),
+            source_url=pg1.source_url,
+        )
+        h3591 = Hadith(
+            book_id=kafi.id,
+            sequence_in_book=3591,
+            sequence_in_page=4,
+            volume_start=2,
+            page_start=634,
+            page_end=634,
+            page_start_id=pg1.id,
+            public_id="alkafi-3591",
+            section_title="باب النوادر",
+            isnad_raw="عن هشام بن سالم عن أبي عبد الله",
+            matn_raw="إن القرآن الذي جاء به جبرئيل إلى محمد سبعة عشر ألف آية.",
+            matn_normalised=normalise_arabic_persian(
+                "إن القرآن الذي جاء به جبرئيل إلى محمد سبعة عشر ألف آية."
+            ),
+            full_text_raw="t3591",
+            full_text_normalised=normalise_arabic_persian("t3591"),
+            source_url=pg1.source_url,
+        )
+        db.add_all([h1383, h1384, h3590, h3591])
+        db.flush()
+
+        from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
+
+        def _add_chain(h: Hadith, nodes: list[tuple[str, Person | None, list[Person] | None]]):
+            c = Chain(
+                hadith_id=h.id,
+                chain_number=1,
+                raw_isnad=h.isnad_raw or "",
+                node_count=len(nodes),
+            )
+            db.add(c)
+            db.flush()
+            for pos, (surf, resolved, cands) in enumerate(nodes):
+                cn = ChainNode(
+                    chain_id=c.id,
+                    position=pos,
+                    raw_token=surf,
+                    token_normalised=normalise_arabic_persian(surf),
+                    node_type="imam" if (resolved and resolved.kind == "masum") else "named_narrator",
+                )
+                db.add(cn)
+                db.flush()
+                if resolved is not None:
+                    db.add(
+                        MentionResolution(
+                            chain_node_id=cn.id,
+                            person_id=resolved.id,
+                            rank=1,
+                            status="resolved",
+                            method="exact",
+                            resolver_version=PERSON_RESOLVER_VERSION,
+                        )
+                    )
+                elif cands:
+                    for rk, cp in enumerate(cands, start=1):
+                        db.add(
+                            MentionResolution(
+                                chain_node_id=cn.id,
+                                person_id=cp.id,
+                                rank=rk,
+                                status="ambiguous",
+                                method="surface_ambiguous",
+                                resolver_version=PERSON_RESOLVER_VERSION,
+                            )
+                        )
+
+        _add_chain(
+            h1383,
+            [
+                ("أحمد بن محمد", None, [p_barqi, p_barqi2]),
+                ("أبي هاشم", p_hashim, None),
+                ("أبي عبد الله", p_sadiq, None),
+            ],
+        )
+        # Note the unstripped trailing 'مثله سواء' that previously left alkafi-1384 unresolved!
+        _add_chain(
+            h1384,
+            [
+                ("الحسين بن محمد", p_hussain, None),
+                ("أبي هاشم مثله سواء", None, None),
+            ],
+        )
+        _add_chain(
+            h3590,
+            [
+                ("علي بن محمد", p_ali_m, None),
+                ("هشام بن سالم", p_hisham, None),
+                ("أبي عبد الله", p_sadiq, None),
+            ],
+        )
+        _add_chain(
+            h3591,
+            [
+                ("هشام بن سالم", p_hisham, None),
+                ("أبي عبد الله", p_sadiq, None),
+            ],
+        )
+        db.commit()
+        rebuild_fts_indexes(db)
+
+        # Test Pillar 1: alkafi-1384 inherited matn from alkafi-1383 + stripped 'مثله سواء'
+        res_p1 = run_forensic_sweep(db, topic_preset="twelve-named-list")
+        assert res_p1["status"] == "ok"
+        assert res_p1["summary"]["inherited_matn_reports"] >= 1
+        unbroken_uids_p1 = {
+            c["report_uid"]
+            for c in res_p1["chain_classification"]["unbroken_individually_attested"]
+        }
+        mp_uids_p1 = {
+            c["report_uid"]
+            for c in res_p1["chain_classification"]["most_probable_unbroken"]
+        }
+        assert "alkafi-1384" in unbroken_uids_p1 or "alkafi-1384" in mp_uids_p1
+        c1384 = next(
+            c
+            for c in res_p1["chain_classification"]["most_probable_unbroken"]
+            if c["report_uid"] == "alkafi-1384"
+        )
+        assert c1384["inherits_matn_from_uid"] == "alkafi-1383"
+
+        # Test Pillar 2: alkafi-3591 inherits upper chain from alkafi-3590 in most_probable mode
+        res_p2 = run_forensic_sweep(db, topic_preset="tahrif-explicit")
+        assert res_p2["status"] == "ok"
+        assert res_p2["summary"]["inherited_upper_chain_count"] >= 1
+        mp_uids_p2 = {
+            c["report_uid"]
+            for c in res_p2["chain_classification"]["most_probable_unbroken"]
+        }
+        assert "alkafi-3591" in mp_uids_p2
+        c3591 = next(
+            c
+            for c in res_p2["chain_classification"]["most_probable_unbroken"]
+            if c["report_uid"] == "alkafi-3591"
+        )
+        assert c3591["inherits_upper_chain_from_uid"] == "alkafi-3590"
+        md = render_sweep_markdown(res_p2)
+        assert "most_probable" in md
+    finally:
+        db.close()

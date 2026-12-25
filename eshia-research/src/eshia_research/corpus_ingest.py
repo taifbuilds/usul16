@@ -78,6 +78,12 @@ def load_manifest_records_by_eshia_id(
         eid = rec.get("eshia_id")
         if eid:
             out[str(eid)] = rec
+        sbid = rec.get("source_book_id")
+        if sbid:
+            out[str(sbid)] = rec
+        rid = rec.get("id")
+        if rid and (str(rid).startswith("ab:") or str(rid).startswith("sayyari:")):
+            out[str(rid)] = rec
     return out
 
 

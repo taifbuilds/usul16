@@ -16,12 +16,28 @@ config.set_main_option("sqlalchemy.url", get_settings().database_url)
 
 target_metadata = Base.metadata
 
+_FTS_TABLE_SUFFIXES = (
+    "_fts",
+    "_fts_data",
+    "_fts_idx",
+    "_fts_content",
+    "_fts_docsize",
+    "_fts_config",
+)
+
+
+def include_object(obj, name, type_, reflected, compare_to):
+    if type_ == "table" and name and any(name.endswith(s) for s in _FTS_TABLE_SUFFIXES):
+        return False
+    return True
+
 
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -36,7 +52,11 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            include_object=include_object,
+        )
         with context.begin_transaction():
             context.run_migrations()
 
