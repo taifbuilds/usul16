@@ -591,3 +591,25 @@ def test_calibration_v21_kunya_keys_hamish_and_claim_b_filter():
         "موسى بن جعفر ثم علي بن موسى ثم محمد بن علي ثم علي بن محمد ثم الحسن بن علي ثم القائم من الأئمة"
     )
     assert _matches_preset_filter("twelve-named-list", real_list)
+
+    # 5. Pillar 2 (T1, T2, T3) preset precision filters
+    assert _matches_preset_filter(
+        "tahrif-explicit",
+        normalise_arabic_persian("إن القرآن الذي جاء به جبرئيل إلى محمد سبعة عشر ألف آية"),
+    )
+    assert not _matches_preset_filter(
+        "tahrif-explicit",
+        normalise_arabic_persian("سقط عنه صوم شهر رمضان إذا كان مريضا"),
+    )
+    assert _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("هكذا نزلت يا أيها الرسول بلغ ما أنزل إليك في علي"),
+    )
+    assert not _matches_preset_filter(
+        "tahrif-hakadha-qiraat",
+        normalise_arabic_persian("إنما نزلت هذه الآية في أهل البيت تفسيرا"),
+    )
+    assert _matches_preset_filter(
+        "tahrif-counter-preservation",
+        normalise_arabic_persian("اقرأ كما يقرأ الناس وما وافق كتاب الله فخذوه"),
+    )

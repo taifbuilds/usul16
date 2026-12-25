@@ -214,6 +214,73 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "ابو عمرو العمري",
         "سمي رسول الله",
     ],
+    # Pillar 2 — Sweep T1: Explicit omission, alteration, verse-count & distinct-codex claims
+    "tahrif-explicit": [
+        "سبعة عشر الف اية",
+        "اربعة ارباع",
+        "القران اثلاثا",
+        "مصحف فاطمة",
+        "جمع القران",
+        "ما جمع القران كله",
+        "القران الذي جاء به جبرئيل",
+        "مصحف امير المؤمنين",
+        "قران علي",
+        "اسقط من القران",
+        "سقط من القران",
+        "حذف من القران",
+        "نقص من القران",
+        "نقصان في القران",
+        "زيادة في القران",
+        "تحريف القران",
+        "تحريف كتاب الله",
+        "تبديل القران",
+        "غيروا كتاب الله",
+        "بدلوا كتاب الله",
+        "غيروا القران",
+        "بدلوا القران",
+        "حرفوا",
+        "محا اسم",
+        "محوا",
+        "لو قرئ القران كما انزل",
+        "اذهبوا",
+    ],
+    # Pillar 2 — Sweep T2: `هكذا نزلت` / variant-reading & wording-insertion formulations
+    "tahrif-hakadha-qiraat": [
+        "هكذا نزلت",
+        "هكذا انزلت",
+        "هكذا نزل",
+        "هكذا انزل",
+        "هكذا والله",
+        "هكذا هي في مصحف",
+        "في قراءتنا",
+        "قرا ابو عبد الله",
+        "قرا ابو جعفر",
+        "في قراءة ابي عبد الله",
+        "قراءة علي",
+        "قراءة امير المؤمنين",
+        "في مصحف علي",
+        "بولاية علي هكذا",
+        "قرا هذه الاية",
+    ],
+    # Pillar 2 — Sweep T3: Counter-evidence (preservation, recite-as-people, Qur'an criterion)
+    "tahrif-counter-preservation": [
+        "اقرا كما يقرا الناس",
+        "اقرءوا كما علمتم",
+        "كما يقرا الناس",
+        "وافق كتاب الله",
+        "خالف كتاب الله",
+        "ما وافق كتاب الله",
+        "فخذوا بما وافق كتاب الله",
+        "اعرضوه على كتاب الله",
+        "اعرضوه على القران",
+        "القران واحد",
+        "نزل القران على حرف",
+        "كذبوا اعداء الله",
+        "لا ياتيه الباطل",
+        "ما بين الدفتين",
+        "بين اللوحين",
+        "كتاب الله بين اظهركم",
+    ],
 }
 
 # Optional precision regexes per surgical claim preset (applied on normalised matn_norm)
@@ -271,7 +338,62 @@ SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
             r")"
         )
     ),
+    "tahrif-explicit": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"سبع[ةه]\s+عشر\s+الف\s+اي[ةه]|"
+            r"مصحف\s+فاطم[ةه]|مصحف\s+امير\s+المومنين|مصحف\s+علي|"
+            r"القران\s+الذي\s+جاء\s+به\s+جبر|"
+            r"لو\s+قري\s+القران\s+كما\s+انزل|"
+            r"ما\s+ادعي\s+احد.{0,50}جمع\s+القران|"
+            r"جمع\s+القران.{0,60}(?:كله|الا\s+الائم|الا\s+الاوصياء|كما\s+انزل|علي\s+ما\s+انزل|علي\s+بن\s+ابي\s+طالب)|"
+            r"(?:نزل\s+القران|القران).{0,40}(?:اربع[ةه]\s+ارباع|اثلاثا)|"
+            r"(?:اربع[ةه]\s+ارباع|اثلاثا).{0,40}القران|"
+            r"(?:تحريف|تبديل|نقصان|زيادة).{0,35}(?:القران|كتاب\s+الله|المصحف)"
+            r")"
+        )
+    ),
+    "tahrif-hakadha-qiraat": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"هكذا\s+(?:نزلت|انزلت|نزل\s+بها|انزلها|انزل\s+الله|والله\s+نزلت|و\s+الله\s+نزلت|هي\s+في\s+مصحف|نزل\s+جبر)|"
+            r"(?:نزل|نزلت|انزل|انزلت)\s+(?:جبر[ئي]يل|الله|بها|بهذه\s+الاي[ةه]|هذه\s+الاي[ةه]).{0,65}هكذا|"
+            r"في\s+قراءتنا|"
+            r"في\s+قراء[ةه]\s+(?:ابي\s+عبد\s+الله|ابي\s+جعفر|علي|امير\s+المومنين)|"
+            r"قراء[ةه]\s+(?:علي|امير\s+المومنين)|"
+            r"في\s+مصحف\s+علي|"
+            r"بولاي[ةه]\s+علي.{0,30}هكذا|"
+            r"(?:قرا|يقرا)\s+(?:ابو\s+عبد\s+الله|ابو\s+جعفر|امير\s+المومنين|الرضا)\s+(?:ع\s+)?(?:هذه\s+الاي|قوله|قول\s+الله)?|"
+            r"قرا\s+هذه\s+الاي[ةه]"
+            r")"
+        )
+    ),
+    "tahrif-counter-preservation": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"اقرا\s+كما\s+يقرا\s+الناس|اقر[ءؤ]وا\s+كما\s+علمتم|كما\s+يقرا\s+الناس|"
+            r"(?:وافق|يوافق|خالف|يخالف).{0,30}(?:كتاب\s+الله|القران)|"
+            r"اعرضوه\s+علي\s+(?:كتاب\s+الله|القران)|"
+            r"القران\s+واحد|نزل\s+القران\s+علي\s+حرف\s+واحد|"
+            r"كذبوا\s+اعداء\s+الله.{0,80}(?:حرف\s+واحد|سبع[ةه]\s+احرف)|"
+            r"لا\s+ياتيه\s+الباطل|"
+            r"(?:ما\s+)?بين\s+(?:الدفتين|اللوحين)|"
+            r"كتاب\s+الله\s+بين\s+اظهركم"
+            r")"
+        )
+    ),
 }
+
+_TAHRIF_OMISSION_VERB_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:اسقط|سقط|حذف|محا|محوا|غيروا|بدلوا|حرفوا|حرفوه|اذهبوا|نقص|زيادة)"
+    )
+)
+_QURAN_SCRIPTURE_CUE_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:القران|كتاب\s+الله|المصحف|مصحف|اي[ةه]|ايات|سور[ةه]|التنزيل|كما\s+انزل|اسم\s+علي)"
+    )
+)
 
 
 def _strip_inline_hamish(text: str) -> str:
@@ -296,6 +418,13 @@ def _matches_preset_filter(topic_preset: str | None, matn_norm: str) -> bool:
         return bool(
             _CLAIM_B_MULTI_IMAM_RE.search(matn_norm)
             and _LIST_SUCCESSION_CUE_RE.search(matn_norm)
+        )
+    # For T1 explicit omission/alteration, require explicit omission/alteration verb
+    # co-occurring with Qur'anic/scriptural context (excluding unrelated fiqh drops).
+    if topic_preset == "tahrif-explicit":
+        return bool(
+            _TAHRIF_OMISSION_VERB_RE.search(matn_norm)
+            and _QURAN_SCRIPTURE_CUE_RE.search(matn_norm)
         )
     return False
 
@@ -342,12 +471,12 @@ _TEXTUAL_GAP_KINDS = frozenset(
 # criticism, and doctrinal/sectarian labels without collapsing them)
 _TAWTHIQ_RE = re.compile(
     normalise_arabic_persian(
-        r"(?:ثقة|ثبت|اوثق الناس|معتمد|صادق اللهجة|صادق فيما يرويه|صادق|صدوق|صحيح الحديث|لا باس به|عين من عيون|عين\b|جليل القدر ثقة)"
+        r"(?:ثقة|ثقتهم|وثقتهم|ثبت|اوثق الناس|اوثق اهل زمانه|معتمد|صادق اللهجة|صادق فيما يرويه|صادق|صدوق|صحيح الحديث|لا باس به|عين من عيون|عين\b|جليل القدر ثقة|وجه اصحابنا)"
     )
 )
 _TADIF_RE = re.compile(
     normalise_arabic_persian(
-        r"(?:ضعيف|يضعفه|كذاب|وضاع|يضع الحديث|متروك الحديث|متروك|فاسد الرواية|فاسد المذهب والرواية|مضطرب|مختلط|لا يعتمد|منكر الحديث|معدن التخليط|ردي الحديث|غال كذاب|ضعفوه)"
+        r"(?:(?<!عن )(?<!ب)ضعيف|يضعفه|كذاب|وضاع|يضع الحديث|متروك الحديث|متروك|فاسد الرواية|فاسد المذهب والرواية|مضطرب|مختلط(?!ة)|لا يعتمد|منكر الحديث|معدن التخليط|ردي الحديث|غال كذاب|ضعفوه)"
     )
 )
 _DOCTRINAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1121,12 +1250,12 @@ def _compute_sensitivity_mode(
     }
 
 
-_RIJAL_BIO_MAX_PAGE: dict[str, int] = {
-    "14028": 462,  # Najashi alphabetical index begins at p. 463
-    "12146": 452,  # Rijal al-Tusi indexes begin at p. 453
-    "14010": 284,  # Fihrist route-rating appendix begins at p. 285
-    "27444": 126,  # Ibn al-Ghada'iri indexes begin at p. 127
-    "14022": 446,  # Khulasa indexes begin at p. 447
+_RIJAL_BIO_PAGE_RANGE: dict[str, tuple[int, int]] = {
+    "14028": (7, 462),   # Najashi bio text pp. 7-462 (index starts p. 463)
+    "12146": (21, 452),  # Rijal al-Tusi bio text pp. 21-452 (intro <21, index >=453)
+    "14010": (34, 284),  # Fihrist bio text pp. 34-284 (editor intro <34, route appendix >=285)
+    "27444": (36, 126),  # Ibn al-Ghada'iri bio text pp. 36-126 (intro <36, index >=127)
+    "14022": (47, 446),  # Khulasa bio text pp. 47-446 (intro <47, index >=447)
 }
 _EXT_RIJAL_BOOK_TO_SBID: dict[str, str] = {
     "ext-rijal-al-najashi": "14028",
@@ -1177,7 +1306,7 @@ _ENTRY_HEADING_BEFORE_RE = re.compile(
     r"(?:^|\n|[\[\(]\s*[0-9٠-٩۰-۹]+\s*[\]\)]|[0-9٠-٩۰-۹]{1,4}\s*[-–ـ.]\s*|[0-9٠-٩۰-۹]{1,4}\s+)\s*$"
 )
 _NEXT_ENTRY_BOUNDARY_RE = re.compile(
-    r"(?:\[\s*[0-9٠-٩۰-۹]{1,4}\s*\]|\n\s*[0-9٠-٩۰-۹]{1,4}\s*[-–ـ])"
+    r"(?:\[\s*[0-9٠-٩۰-۹]{1,4}\s*\]|(?:^|[\s.])\s*[0-9٠-٩۰-۹]{2,4}\s*[-–ـ]\s*[0-9٠-٩۰-۹]{1,4}\s|\n\s*[0-9٠-٩۰-۹]{1,4}\s*[-–ـ])"
 )
 _FIHRIST_BOOK_CUE_RE = re.compile(
     normalise_arabic_persian(r"(?:له كتاب|له كتب|له اصل|اخبرنا به|رويناه)")
@@ -1492,7 +1621,7 @@ def _programmatic_rijal_join(
                 if not candidate_phrases:
                     candidate_phrases = book_keys[:2]
 
-                max_bio_page = _RIJAL_BIO_MAX_PAGE.get(sbid, 10**9)
+                min_bio_page, max_bio_page = _RIJAL_BIO_PAGE_RANGE.get(sbid, (1, 10**9))
                 best_match: tuple[int, Page, str, str, int] | None = None
 
                 for q_phrase in candidate_phrases:
@@ -1507,7 +1636,7 @@ def _programmatic_rijal_join(
                             )
                             book_route_ratings.setdefault("14010", app_ex[:240])
                             continue
-                        if pnum > max_bio_page:
+                        if pnum < min_bio_page or pnum > max_bio_page:
                             continue
 
                         raw = pg.text_raw or ""
