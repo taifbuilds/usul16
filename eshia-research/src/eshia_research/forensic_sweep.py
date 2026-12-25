@@ -32,6 +32,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import datetime as dt
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -101,9 +102,9 @@ _RIJAL_LABELS = {
     "14036": "Mu'jam (14036)",
 }
 
-# Built-in comprehensive Arabic query presets (precise multi-word phrases to
-# avoid unrelated homographs such as ghība/backbiting, night-prayer qā'im, or
-# cosmological Lawḥ wa-l-Qalam while maintaining 100% recall of the target corpus)
+# Built-in comprehensive Arabic query presets + surgical precision content filters
+# so off-topic noise (e.g. longevity parables, tafwid, anti-Waqifi polemics,
+# backbiting/night-prayer) cannot pollute targeted claim sweeps.
 SWEEP_PRESETS: dict[str, list[str]] = {
     "twelve_imams_ghayba": [
         "اثنا عشر اماما",
@@ -143,17 +144,147 @@ SWEEP_PRESETS: dict[str, list[str]] = {
         "اراني ابو محمد ابنه",
         "سمي رسول الله",
     ],
+    # Claim A: Reports explicitly stating the number twelve (or competing numerical counts)
+    "twelve-count": [
+        "اثنا عشر اماما",
+        "اثني عشر اماما",
+        "اثنا عشر اميرا",
+        "اثنا عشر خليفة",
+        "اثنا عشر مهديا",
+        "اثنا عشر محدثا",
+        "اثنا عشر نقيبا",
+        "اثني عشر نقيبا",
+        "اثنا عشر وصيا",
+        "اثنا عشر من اهل بيتي",
+        "اثنا عشر من قريش",
+        "الاثنا عشر الائمة",
+        "احد عشر من ولده",
+        "احد عشر من صلبي",
+        "احد عشر مهديا",
+        "احد عشر نقيبا",
+        "تسعة ائمة بعد الحسين",
+        "تسعة من ولد الحسين",
+        "تسعة من صلب الحسين",
+        "سبعة اوصياء",
+    ],
+    # Claim B: Complete named Twelve-Imam lists (Lawh, Khidr, Muqtadab, Kifaya, etc.)
+    "twelve-named-list": [
+        "لوح فاطمة",
+        "اللوح الذي",
+        "اسماء الاوصياء",
+        "اسم ابي واسم بعلي",
+        "الخضر",
+        "من ولد الحسن لا يكنى",
+        "لا يكنى ولا يسمى",
+        "الحسن بن علي والخلف",
+        "علي بن محمد والحسن بن علي",
+        "ابنه م ح م د",
+        "اكمل ذلك بابنه",
+        "ثلاثة اسماؤهم علي",
+        "اربعة اسماؤهم علي",
+        "اربعة محمدون",
+        "سمى الائمة",
+        "اولهم علي بن ابي طالب واخرهم",
+    ],
+    # Claim C: Birth, direct sightings, concealment & counter-reports of denial / naming prohibition
+    "twelfth-birth-sightings": [
+        "ولد لابي محمد",
+        "اراني ابو محمد ابنه",
+        "ولد لنا مولود",
+        "مولد القائم",
+        "مولد صاحب الزمان",
+        "رايت صاحب الزمان",
+        "رايت القائم",
+        "الخلف الصالح",
+        "صاحب هذا الامر لا يسميه",
+        "لا يسميه باسمه",
+        "مضى ولم يخلف",
+        "لم يخلف ولدا",
+        "لا ولد له",
+        "مات ولم يخلف",
+        "لا خلف له",
+        "قبل الحيرة",
+        "الغيبة التامة",
+        "الغيبة الطويلة",
+        "له غيبتان",
+        "قلت للعمري",
+        "عثمان بن سعيد العمري",
+        "محمد بن عثمان العمري",
+        "ابو عمرو العمري",
+        "سمي رسول الله",
+    ],
 }
 
-# Normalised filler words stripped before matn shingling
+# Optional precision regexes per surgical claim preset (applied on normalised matn_norm)
+SWEEP_PRESET_FILTERS: dict[str, re.Pattern[str]] = {
+    "twelve-count": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"اثن[اي]\s+عشر\s+(?:امام|امير|خليف|مهدي|محدث|نقيب|وصي|من\s+اهل\s+بيت|من\s+قريش|قائم|حج|سيدا|خلف|رجلا\s+من)|"
+            r"الاثنا\s+عشر\s+الائم|"
+            r"احد\s+عشر\s+(?:من\s+ولد|من\s+صلب|مهدي|امام|نقيب|وصي)|"
+            r"تسع[ةه]\s+(?:ائم|ايم|من\s+ولد\s+الحسين|من\s+صلب\s+الحسين|بعد\s+الحسين)|"
+            r"سبع[ةه]\s+اوصياء"
+            r")"
+        )
+    ),
+    "twelve-named-list": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"لوح\s+فاطم|اللوح\s+الذي|اسماء\s+الاوصياء|اسم\s+ابي\s+واسم\s+بعلي|"
+            r"لا\s+يكني\s+ولا\s+يسمي|م\s*ح\s*م\s*د|اكمل\s+ذلك\s+بابنه|"
+            r"(?:الحسن\s+بن\s+علي|ابو\s+محمد).{0,90}(?:الخلف|الحج[ةه]|القائم|ابنه)|"
+            r"علي\s+بن\s+محمد.{0,70}الحسن\s+بن\s+علي|"
+            r"موسي\s+بن\s+جعفر.{0,90}علي\s+بن\s+موسي.{0,90}محمد\s+بن\s+علي|"
+            r"(?:ثلاث[ةه]|اربع[ةه])\s+اسماوهم\s+علي|اربع[ةه]\s+محمد|"
+            r"اولهم\s+علي\s+بن\s+ابي\s+طالب.{0,120}(?:واخرهم|التاسع|القائم|الحسن)"
+            r")"
+        )
+    ),
+    "twelfth-birth-sightings": re.compile(
+        normalise_arabic_persian(
+            r"(?:"
+            r"اراني\s+ابو\s+محمد\s+ابنه|ولد\s+لابي\s+محمد|ولد\s+لنا\s+مولود|"
+            r"مولد\s+(?:القائم|صاحب)|الخلف\s+الصالح|لا\s+يسميه\s+باسمه|"
+            r"مضي\s+ولم\s+يخلف|لم\s+يخلف\s+ولدا|لا\s+ولد\s+له|مات\s+ولم\s+يخلف|لا\s+خلف\s+له|"
+            r"قبل\s+الحير|له\s+غيبتان|الغيبة\s+(?:الطويل|التام)|"
+            r"قلت\s+للعمري|عثمان\s+بن\s+سعيد\s+العمري|محمد\s+بن\s+عثمان\s+العمري|ابو\s+عمرو\s+العمري|"
+            r"رايت\s+(?:صاحب\s+الزمان|القائم|ابنه)|راي\s+صاحب\s+الزمان|"
+            r"سمي\s+رسول\s+الله"
+            r")"
+        )
+    ),
+}
+
+# Normalised filler words & wrappers stripped before matn shingling
 _HONORIFIC_STRIP_RE = re.compile(
     normalise_arabic_persian(
         r"(?:صلى الله عليه واله وسلم|صلى الله عليه واله|صلى الله عليه وسلم|"
         r"عليه السلام|عليها السلام|عليهما السلام|عليهم السلام|صلوات الله عليه|"
-        r"رضي الله عنه|رحمه الله|عز وجل|تبارك وتعالى|سبحانه وتعالى|جل جلاله)"
+        r"رضي الله عنه|رحمه الله|قدس الله روحه|عجل الله فرجه|"
+        r"عز وجل|تبارك وتعالى|سبحانه وتعالى|جل جلاله)"
     )
 )
+_BARE_HONORIFIC_RE = re.compile(r"(?:^|\s)[عص](?=\s|$)")
+_LEADING_MATN_WRAPPER_RE = re.compile(
+    r"^(?:"
+    + normalise_arabic_persian(
+        r"(?:قال|قالت|قالا|قلت|سالت|سالته|سمعت\s+\S+(?:\s+\S+){0,3}\s+يقول|انه\s+قال|انها\s+قالت|ان\s+رسول\s+الله\s+قال)"
+    )
+    + r"\s*[:،]?\s*)+"
+)
 _NON_WORD_RE = re.compile(r"[^\u0600-\u06ff\s]+")
+_ARABIC_STOPWORDS = frozenset(
+    normalise_arabic_persian(w)
+    for w in (
+        "في", "من", "على", "إلى", "عن", "أن", "إن", "قال", "كان", "ما", "لا",
+        "هذا", "هذه", "التي", "الذي", "الذين", "هو", "هي", "هم", "له", "لها",
+        "لهم", "به", "بها", "بهم", "الله", "يا", "ثم", "أو", "قد", "وقد",
+        "فقال", "قلت", "قالوا", "حتى", "إلا", "بعد", "قبل", "عند", "ذلك",
+        "تلك", "كما", "بما", "فإن", "وإن", "ولا", "فلا", "ومن", "وفي", "وعلى",
+        "أبو", "أبي", "بن", "ابن", "عليه", "السلام",
+    )
+)
 _TEXTUAL_GAP_KINDS = frozenset(
     {
         "irsal_raf",
@@ -203,6 +334,7 @@ class SweepNode:
     collective_key: str | None = None
     prior_inferred_person_id: int | None = None
     prior_rule: str | None = None
+    resolution_rule: str | None = None
 
 
 @dataclass
@@ -218,6 +350,7 @@ class SweepChain:
     gap_markers: list[str]
     nodes: list[SweepNode]
     family_id: int = -1
+    paraphrase_cluster_id: int = -1
     classification: str = ""
     classification_reasons: list[str] = field(default_factory=list)
 
@@ -240,9 +373,10 @@ class SweepReport:
     matched_queries: list[str] = field(default_factory=list)
     chains: list[SweepChain] = field(default_factory=list)
     family_id: int = -1
+    paraphrase_cluster_id: int = -1
     words: list[str] = field(default_factory=list)
-    shingles5: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
     shingles3: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
+    shingles2: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
 
 
 def _stratum_bucket(death_ah: int | None) -> str:
@@ -261,7 +395,10 @@ def _stratum_bucket(death_ah: int | None) -> str:
 
 def _normalise_matn_words(matn_norm: str) -> list[str]:
     text = _HONORIFIC_STRIP_RE.sub(" ", matn_norm or "")
+    text = _BARE_HONORIFIC_RE.sub(" ", text)
     text = _NON_WORD_RE.sub(" ", text)
+    text = " ".join(text.split())
+    text = _LEADING_MATN_WRAPPER_RE.sub("", text)
     words = [w for w in text.split() if len(w) >= 2]
     return words
 
@@ -309,35 +446,47 @@ def _load_defined_rosters(db: Session) -> set[str]:
     return keys
 
 
-def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
-    """Cluster reports into narrative families via 5-gram shingle similarity.
+_SHORT_ANCHOR_KEYWORDS = frozenset(
+    normalise_arabic_persian(w)
+    for w in (
+        "اثنا", "اثني", "عشر", "احد", "تسعة", "سبعة", "لوح", "قائم",
+        "مهدي", "محدثا", "نقيبا", "يسميه", "ابنه", "اراني", "مولود", "غيبتان",
+        "الخضر", "الحيرة", "خلف", "اوصياء",
+    )
+)
 
-    Rules:
-    - >= 12 words: 5-gram Jaccard >= 0.75 OR |A ∩ B| / min(|A|, |B|) >= 0.90
-    - < 12 words: exact normalised core or 3-gram Jaccard >= 0.80 AND compatible
-      Imam endpoint or overlapping non-Ma'sum narrator.
-    Also detects `high_textual_coupling` whenever >= 2 chains in a family have
-    distinct upper transmitters yet near-identical long matn (>= 20 words).
+
+def _cluster_matns(reports: list[SweepReport]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Two-tier narrative clustering + documentary-dependence detection.
+
+    Tier 1 (Exact / near-verbatim families):
+      - >= 8 content words: 3-gram Jaccard >= 0.45 OR 3-gram containment >= 0.65
+      - < 8 content words: exact core match OR 2-gram Jaccard >= 0.65 AND
+        compatible Ma'sum endpoint, shared narrator, or shared anchor keyword.
+    Tier 2 (Paraphrase / literary-dependence clusters):
+      - TF-IDF cosine similarity >= 0.55 across Tier 1 families ->
+        `probable_paraphrase_clusters`.
+    Also flags `high_textual_coupling` whenever >= 2 chains with different upper
+    transmitters share a near-identical long matn (>= 15 words).
     """
     n = len(reports)
     if n == 0:
-        return []
+        return [], []
 
     for r in reports:
         r.words = _normalise_matn_words(r.matn_norm)
-        r.shingles5 = _make_shingles(r.words, 5)
         r.shingles3 = _make_shingles(r.words, 3)
+        r.shingles2 = _make_shingles(r.words, 2)
 
-    # Inverted index on 5-grams for fast candidate pair generation
-    inv5: dict[tuple[str, ...], list[int]] = defaultdict(list)
-    inv3_short: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    inv3: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    inv2_short: dict[tuple[str, ...], list[int]] = defaultdict(list)
     for idx, r in enumerate(reports):
-        if len(r.words) >= 12:
-            for sh in r.shingles5:
-                inv5[sh].append(idx)
-        else:
+        if len(r.words) >= 8:
             for sh in r.shingles3:
-                inv3_short[sh].append(idx)
+                inv3[sh].append(idx)
+        else:
+            for sh in r.shingles2:
+                inv2_short[sh].append(idx)
 
     parent = list(range(n))
 
@@ -352,10 +501,10 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
 
-    # Long-matn pairs (>= 12 words)
-    max_df = min(120, max(35, int(n * 0.15)))
+    # Tier 1: Long/medium matns (>= 8 words) via 3-gram Jaccard >= 0.45 or containment >= 0.65
+    max_df = min(140, max(40, int(n * 0.25)))
     pair_shared: Counter[tuple[int, int]] = Counter()
-    for sh, idxs in inv5.items():
+    for sh, idxs in inv3.items():
         if len(idxs) < 2 or len(idxs) > max_df:
             continue
         for i in range(len(idxs)):
@@ -366,18 +515,18 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
 
     coupled_pairs: set[tuple[int, int]] = set()
     for (a, b), inter in pair_shared.items():
-        sa, sb = len(reports[a].shingles5), len(reports[b].shingles5)
+        sa, sb = len(reports[a].shingles3), len(reports[b].shingles3)
         if sa == 0 or sb == 0:
             continue
         jaccard = inter / (sa + sb - inter)
         containment = inter / min(sa, sb)
-        if jaccard >= 0.75 or containment >= 0.90:
+        if jaccard >= 0.45 or containment >= 0.65:
             union(a, b)
-            if len(reports[a].words) >= 20 and len(reports[b].words) >= 20:
+            if len(reports[a].words) >= 15 and len(reports[b].words) >= 15:
                 coupled_pairs.add((a, b))
 
-    # Short-matn pairs (< 12 words): require compatible Imam endpoint or shared narrator
-    def _report_endpoints_and_narrators(r: SweepReport) -> tuple[set[int], set[int]]:
+    # Tier 1: Short matns (< 8 words) with Ma'sum/narrator/keyword anchor guard
+    def _report_anchors(r: SweepReport) -> tuple[set[int], set[int], set[str]]:
         imams: set[int] = set()
         narrs: set[int] = set()
         for ch in r.chains:
@@ -387,10 +536,11 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
                         imams.add(nd.cluster_root_id)
                     else:
                         narrs.add(nd.cluster_root_id)
-        return imams, narrs
+        kws = {w for w in r.words if w in _SHORT_ANCHOR_KEYWORDS}
+        return imams, narrs, kws
 
     short_shared: Counter[tuple[int, int]] = Counter()
-    for sh, idxs in inv3_short.items():
+    for sh, idxs in inv2_short.items():
         if len(idxs) < 2 or len(idxs) > max_df:
             continue
         for i in range(len(idxs)):
@@ -400,24 +550,28 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
                 short_shared[(a, b) if a < b else (b, a)] += 1
 
     short_meta = {
-        idx: _report_endpoints_and_narrators(r)
+        idx: _report_anchors(r)
         for idx, r in enumerate(reports)
-        if len(r.words) < 12
+        if len(r.words) < 8
     }
     for (a, b), inter in short_shared.items():
-        sa, sb = len(reports[a].shingles3), len(reports[b].shingles3)
+        sa, sb = len(reports[a].shingles2), len(reports[b].shingles2)
         if sa == 0 or sb == 0:
             continue
-        jacc3 = inter / (sa + sb - inter)
-        exact_core = reports[a].words == reports[b].words and len(reports[a].words) >= 4
-        if not (exact_core or jacc3 >= 0.80):
+        jacc2 = inter / (sa + sb - inter)
+        exact_core = reports[a].words == reports[b].words and len(reports[a].words) >= 3
+        if not (exact_core or jacc2 >= 0.65):
             continue
-        im_a, nr_a = short_meta[a]
-        im_b, nr_b = short_meta[b]
-        if (im_a and im_b and (im_a & im_b)) or (nr_a and nr_b and (nr_a & nr_b)):
+        im_a, nr_a, kw_a = short_meta[a]
+        im_b, nr_b, kw_b = short_meta[b]
+        if (
+            (im_a and im_b and (im_a & im_b))
+            or (nr_a and nr_b and (nr_a & nr_b))
+            or (kw_a and kw_b and (kw_a & kw_b))
+        ):
             union(a, b)
 
-    # Group into families
+    # Group into Tier 1 families
     groups: dict[int, list[int]] = defaultdict(list)
     for idx in range(n):
         groups[find(idx)].append(idx)
@@ -431,8 +585,6 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
             for ch in reports[idx].chains:
                 ch.family_id = fam_id
 
-        # Check high_textual_coupling: >= 2 chains with distinct upper transmitters
-        # sharing a long coupled matn pair
         upper_sigs: set[tuple[str, ...]] = set()
         has_long_coupled_pair = any(
             (a in member_set and b in member_set) for (a, b) in coupled_pairs
@@ -469,9 +621,122 @@ def _cluster_matns(reports: list[SweepReport]) -> list[dict[str, Any]]:
                 "representative_url": rep_sample.source_url,
                 "representative_snippet": " ".join(rep_sample.matn_raw.split())[:220],
                 "report_uids": [reports[i].report_uid for i in member_idxs],
+                "_member_idxs": member_idxs,
             }
         )
-    return families
+
+    # --- Tier 2: TF-IDF cosine >= 0.55 across Tier 1 families (probable_paraphrase_cluster) ---
+    f_count = len(families)
+    fam_term_counts: list[Counter[str]] = []
+    df_counter: Counter[str] = Counter()
+    for fam in families:
+        tc: Counter[str] = Counter()
+        for ridx in fam["_member_idxs"]:
+            for w in reports[ridx].words:
+                if len(w) >= 3 and w not in _ARABIC_STOPWORDS:
+                    tc[w] += 1
+        fam_term_counts.append(tc)
+        for w in tc:
+            df_counter[w] += 1
+
+    fam_vecs: list[dict[str, float]] = []
+    inv_top_terms: dict[str, list[int]] = defaultdict(list)
+    for fid, tc in enumerate(fam_term_counts):
+        if not tc:
+            fam_vecs.append({})
+            continue
+        vec: dict[str, float] = {}
+        norm_sq = 0.0
+        for w, cnt in tc.items():
+            if f_count >= 20 and df_counter[w] > int(f_count * 0.60):
+                continue
+            idf = math.log((f_count + 1.0) / (df_counter[w] + 1.0)) + 1.0
+            val = (1.0 + math.log(cnt)) * idf
+            vec[w] = val
+            norm_sq += val * val
+        if norm_sq > 0:
+            inv_norm = 1.0 / math.sqrt(norm_sq)
+            for w in list(vec.keys()):
+                vec[w] *= inv_norm
+            # Index top 18 highest-weight terms for fast candidate pair generation
+            top_terms = sorted(vec.items(), key=lambda kv: -kv[1])[:18]
+            for w, _ in top_terms:
+                inv_top_terms[w].append(fid)
+        fam_vecs.append(vec)
+
+    t2_parent = list(range(f_count))
+
+    def t2_find(x: int) -> int:
+        while t2_parent[x] != x:
+            t2_parent[x] = t2_parent[t2_parent[x]]
+            x = t2_parent[x]
+        return x
+
+    def t2_union(a: int, b: int) -> None:
+        ra, rb = t2_find(a), t2_find(b)
+        if ra != rb:
+            t2_parent[max(ra, rb)] = min(ra, rb)
+
+    cand_fam_pairs: set[tuple[int, int]] = set()
+    for w, fids in inv_top_terms.items():
+        if len(fids) < 2 or len(fids) > 120:
+            continue
+        for i in range(len(fids)):
+            a = fids[i]
+            for j in range(i + 1, len(fids)):
+                b = fids[j]
+                cand_fam_pairs.add((a, b) if a < b else (b, a))
+
+    for a, b in cand_fam_pairs:
+        va, vb = fam_vecs[a], fam_vecs[b]
+        if not va or not vb:
+            continue
+        if len(va) > len(vb):
+            va, vb = vb, va
+        dot = sum(val * vb[w] for w, val in va.items() if w in vb)
+        if dot >= 0.55:
+            t2_union(a, b)
+
+    t2_groups: dict[int, list[int]] = defaultdict(list)
+    for fid in range(f_count):
+        t2_groups[t2_find(fid)].append(fid)
+
+    paraphrase_clusters: list[dict[str, Any]] = []
+    for cid, fids in enumerate(
+        sorted(t2_groups.values(), key=lambda g: (-sum(families[f]["report_count"] for f in g), g[0]))
+    ):
+        all_ridxs: list[int] = []
+        for fid in fids:
+            families[fid]["paraphrase_cluster_id"] = cid
+            for ridx in families[fid]["_member_idxs"]:
+                reports[ridx].paraphrase_cluster_id = cid
+                for ch in reports[ridx].chains:
+                    ch.paraphrase_cluster_id = cid
+                all_ridxs.append(ridx)
+        deaths = [
+            reports[i].compiler_death_ah
+            for i in all_ridxs
+            if reports[i].compiler_death_ah is not None
+        ]
+        earliest = min(deaths) if deaths else None
+        paraphrase_clusters.append(
+            {
+                "paraphrase_cluster_id": cid,
+                "tier1_family_ids": fids,
+                "tier1_family_count": len(fids),
+                "report_count": len(all_ridxs),
+                "chain_count": sum(len(reports[i].chains) for i in all_ridxs),
+                "earliest_stratum": _stratum_bucket(earliest),
+                "probable_paraphrase_cluster": len(fids) >= 2,
+                "distinct_books": sorted({reports[i].source_book_id for i in all_ridxs}),
+                "representative_snippet": families[fids[0]]["representative_snippet"],
+            }
+        )
+
+    for fam in families:
+        fam.pop("_member_idxs", None)
+
+    return families, paraphrase_clusters
 
 
 def _max_vertex_disjoint_packing(chain_vertex_sets: list[set[str]]) -> tuple[int, bool]:
@@ -535,22 +800,24 @@ def _max_vertex_disjoint_packing(chain_vertex_sets: list[set[str]]) -> tuple[int
                 mask |= 1 << local_id[nb]
             nb_mask[i] = mask
 
-        if k <= 28:
+        if k <= 18:
             best = 0
-            # Order by lowest degree for fast branch-and-bound pruning
+            steps = 0
+            step_limit = 25000
             order = sorted(range(k), key=lambda i: nb_mask[i].bit_count())
             all_mask = (1 << k) - 1
 
             def _dfs(avail_mask: int, chosen: int) -> None:
-                nonlocal best
+                nonlocal best, steps, all_exact
+                steps += 1
+                if steps > step_limit:
+                    all_exact = False
+                    return
                 if chosen > best:
                     best = chosen
                 rem = avail_mask.bit_count()
-                if chosen + rem <= best:
+                if chosen + rem <= best or avail_mask == 0:
                     return
-                if avail_mask == 0:
-                    return
-                # Pick first available node in low-degree order
                 v = -1
                 for cand in order:
                     if (avail_mask >> cand) & 1:
@@ -559,9 +826,7 @@ def _max_vertex_disjoint_packing(chain_vertex_sets: list[set[str]]) -> tuple[int
                 if v == -1:
                     return
                 v_bit = 1 << v
-                # Branch 1: include v
                 _dfs(avail_mask & ~v_bit & ~nb_mask[v], chosen + 1)
-                # Branch 2: exclude v (only if v has at least one neighbor in avail_mask)
                 if avail_mask & nb_mask[v]:
                     _dfs(avail_mask & ~v_bit, chosen)
 
@@ -631,6 +896,9 @@ def _max_vertex_disjoint_packing(chain_vertex_sets: list[set[str]]) -> tuple[int
     return total_indep, all_exact
 
 
+_REVERSIBLE_PRIOR_RULES = frozenset({"compiler_father_scope", "compiler_qummi_pillar"})
+
+
 def _compute_sensitivity_mode(
     chains: list[SweepChain],
     mode: str,
@@ -642,12 +910,17 @@ def _compute_sensitivity_mode(
     Evaluates ALL three modes over the exact same set of chains (every chain with
     >= 1 non-Ma'sum transmitter), guaranteeing monotonic worst-case compression:
         conservative >= most_probable >= max_dependence.
-    Also computes `resolved_only_independent_paths` strictly over chains that
-    have at least one explicitly resolved transmitter in `conservative` mode so
-    unresolved singleton chains never inflate proven independence.
+    Reports BOTH:
+      - per-chain `vertex_disjoint_independent_paths` (capacity 1 per internal person
+        and per `high_textual_coupling` family), AND
+      - `family_capped_independent_paths` (capacity 1 per Tier 1 narrative family, so
+        one story repeated 10 ways cannot count as > 1 independent path) +
+        `tier2_family_capped_independent_paths` (capacity 1 per Tier 2 paraphrase cluster).
     """
     all_chain_vsets: list[set[str]] = []
     resolved_only_vsets: list[set[str]] = []
+    family_capped_vsets: list[set[str]] = []
+    tier2_capped_vsets: list[set[str]] = []
     vertex_chains: dict[str, set[str]] = defaultdict(set)
     vertex_reports: dict[str, set[str]] = defaultdict(set)
     vertex_books: dict[str, set[str]] = defaultdict(set)
@@ -659,8 +932,10 @@ def _compute_sensitivity_mode(
         if not non_masum_nodes:
             continue
 
-        has_conservative_resolved = any(
-            nd.resolution_status == "resolved" and nd.cluster_root_id is not None
+        has_strict_resolved = any(
+            nd.resolution_status == "resolved"
+            and nd.cluster_root_id is not None
+            and nd.resolution_rule not in _REVERSIBLE_PRIOR_RULES
             for nd in non_masum_nodes
         )
 
@@ -673,17 +948,23 @@ def _compute_sensitivity_mode(
         for nd in non_masum_nodes:
             token_vertex: str | None = None
             is_bottleneck_trackable = True
+            is_prior_only = nd.resolution_rule in _REVERSIBLE_PRIOR_RULES
 
             if mode == "conservative":
-                if nd.resolution_status == "resolved" and nd.cluster_root_id is not None:
+                if (
+                    nd.resolution_status == "resolved"
+                    and nd.cluster_root_id is not None
+                    and not is_prior_only
+                ):
                     token_vertex = f"p:{nd.cluster_root_id}"
                 else:
-                    # Keep unmerged per chain so conservative never fabricates hidden merges
                     token_vertex = f"unres:{ch.chain_uid}:{nd.position}"
                     is_bottleneck_trackable = False
             elif mode == "most_probable":
                 if nd.resolution_status == "resolved" and nd.cluster_root_id is not None:
                     token_vertex = f"p:{nd.cluster_root_id}"
+                    if is_prior_only:
+                        prior_applied_count += 1
                 elif nd.prior_inferred_person_id is not None:
                     token_vertex = f"p:{nd.prior_inferred_person_id}"
                     prior_applied_count += 1
@@ -719,10 +1000,17 @@ def _compute_sensitivity_mode(
             signatures.add(tuple(sig_parts))
         if vset:
             all_chain_vsets.append(vset)
-            if has_conservative_resolved:
+            if has_strict_resolved:
                 resolved_only_vsets.append(vset)
+                f_vset = set(vset)
+                if ch.family_id >= 0:
+                    f_vset.add(f"fam1:{ch.family_id}")
+                family_capped_vsets.append(f_vset)
+                t2_vset = set(vset)
+                if ch.paraphrase_cluster_id >= 0:
+                    t2_vset.add(f"fam2:{ch.paraphrase_cluster_id}")
+                tier2_capped_vsets.append(t2_vset)
 
-    # Connected route components over resolved-trackable chains
     comp_parent = list(range(len(all_chain_vsets)))
 
     def find(x: int) -> int:
@@ -744,13 +1032,15 @@ def _compute_sensitivity_mode(
 
     indep_all, exact_all = _max_vertex_disjoint_packing(all_chain_vsets)
     indep_resolved, exact_resolved = _max_vertex_disjoint_packing(resolved_only_vsets)
+    indep_fam1, exact_fam1 = _max_vertex_disjoint_packing(family_capped_vsets)
+    indep_fam2, exact_fam2 = _max_vertex_disjoint_packing(tier2_capped_vsets)
 
     bottlenecks = []
     for vkey, rep_set in sorted(
         vertex_reports.items(),
         key=lambda kv: (-len(kv[1]), -len(vertex_chains[kv[0]]), kv[0]),
     ):
-        if len(rep_set) < 2 or vkey.startswith("doc_family:"):
+        if len(rep_set) < 2 or vkey.startswith(("doc_family:", "fam1:", "fam2:")):
             continue
         label = vkey
         if vkey.startswith("p:") or vkey.startswith("cand:"):
@@ -776,8 +1066,12 @@ def _compute_sensitivity_mode(
         "unique_chain_signatures": len(signatures),
         "connected_route_components": comp_count,
         "vertex_disjoint_independent_paths": indep_resolved,
+        "family_capped_independent_paths": indep_fam1,
+        "tier2_family_capped_independent_paths": indep_fam2,
         "vertex_disjoint_all_chains_upper_bound": indep_all,
         "packing_exact": exact_resolved,
+        "packing_family_capped_exact": exact_fam1,
+        "packing_tier2_exact": exact_fam2,
         "packing_all_exact": exact_all,
         "prior_inferred_links_applied": prior_applied_count,
         "top_madar_bottlenecks": bottlenecks,
@@ -856,6 +1150,7 @@ def _programmatic_rijal_join(
         tawthiq_sources: list[str] = []
         tadif_sources: list[str] = []
         doctrinal_labels: set[str] = set()
+        book_route_ratings: dict[str, str] = {}
         proof_excerpts: dict[str, dict[str, Any]] = {}
 
         # A) Primary Sprint 1 verbatim rijal texts via batched FTS5 across all 6 books
@@ -883,6 +1178,21 @@ def _programmatic_rijal_join(
                     if not cands:
                         continue
                     order_map = {pid: idx for idx, pid in enumerate(page_ids)}
+                    # In Fihrist (14010), pages >= 285 are the appended modern route-rating
+                    # table (`324 - سعيد بن غزوان. = ضعيف بأبي المفضل`). Keep those strictly
+                    # in `book_route_ratings` and prefer pages < 285 for actual biography text.
+                    if sbid == "14010":
+                        route_appendix = [p for p in cands if (p.page_number or 0) >= 285]
+                        bio_cands = [p for p in cands if (p.page_number or 0) < 285]
+                        if route_appendix:
+                            app_ex = _extract_verbatim_window(
+                                route_appendix[0].text_raw or "", [search_q], radius=160
+                            )
+                            book_route_ratings["14010"] = app_ex[:240]
+                        if not bio_cands:
+                            continue
+                        cands = bio_cands
+
                     cands.sort(
                         key=lambda p: (
                             _page_entry_priority_score(
@@ -916,15 +1226,32 @@ def _programmatic_rijal_join(
                         continue
 
                     verdict_slice = excerpt_norm[max(0, idx_hit) : max(0, idx_hit) + 280]
-                    # For Fihrist (14010), strip appended route-rating clauses
-                    # (e.g. 'طريقه ضعيف بأبي المفضل') so route criticism never
-                    # triggers personal taḍʿīf on the author/subject.
+                    # For Fihrist (14010), strictly isolate ALL route-transmission
+                    # and route-rating sentences (e.g. `طريقه إليه ضعيف بـ...`,
+                    # `= ضعيف بأبي المفضل`, `أخبرنا بكتابه`) under `book_route_ratings`
+                    # so route weakness NEVER leaks into personal `explicit_tadif_sources`.
                     if sbid == "14010":
-                        verdict_slice = re.split(
-                            normalise_arabic_persian(r"(?:اخبرنا به|اخبرنا بكتابه|وطريقه|الطريق|ضعيف ب)"),
-                            verdict_slice,
-                            maxsplit=1,
-                        )[0]
+                        route_split_re = re.compile(
+                            normalise_arabic_persian(
+                                r"(?:اخبرنا به|اخبرنا بكتابه|اخبرنا بكتبه|اخبرنا برواياته|اخبرنا بجميع|"
+                                r"وطريقه|طريقه|الطريق اليه|طريق الشيخ|رواه عنه|ضعيف ب|مجهول ب|=\s*ضعيف|=\s*مجهول)"
+                            )
+                        )
+                        parts_14010 = route_split_re.split(verdict_slice, maxsplit=1)
+                        bio_slice = parts_14010[0]
+                        if len(parts_14010) > 1:
+                            book_route_ratings.setdefault(
+                                "14010", verdict_slice[len(bio_slice) :].strip()[:240]
+                            )
+                        clean_sents = []
+                        for sent in re.split(r"[.،؛\n]+", bio_slice):
+                            if re.search(normalise_arabic_persian(r"طريق"), sent) and re.search(
+                                normalise_arabic_persian(r"(?:ضعيف|مجهول|صحيح|حسن)"), sent
+                            ):
+                                book_route_ratings.setdefault("14010", sent.strip()[:240])
+                                continue
+                            clean_sents.append(sent)
+                        verdict_slice = " ".join(clean_sents)
 
                     has_taw = bool(_TAWTHIQ_RE.search(verdict_slice))
                     has_tad = bool(_TADIF_RE.search(verdict_slice))
@@ -990,6 +1317,7 @@ def _programmatic_rijal_join(
             "early_tawthiq_sources": early_taw,
             "early_tadif_sources": early_tad,
             "doctrinal_or_sect_labels": sorted(doctrinal_labels),
+            "book_route_ratings": book_route_ratings,
             "conflicting_early_verdicts": conflicting_early,
             "unmentioned_in_early_rijal": unmentioned_early,
             "proof_excerpts": proof_excerpts,
@@ -1001,21 +1329,23 @@ def _programmatic_rijal_join(
 def _classify_chains(
     chains: list[SweepChain],
     rijal_matrix: dict[int, dict[str, Any]],
-) -> dict[str, list[dict[str, Any]]]:
-    """Classify every chain into 4 deterministic structural buckets."""
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
+    """Classify every chain into 4 deterministic structural buckets plus a split
+    reason breakdown for `conditional_only` chains."""
     buckets: dict[str, list[dict[str, Any]]] = {
         "unbroken_individually_attested": [],
         "conditional_only": [],
         "broken_by_rijal": [],
         "broken_by_gap": [],
     }
+    cond_breakdown: Counter[str] = Counter()
 
     for ch in chains:
         gap_reasons: list[str] = []
         rijal_fail_reasons: list[str] = []
         cond_reasons: list[str] = []
+        cond_cats: set[str] = set()
 
-        # 1. Textual gaps
         for gm in ch.gap_markers:
             if gm in _TEXTUAL_GAP_KINDS or gm in ("raf", "compressed_isnad"):
                 gap_reasons.append(f"chain_marker:{gm}")
@@ -1033,14 +1363,21 @@ def _classify_chains(
                 gap_reasons.append(f"unknown_person:{nd.surface_form}")
             elif nd.is_defined_collective or nd.gap_kind == "collective_iddah":
                 cond_reasons.append(f"collective_iddah:{nd.surface_form}")
+                cond_cats.add("collective_iddah")
             elif nd.resolution_status == "ambiguous":
                 cond_reasons.append(f"ambiguous_homonym:{nd.surface_form}")
+                cond_cats.add("ambiguous_homonym")
             elif nd.resolution_status != "resolved" or nd.cluster_root_id is None:
                 cond_reasons.append(f"unresolved:{nd.surface_form}")
+                cond_cats.add("unresolved_surface")
             else:
+                if nd.resolution_rule in _REVERSIBLE_PRIOR_RULES:
+                    cond_reasons.append(f"{nd.resolution_rule}:{nd.surface_form}")
+                    cond_cats.add("compiler_father_or_qummi_prior")
                 rm = rijal_matrix.get(nd.cluster_root_id)
                 if rm is None:
                     cond_reasons.append(f"no_rijal_record:{nd.surface_form}")
+                    cond_cats.add("unmentioned_or_late_only_tawthiq")
                 else:
                     early_tad = rm["early_tadif_sources"]
                     early_taw = rm["early_tawthiq_sources"]
@@ -1049,24 +1386,26 @@ def _classify_chains(
                             f"{rm['canonical_name_ar']} (early_tadif={','.join(early_tad)})"
                         )
                     elif early_tad and early_taw:
-                        # Contested early verdict (e.g. Ja'far b. Muhammad b. Malik)
                         rijal_fail_reasons.append(
                             f"{rm['canonical_name_ar']} (conflicting_early: taw={','.join(early_taw)} vs tad={','.join(early_tad)})"
                         )
                     elif not early_taw:
-                        # Unmentioned in early rijal or late-only (e.g. Ibrahim b. Hashim)
                         late_taw = [s for s in rm["explicit_tawthiq_sources"] if s not in _EARLY_RIJAL_IDS]
                         disputed_tad = [s for s in rm["explicit_tadif_sources"] if "27444" in s]
                         tag = f"late_only({','.join(late_taw)})" if late_taw else "unmentioned_in_early_rijal"
                         if disputed_tad:
                             tag += "+disputed_27444_tadif"
                         cond_reasons.append(f"{rm['canonical_name_ar']}:{tag}")
+                        if "ابراهيم بن هاشم" in normalise_arabic_persian(rm["canonical_name_ar"]):
+                            cond_cats.add("ibrahim_b_hashim")
+                        else:
+                            cond_cats.add("unmentioned_or_late_only_tawthiq")
                     else:
-                        # Has early tawthiq; check if disputed 27444 criticized them
                         if any("27444" in s for s in rm["explicit_tadif_sources"]):
                             cond_reasons.append(
                                 f"{rm['canonical_name_ar']}:disputed_27444_criticism"
                             )
+                            cond_cats.add("disputed_27444_criticism")
 
         if ch.has_mashyakha_proposal or ch.opening_type in ("block_header_inherited", "back_reference"):
             cond_reasons.append(
@@ -1074,6 +1413,7 @@ def _classify_chains(
                 if ch.has_mashyakha_proposal
                 else f"opening:{ch.opening_type}"
             )
+            cond_cats.add("mashyakha_or_inherited_opening")
         if non_masum_count == 0 and not gap_reasons:
             gap_reasons.append("no_non_masum_transmitters")
 
@@ -1086,6 +1426,8 @@ def _classify_chains(
         elif cond_reasons:
             ch.classification = "conditional_only"
             ch.classification_reasons = cond_reasons[:8]
+            for cat in cond_cats:
+                cond_breakdown[cat] += 1
         else:
             ch.classification = "unbroken_individually_attested"
             ch.classification_reasons = ["all_internal_links_early_attested_without_conflict"]
@@ -1097,12 +1439,13 @@ def _classify_chains(
                 "source_book_id": ch.source_book_id,
                 "compiler_death_ah": ch.compiler_death_ah,
                 "family_id": ch.family_id,
+                "paraphrase_cluster_id": ch.paraphrase_cluster_id,
                 "isnad_raw": ch.isnad_raw,
                 "reasons": ch.classification_reasons,
             }
         )
 
-    return buckets
+    return buckets, dict(cond_breakdown.most_common())
 
 
 def run_forensic_sweep(
@@ -1542,7 +1885,7 @@ def run_forensic_sweep(
                     if root_pid is not None:
                         referenced_person_roots.add(root_pid)
                     is_masum = (
-                        sn.resolution_rule == "explicit_masum"
+                        sn.resolution_rule in ("explicit_masum", "masum_kunya_endpoint")
                         or (
                             sn.resolved_person_id is not None
                             and st_person_kind.get(sn.resolved_person_id) == "masum"
@@ -1566,6 +1909,7 @@ def run_forensic_sweep(
                             is_masum=is_masum,
                             is_defined_collective=is_def_coll,
                             collective_key=sn.surface_norm if is_def_coll else None,
+                            resolution_rule=sn.resolution_rule,
                         )
                     )
                 rep.chains.append(
@@ -1584,6 +1928,18 @@ def run_forensic_sweep(
                 )
             reports.append(rep)
 
+    # Apply optional surgical precision filter for targeted sub-claim presets
+    preset_filter_re = SWEEP_PRESET_FILTERS.get(topic_preset or "")
+    precision_filtered_out = 0
+    if preset_filter_re is not None:
+        kept_reports: list[SweepReport] = []
+        for rep in reports:
+            if preset_filter_re.search(rep.matn_norm or ""):
+                kept_reports.append(rep)
+            else:
+                precision_filtered_out += 1
+        reports = kept_reports
+
     # Load canonical Person objects for all referenced cluster roots
     persons_by_id: dict[int, Person] = {}
     root_list = sorted(referenced_person_roots)
@@ -1592,8 +1948,8 @@ def run_forensic_sweep(
             persons_by_id[p.id] = p
     person_labels = {pid: p.canonical_name_ar for pid, p in persons_by_id.items()}
 
-    # --- 3. Matn clustering & documentary-dependence detection ---
-    families = _cluster_matns(reports)
+    # --- 3. Two-tier matn clustering & documentary-dependence detection ---
+    families, paraphrase_clusters = _cluster_matns(reports)
     coupled_family_ids = {f["family_id"] for f in families if f["high_textual_coupling"]}
     all_chains = [ch for rep in reports for ch in rep.chains]
 
@@ -1683,12 +2039,16 @@ def run_forensic_sweep(
 
     # --- 7. Programmatic Rijāl matrix join & 4-bucket chain classification ---
     non_masum_roots = {
-        pid
-        for pid in referenced_person_roots
-        if pid in persons_by_id and persons_by_id[pid].kind != "masum"
+        nd.cluster_root_id
+        for ch in all_chains
+        for nd in ch.nodes
+        if not nd.is_masum
+        and nd.cluster_root_id is not None
+        and nd.cluster_root_id in persons_by_id
+        and persons_by_id[nd.cluster_root_id].kind != "masum"
     }
     rijal_matrix = _programmatic_rijal_join(db, non_masum_roots, all_clusters, persons_by_id)
-    chain_buckets = _classify_chains(all_chains, rijal_matrix)
+    chain_buckets, conditional_breakdown = _classify_chains(all_chains, rijal_matrix)
 
     # Attach provenance URL and matn snippet to every unbroken chain (and top conditional chains)
     report_by_uid = {r.report_uid: r for r in reports}
@@ -1719,8 +2079,13 @@ def run_forensic_sweep(
             "total_reports": len(reports),
             "four_books_reports": sum(1 for r in reports if r.origin == "four_books"),
             "stage2_reports": sum(1 for r in reports if r.origin == "stage2"),
+            "off_topic_filtered_out": precision_filtered_out,
             "total_chains": len(all_chains),
             "unique_narrative_families": len(families),
+            "tier2_paraphrase_clusters": len(paraphrase_clusters),
+            "probable_paraphrase_merged_clusters": sum(
+                1 for pc in paraphrase_clusters if pc["probable_paraphrase_cluster"]
+            ),
             "high_textual_coupling_families": len(coupled_family_ids),
             "unique_resolved_narrators_audited": len(rijal_matrix),
             "books_represented_count": len(books_by_count),
@@ -1732,6 +2097,7 @@ def run_forensic_sweep(
             "chain_classification_counts": {
                 k: len(v) for k, v in chain_buckets.items()
             },
+            "conditional_reason_breakdown": conditional_breakdown,
         },
         "chronology": chronology,
         "gap_taxonomy": gap_taxonomy,
@@ -1744,11 +2110,13 @@ def run_forensic_sweep(
             "unbroken_individually_attested": chain_buckets["unbroken_individually_attested"],
             "conditional_only_sample": chain_buckets["conditional_only"][:100],
             "conditional_only_total": len(chain_buckets["conditional_only"]),
+            "conditional_reason_breakdown": conditional_breakdown,
             "broken_by_rijal_sample": chain_buckets["broken_by_rijal"][:60],
             "broken_by_rijal_total": len(chain_buckets["broken_by_rijal"]),
             "broken_by_gap_total": len(chain_buckets["broken_by_gap"]),
         },
         "top_narrative_families": families[:60],
+        "top_paraphrase_clusters": paraphrase_clusters[:40],
         "rijal_matrix": list(rijal_matrix.values()),
     }
 
@@ -1779,7 +2147,8 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
     lines.append(f"| Stage 2 staged primary reports | {s['stage2_reports']:,} |")
     lines.append(f"| Total parsed chains | **{s['total_chains']:,}** |")
     lines.append(f"| Distinct primary books represented | {s['books_represented_count']} |")
-    lines.append(f"| Collapsed unique narrative families | **{s['unique_narrative_families']:,}** |")
+    lines.append(f"| Collapsed unique narrative families (Tier 1: 3-gram) | **{s['unique_narrative_families']:,}** |")
+    lines.append(f"| Merged paraphrase clusters (Tier 2: TF-IDF ≥ 0.55) | **{s['tier2_paraphrase_clusters']:,}** ({s['probable_paraphrase_merged_clusters']:,} multi-family merges) |")
     lines.append(f"| Families flagged `high_textual_coupling` | **{s['high_textual_coupling_families']:,}** |")
     lines.append(f"| Unique resolved non-Maʿṣūm narrators audited in Rijāl join | **{s['unique_resolved_narrators_audited']:,}** |")
     lines.append("")
@@ -1830,14 +2199,15 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
 
     lines.append("## 4. Sensitivity Analysis & Vertex-Disjoint Independent Paths")
     lines.append("")
-    lines.append("| Mode | Resolved Chains | All Chains w/ Narrators | Unique Signatures | Route Components | Vertex-Disjoint Paths (Resolved) | All-Chains Upper Bound | Exact? |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("| Mode | Resolved Chains | All Chains w/ Narrators | Unique Signatures | Route Components | Per-Chain Vertex-Disjoint | Family-Capped (Tier 1, cap 1/fam) | Family-Capped (Tier 2) | All-Chains Upper Bound |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for mode in ("conservative", "most_probable", "max_dependence"):
         sm = sens[mode]
         lines.append(
             f"| `{mode}` | {sm['chains_with_resolved_vertices']:,} | {sm['chains_with_internal_vertices']:,} | "
             f"{sm['unique_chain_signatures']:,} | {sm['connected_route_components']:,} | "
-            f"**{sm['vertex_disjoint_independent_paths']:,}** | {sm['vertex_disjoint_all_chains_upper_bound']:,} | {sm['packing_exact']} |"
+            f"**{sm['vertex_disjoint_independent_paths']:,}** | **{sm['family_capped_independent_paths']:,}** | "
+            f"**{sm['tier2_family_capped_independent_paths']:,}** | {sm['vertex_disjoint_all_chains_upper_bound']:,} |"
         )
     lines.append("")
 
@@ -1863,6 +2233,16 @@ def render_sweep_markdown(result: dict[str, Any], *, title: str | None = None) -
     ):
         lines.append(f"| `{bucket}` | **{cc.get(bucket, 0):,}** |")
     lines.append("")
+
+    cond_bd = s.get("conditional_reason_breakdown") or {}
+    if cond_bd:
+        lines.append("### `conditional_only` Breakdown (chains may carry >1 condition)")
+        lines.append("")
+        lines.append("| Condition Category | Chains Affected |")
+        lines.append("|---|---:|")
+        for cat, cnt in cond_bd.items():
+            lines.append(f"| `{cat}` | {cnt:,} |")
+        lines.append("")
 
     if result["top_rijal_killers"]:
         lines.append("### Top Rijāl Chain-Breaking Transmitters")

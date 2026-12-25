@@ -46,6 +46,7 @@ from eshia_research.isnad.tokenizer import (
 from eshia_research.models import (
     Book,
     Page,
+    Person,
     StagedChain,
     StagedChainNode,
     StagedReport,
@@ -108,7 +109,63 @@ COMPILER_DEATH_AH: dict[str, int] = {
 }
 
 _AMALI_BOOK_IDS = frozenset({"15033", "15035", "27725"})
+_SADUQ_BOOK_IDS = frozenset(
+    {
+        "27045",
+        "15046",
+        "14032",
+        "15257",
+        "10107",
+        "15339",
+        "15151",
+        "15033",
+        "27040",
+        "15197",
+        "15213",
+        "15254",
+    }
+)
 _SADUQ_COMMENTARY_BOOK_IDS = frozenset({"15046", "27045", "14032", "15257", "10107", "15339"})
+_QUMMI_COMPILATION_BOOK_IDS = frozenset(
+    {
+        "70349",
+        "15220",
+        "15084",
+        "27045",
+        "15046",
+        "14032",
+        "15257",
+        "10107",
+        "15339",
+        "15151",
+        "15033",
+        "27040",
+        "15197",
+        "15213",
+        "15254",
+        "86827",
+        "15136",
+        "15101",
+        "12015",
+        "27041",
+    }
+)
+# Divider-less footnote & editorial cross-reference lines (e.g. `2 عن الفقيه و الكمال`)
+_DIVIDERLESS_FOOTNOTE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:\[\s*[0-9٠-٩۰-۹]+\s*\]|[0-9٠-٩۰-۹]{1,3})\s*(?:[-.)]?\s*)?"
+    r"(?:عن\s+(?:الفقيه|الكمال|البحار|الكافي|التهذيب|الاستبصار|الغيبة|الخصال|العيون|الأمالي|حلية|تبصرة|إثبات|الإرشاد)|"
+    r"في\s+(?:الفقيه|الكمال|البحار|الكافي|بعض\s+النسخ|المطبوعة|حلية|تبصرة|نسخة)|"
+    r"أخرجه|رواه\s+المجلسي|راجع\s+|انظر\s+|تقدم\s+في|يأتي\s+في|و\s*في\s+حلية\s+الأبرار|و\s*تبصرة\s+الولي)"
+    r"|این\s+صفحه\s+در\s+کتاب\s+اصلی"
+    r"|هذه\s+الصفحة\s+فارغة"
+    r")"
+)
+_EDITORIAL_ISNAD_JUNK_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:عن الفقيه|عن الكمال|عن البحار|عن الكافي|في حلية الابرار|تبصرة الولي|في بعض النسخ|هذه الصفحة فارغة|اين صفحه در كتاب اصلي|كتابنا هذا)"
+    )
+)
 _ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _CHAR_NORM_MAP = str.maketrans(
     {
@@ -290,16 +347,25 @@ class Stage2RunStats:
 
 
 def _strip_page_footnotes(raw: str) -> str:
-    """Remove trailing apparatus footnote lines while keeping main body verbatim."""
+    """Remove trailing apparatus footnote lines and divider-less cross-reference notes."""
     if not raw:
         return ""
     lines = raw.splitlines()
-    # eShia pages often place footnote bodies after a separator line of dashes/underscores
+    # 1. Cut at explicit horizontal divider line (dashes/underscores)
+    cut = len(lines)
     for idx, line in enumerate(lines):
         s = line.strip()
         if len(s) >= 8 and set(s) <= {"_", "-", "ـ", "—", "–", "="}:
-            return "\n".join(lines[:idx]).strip()
-    return raw.strip()
+            cut = idx
+            break
+    body_lines = lines[:cut]
+    # 2. Drop stray divider-less footnote / blank-page editorial apparatus lines
+    cleaned_lines: list[str] = []
+    for line in body_lines:
+        if _DIVIDERLESS_FOOTNOTE_LINE_RE.match(line):
+            continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines).strip()
 
 
 def _classify_page_layer(
@@ -550,20 +616,169 @@ def _detect_opening_type(
     return "full"
 
 
+@dataclass
+class Stage2PillarContext:
+    """Deterministic lookup for unanimous Stage 2 pillars, Ma'sum kunyas, and speaker fathers."""
+
+    unanimous_pillars: dict[str, int] = field(default_factory=dict)
+    qummi_pillars: dict[str, int] = field(default_factory=dict)
+    compiler_fathers: dict[str, int] = field(default_factory=dict)  # source_book_id -> father cluster root
+    narrator_fathers: dict[int, int] = field(default_factory=dict)  # narrator cluster root -> father cluster root
+    masum_ids: dict[str, int] = field(default_factory=dict)  # key -> masum person_id
+
+
+def _build_stage2_pillar_context(
+    db: Session, clusters: dict[int, set[int]]
+) -> Stage2PillarContext:
+    ctx = Stage2PillarContext()
+
+    def _find_person_root(like_ar: str, *, kind: str | None = None) -> int | None:
+        stmt = select(Person).where(
+            Person.canonical_name_norm.like(f"%{normalise_arabic_persian(like_ar)}%")
+        )
+        if kind:
+            stmt = stmt.where(Person.kind == kind)
+        p = db.scalar(stmt.order_by(Person.id).limit(1))
+        if p is None:
+            return None
+        return min(clusters.get(p.id, {p.id}))
+
+    # Ma'sum endpoints
+    for key, pat in (
+        ("prophet", "النبي محمد"),
+        ("ali", "علي بن أبي طالب"),
+        ("hasan", "الحسن بن علي المجتبى"),
+        ("husayn", "الحسين بن علي"),
+        ("sajjad", "علي بن الحسين زين العابدين"),
+        ("baqir", "محمد بن علي الباقر"),
+        ("sadiq", "جعفر بن محمد الصادق"),
+        ("kazim", "موسى بن جعفر الكاظم"),
+        ("rida", "علي بن موسى الرضا"),
+        ("jawad", "محمد بن علي الجواد"),
+        ("hadi", "علي بن محمد الهادي"),
+        ("askari", "الحسن بن علي العسكري"),
+        ("mahdi", "الحجة المهدي"),
+    ):
+        pid = _find_person_root(pat, kind="masum")
+        if pid is not None:
+            ctx.masum_ids[key] = pid
+
+    # Unanimous classical pillars (avoiding false ambiguity from unmerged Mu'jam stubs)
+    pillar_specs: list[tuple[tuple[str, ...], str]] = [
+        (("سعد بن عبد الله", "سعد بن عبد الله الاشعري", "سعد بن عبد الله القمي"), "سعد بن عبد الله بن أبي خلف"),
+        (("احمد بن محمد بن عيسي", "احمد بن محمد بن عيسي الاشعري", "احمد بن محمد بن عيسي القمي"), "أحمد بن محمد بن عيسى الأشعري"),
+        (("محمد بن ابي عمير", "ابن ابي عمير"), "محمد بن أبي عمير"),
+        (("الحسن بن محبوب", "ابن محبوب"), "الحسن بن محبوب"),
+        (("ابي حمزة الثمالي", "ابو حمزة الثمالي", "ابا حمزة الثمالي"), "ثابت بن دينار"),
+        (("علي بن ابراهيم", "علي بن ابراهيم بن هاشم"), "علي بن إبراهيم بن هاشم"),
+        (("عبد الله بن جعفر الحميري", "عبد الله بن جعفر"), "عبد الله بن جعفر الحميري"),
+        (("محمد بن الحسن الصفار", "الصفار"), "محمد بن الحسن بن فروخ"),
+        (("ابراهيم بن هاشم",), "إبراهيم بن هاشم أبو إسحاق"),
+        (("الحسين بن سعيد", "الحسين بن سعيد الاهوازي"), "الحسين بن سعيد الأهوازي"),
+        (("صفوان بن يحيي",), "صفوان بن يحيى"),
+        (("محمد بن الحسن بن احمد بن الوليد", "ابن الوليد"), "محمد بن الحسن بن أحمد بن الوليد"),
+        (("زرارة بن اعين", "زرارة"), "زرارة بن أعين"),
+    ]
+    for forms, canon_like in pillar_specs:
+        root = _find_person_root(canon_like)
+        if root is not None:
+            for f in forms:
+                ctx.unanimous_pillars[_n(f)] = root
+
+    # Compiler-scoped Qummi pillar (reversible in sensitivity modes)
+    attar_root = _find_person_root("محمد بن يحيى أبو جعفر العطار") or _find_person_root("محمد بن يحيى العطار")
+    if attar_root is not None:
+        ctx.qummi_pillars[_n("محمد بن يحيى")] = attar_root
+
+    # Speaker-scoped fathers (`compiler_father_scope`, reversible in sensitivity modes)
+    ali_babawayh = _find_person_root("علي بن الحسين بن موسى بن بابويه")
+    if ali_babawayh is not None:
+        for sid in _SADUQ_BOOK_IDS:
+            ctx.compiler_fathers[sid] = ali_babawayh
+
+    muh_khalid_barqi = _find_person_root("محمد بن خالد البرقي")
+    if muh_khalid_barqi is not None:
+        ctx.compiler_fathers["15101"] = muh_khalid_barqi
+
+    ibrahim_hashim = _find_person_root("إبراهيم بن هاشم أبو إسحاق")
+    if ibrahim_hashim is not None:
+        ctx.compiler_fathers["12015"] = ibrahim_hashim
+
+    ali_ibrahim = _find_person_root("علي بن إبراهيم بن هاشم")
+    if ali_ibrahim is not None and ibrahim_hashim is not None:
+        ctx.narrator_fathers[ali_ibrahim] = ibrahim_hashim
+
+    ahmad_barqi = _find_person_root("أحمد بن محمد بن خالد البرقي")
+    if ahmad_barqi is not None and muh_khalid_barqi is not None:
+        ctx.narrator_fathers[ahmad_barqi] = muh_khalid_barqi
+
+    return ctx
+
+
+_MASUM_KUNYA_RULES: tuple[tuple[tuple[str, ...], str | None], ...] = (
+    ((_n("ابي عبد الله"), _n("ابو عبد الله"), _n("ابا عبد الله")), "sadiq"),
+    ((_n("ابي جعفر الثاني"), _n("ابو جعفر الثاني"), _n("ابا جعفر الثاني"), _n("ابي جعفر محمد بن علي")), "jawad"),
+    ((_n("ابي جعفر"), _n("ابو جعفر"), _n("ابا جعفر")), "baqir"),
+    ((_n("ابي الحسن الرضا"), _n("ابو الحسن الرضا"), _n("الرضا")), "rida"),
+    ((_n("ابي الحسن الاول"), _n("ابي الحسن موسي"), _n("ابي الحسن الماضي"), _n("ابو الحسن موسي")), "kazim"),
+    ((_n("ابي الحسن الثالث"), _n("ابي الحسن العسكري"), _n("ابي الحسن علي بن محمد")), "hadi"),
+    ((_n("ابي محمد"), _n("ابو محمد"), _n("ابا محمد")), "askari"),
+    # Bare Abu al-Hasan (c) is unambiguously a Ma'sum endpoint, though ambiguous between 7th/8th/10th
+    ((_n("ابي الحسن"), _n("ابو الحسن"), _n("ابا الحسن")), None),
+)
+
+
+def _resolve_masum_kunya(norm: str, pillar_ctx: Stage2PillarContext) -> tuple[int | None, list[int] | None, bool]:
+    """Return `(masum_person_id, candidate_masum_ids, is_masum_kunya)`."""
+    for hints, key in _MASUM_KUNYA_RULES:
+        if any(h in norm for h in hints):
+            if key is not None:
+                pid = pillar_ctx.masum_ids.get(key)
+                if pid is not None:
+                    return pid, [pid], True
+            else:
+                cands = [
+                    pillar_ctx.masum_ids[k]
+                    for k in ("kazim", "rida", "hadi")
+                    if k in pillar_ctx.masum_ids
+                ]
+                return None, cands or None, True
+    return None, None, False
+
+
 def _resolve_node_against_persons(
     norm: str,
     node_type: str,
     relation_kind: str | None,
     prev_resolved_person_id: int | None,
+    position: int,
+    source_book_id: str,
     lookup: PersonLookup,
     clusters: dict[int, set[int]],
+    pillar_ctx: Stage2PillarContext,
 ) -> tuple[int | None, str, list[int] | None, str | None, bool, str | None]:
     """Return `(person_id, status, candidate_ids, rule, is_gap, gap_kind)`.
 
-    Never bridges gaps and never silently collapses ambiguous homonyms.
+    Never bridges genuine textual gaps and never silently collapses genuinely
+    ambiguous non-Ma'sum homonyms. Speaker-scoped fathers and Qummi compiler
+    pillars are explicitly tagged (`compiler_father_scope` / `compiler_qummi_pillar`)
+    so sensitivity modes can toggle them reversibly.
     """
-    if node_type == PRONOUN:
-        if relation_kind == "father" and prev_resolved_person_id is not None:
+    # 1. Position-0 speaker father (`حدثنا أبي`) in compiler-owned works (Saduq, Barqi, Qummi)
+    if (
+        position == 0
+        and norm in (_n("ابي"), _n("والدي"))
+        and source_book_id in pillar_ctx.compiler_fathers
+    ):
+        f_root = pillar_ctx.compiler_fathers[source_book_id]
+        return f_root, "resolved", [f_root], "compiler_father_scope", False, None
+
+    if node_type == PRONOUN or norm in (_n("ابي"), _n("ابيه"), _n("والده")):
+        if (relation_kind == "father" or norm in (_n("ابيه"), _n("والده"))) and prev_resolved_person_id is not None:
+            # Explicit speaker-scoped father (e.g. Ali b. Ibrahim -> Ibrahim b. Hashim)
+            if prev_resolved_person_id in pillar_ctx.narrator_fathers:
+                f_root = pillar_ctx.narrator_fathers[prev_resolved_person_id]
+                return f_root, "resolved", [f_root], "compiler_father_scope", False, None
             father_pid, father_name_norm = lookup.father_of.get(
                 prev_resolved_person_id, (None, None)
             )
@@ -578,11 +793,25 @@ def _resolve_node_against_persons(
                     return root, "resolved", [root], "father_nasab", False, None
         return None, "gap", None, "pronoun_unresolved", True, "pronoun_unresolved"
 
+    # 2. Ma'sum endpoints (explicit names & honorific-marked Imam kunyas)
     if node_type == IMAM:
         explicit = _explicit_masum_person(norm, lookup)
         if explicit is not None:
             root = min(clusters.get(explicit, {explicit}))
             return root, "resolved", [root], "explicit_masum", False, None
+        mpid, mcands, is_mk = _resolve_masum_kunya(norm, pillar_ctx)
+        if is_mk:
+            if mpid is not None:
+                return mpid, "resolved", [mpid], "masum_kunya_endpoint", False, None
+            return None, "resolved", mcands, "masum_kunya_endpoint", False, None
+
+    # 3. Unanimous classical pillars & reversible Qummi compiler pillars
+    if norm in pillar_ctx.unanimous_pillars:
+        root = pillar_ctx.unanimous_pillars[norm]
+        return root, "resolved", [root], "unanimous_pillar", False, None
+    if norm in pillar_ctx.qummi_pillars and source_book_id in _QUMMI_COMPILATION_BOOK_IDS:
+        root = pillar_ctx.qummi_pillars[norm]
+        return root, "resolved", [root], "compiler_qummi_pillar", False, None
 
     ranked, matched_form = lookup.candidates_for(norm)
     if not ranked:
@@ -623,6 +852,7 @@ def _extract_book_stage2(
     manifest_rec: dict[str, Any],
     lookup: PersonLookup,
     clusters: dict[int, set[int]],
+    pillar_ctx: Stage2PillarContext,
 ) -> Stage2BookStats:
     sid = str(book.source_book_id)
     title_ar = manifest_rec.get("title_ar") or book.title_original
@@ -787,6 +1017,9 @@ def _extract_book_stage2(
             isnad_raw, matn_raw, parser_conf = _split_isnad_and_matn(chunk_text)
             if layer in ("author_commentary", "editorial_supplement"):
                 isnad_raw = None
+            elif isnad_raw and _EDITORIAL_ISNAD_JUNK_RE.search(_n(isnad_raw)):
+                isnad_raw = None
+                layer = "editorial_supplement"
 
             # Record sub-book opening route for 86022 (first full isnad in sub-book)
             if (
@@ -907,8 +1140,11 @@ def _extract_book_stage2(
                                 tok.node_type,
                                 tok.relation_kind,
                                 prev_resolved_pid,
+                                pos,
+                                sid,
                                 lookup,
                                 clusters,
+                                pillar_ctx,
                             )
                             if pron_gap:
                                 is_gap = True
@@ -981,6 +1217,7 @@ def extract_stage2_corpus(
 
     lookup = build_person_lookup(db)
     clusters = same_person_clusters(db, None)
+    pillar_ctx = _build_stage2_pillar_context(db, clusters)
 
     run_stats = Stage2RunStats()
     for sid in target_ids:
@@ -990,7 +1227,7 @@ def extract_stage2_corpus(
         manifest_rec = manifest_by_id.get(sid) or (
             (book.metadata_json or {}).get("usul16_manifest") or {}
         )
-        bstats = _extract_book_stage2(db, book, manifest_rec, lookup, clusters)
+        bstats = _extract_book_stage2(db, book, manifest_rec, lookup, clusters, pillar_ctx)
         run_stats.books_processed += 1
         run_stats.total_reports += bstats.reports_extracted
         run_stats.total_chains += bstats.chains_extracted

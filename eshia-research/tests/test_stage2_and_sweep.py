@@ -295,6 +295,18 @@ def test_stage2_extraction_traps_and_zero_production_mutation():
             "عَنِ الصَّادِقِ عَلَيْهِ السَّلَامُ قَالَ: الْأَئِمَّةُ اثْنَا عَشَرَ إِمَاماً."
         ),
     )
+    # 15084: Divider-less footnote line must NOT enter staged_chains
+    _add_book_page(
+        db,
+        source_book_id="15084",
+        title_ar="الغيبة",
+        volume=1,
+        page=251,
+        text_raw=(
+            "2 عن الفقيه و الكمال. و في حلية الأبرار 2/ 607 و تبصرة الولي ح 37.\n"
+            "1 - حدثنا محمد بن يحيى العطار عن أبي عبد الله عليه السلام قال: الغيبة طويلة."
+        ),
+    )
     db.commit()
 
     # Refuses 12013 QUARANTINE
@@ -302,11 +314,22 @@ def test_stage2_extraction_traps_and_zero_production_mutation():
         extract_stage2_corpus(db, source_book_ids=["12013"])
 
     stats = extract_stage2_corpus(
-        db, source_book_ids=["70349", "86022", "27041", "12015", "15046", "15220"]
+        db, source_book_ids=["70349", "86022", "27041", "12015", "15046", "15220", "15084"]
     )
-    assert stats.books_processed == 6
-    assert stats.total_reports >= 8
-    assert stats.fts_indexed >= 8
+    assert stats.books_processed == 7
+    assert stats.total_reports >= 9
+    assert stats.fts_indexed >= 9
+
+    # Verify divider-less footnote line did NOT produce a chain on 15084:251
+    chains_15084 = list(
+        db.scalars(
+            select(StagedChain)
+            .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+            .where(StagedReport.source_book_id == "15084")
+        )
+    )
+    assert all("عن الفقيه" not in c.isnad_raw for c in chains_15084)
+    assert len(chains_15084) == 1
 
     # Verify vocalised 15220 report did NOT split prematurely at `قَالَ: حَدَّثَنَا`
     r_15220 = list(
@@ -416,14 +439,14 @@ def test_forensic_sweep_end_to_end_clustering_sensitivity_rijal_and_outputs(tmp_
         page=109,
         text_raw="بكر بن صالح الرازي ضعيف جدا كثير التفرد.",
     )
-    # 14010 Fihrist route criticism must NOT blame the subject narrator
+    # 14010 Fihrist route criticism (even with intervening words) must NOT blame the subject narrator
     _add_book_page(
         db,
         source_book_id="14010",
         title_ar="الفهرست",
         volume=1,
         page=309,
-        text_raw="محمد بن يحيى العطار له كتاب أخبرنا به جماعة وطريقه ضعيف بأبي المفضل.",
+        text_raw="محمد بن يحيى العطار له كتاب، وطريقه إليه ضعيف بأبي المفضل وابن بطة.",
     )
 
     # Long identical matn across two different upper openings -> tests high_textual_coupling
@@ -477,8 +500,27 @@ def test_forensic_sweep_end_to_end_clustering_sensitivity_rijal_and_outputs(tmp_
     assert cc["broken_by_rijal"] == 1
     assert cc["broken_by_gap"] == 1
 
-    # Coupled family forces vertex-disjoint packing <= 1 across the two coupled chains
-    assert res["sensitivity"]["conservative"]["vertex_disjoint_independent_paths"] == 1
+    # Verify 14010 route rating stayed strictly in book_route_ratings, never explicit_tadif_sources
+    attar_rm = next(r for r in res["rijal_matrix"] if "العطار" in r["canonical_name_ar"])
+    assert "14010" not in attar_rm["explicit_tadif_sources"]
+    assert "14010" in attar_rm["book_route_ratings"]
+
+    # Monotonic sensitivity & family-capped vertex-disjoint packing
+    s_cons = res["sensitivity"]["conservative"]
+    s_mp = res["sensitivity"]["most_probable"]
+    s_max = res["sensitivity"]["max_dependence"]
+    assert s_cons["vertex_disjoint_independent_paths"] == 1
+    assert (
+        s_cons["vertex_disjoint_independent_paths"]
+        >= s_mp["vertex_disjoint_independent_paths"]
+        >= s_max["vertex_disjoint_independent_paths"]
+    )
+    assert (
+        s_cons["family_capped_independent_paths"]
+        >= s_mp["family_capped_independent_paths"]
+        >= s_max["family_capped_independent_paths"]
+    )
+    assert "conditional_reason_breakdown" in res["summary"]
 
     json_p, md_p = write_sweep_outputs(
         res, output_dir=tmp_path, topic_slug="test-sweep", date_tag="20261224"
