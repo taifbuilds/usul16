@@ -180,6 +180,18 @@ def test_rebuild_is_idempotent(seeded: Session):
     assert len(first) == len(second) == stats["persons"]
 
 
+def test_person_keeps_his_id_when_an_entry_is_added(seeded: Session):
+    before = {p.canonical_name_norm: p.id for p in seeded.scalars(select(Person))}
+    book = seeded.scalars(select(Book)).first()
+    add_entry(seeded, book, 9999, "جابر بن حيان")
+    build_person_layer(seeded)
+    after = {p.canonical_name_norm: p.id for p in seeded.scalars(select(Person))}
+
+    newcomer = after.pop(norm("جابر بن حيان"))
+    assert after == before
+    assert newcomer not in before.values()
+
+
 def test_same_person_links_materialized_from_next_entry_reference(db: Session):
     book = Book(
         source_book_id="14036",

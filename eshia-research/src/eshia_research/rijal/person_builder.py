@@ -160,6 +160,26 @@ def build_person_layer(
         if on_progress is not None:
             on_progress(phase, done, total)
 
+    # Reviewed decisions and staged chains store person ids, so a person keeps
+    # his id across rebuilds; only a newly catalogued man gets a new one.
+    known_ids = {
+        (origin, entry_id or name): person_id
+        for person_id, origin, entry_id, name in db.execute(
+            select(
+                Person.id, Person.origin, Person.primary_entry_id, Person.canonical_name_norm
+            )
+        )
+    }
+    next_pid = max(known_ids.values(), default=0) + 1
+
+    def person_id_for(origin: str, key: int | str) -> int:
+        nonlocal next_pid
+        known = known_ids.get((origin, key))
+        if known is not None:
+            return known
+        next_pid += 1
+        return next_pid - 1
+
     # Full rebuild of derived person tables only.
     for model in (
         MentionResolution,
@@ -195,12 +215,10 @@ def build_person_layer(
     parsed_by_pid: dict[int, object] = {}
     entry_id_by_pid: dict[int, int] = {}
 
-    next_pid = 1
     total = len(entries)
     for done, (entry_id, name_raw, name_norm, text_norm) in enumerate(entries, start=1):
         parsed = parse_name(name_raw)
-        pid = next_pid
-        next_pid += 1
+        pid = person_id_for("mujam_entry", entry_id)
         persons.append(
             {
                 "id": pid,
@@ -262,8 +280,7 @@ def build_person_layer(
     # Ma'sumin: fixed persons with title/kunya forms + honorific suffixes.
     masum_count = 0
     for name_ar, bases in MASUMIN:
-        pid = next_pid
-        next_pid += 1
+        pid = person_id_for("fixed_masum", _n(name_ar))
         masum_count += 1
         persons.append(
             {
@@ -419,13 +436,15 @@ def build_person_layer(
     # Rebuild-style person generation deletes all derived entry links. Restore
     # conservative links from locally imported source witnesses after the
     # Mu'jam identity backbone and its surface-form index exist again.
+    from eshia_research.rijal.namazi import link_namazi_entries
     from eshia_research.rijal.shiaresearch import link_external_rijal_entries
 
-    external_links = link_external_rijal_entries(db)
+    external_links = link_external_rijal_entries(db, known_ids)
+    namazi_links = link_namazi_entries(db, known_ids)
 
     tamyiz_links = sum(1 for link in entry_links if link["link_type"] == "tamyiz_discussion")
     return {
-        "persons": len(persons) + external_links.created,
+        "persons": len(persons) + external_links.created + namazi_links["new_people"],
         "masum_persons": masum_count,
         "bare_form_persons": bare_count,
         "surface_forms": len(form_rows),

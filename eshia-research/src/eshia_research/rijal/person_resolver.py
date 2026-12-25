@@ -30,7 +30,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, true
 from sqlalchemy.orm import Session
 
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
@@ -44,10 +44,18 @@ from eshia_research.models import (
     Person,
     PersonRelation,
     PersonSurfaceForm,
+    RijalEntry,
 )
 from eshia_research.normalise import normalise_arabic_persian
 from eshia_research.rijal.name_grammar import parse_name
+from eshia_research.rijal.namazi import NAMAZI_ORIGIN
 from eshia_research.rijal.person_builder import MASUMIN
+from eshia_research.rijal.title_verdicts import (
+    Entry,
+    TitleVerdicts,
+    read_title_verdicts,
+    title_key,
+)
 
 PERSON_RESOLVER_VERSION = "tamyiz_b1"
 MAX_CANDIDATES = 6
@@ -64,6 +72,9 @@ _KULLUHUM = {normalise_arabic_persian(w) for w in ("کلهم", "جمیعا", "ج
 _ABU_VARIANTS = tuple(normalise_arabic_persian(w) for w in ("ابو", "ابی", "ابا"))
 _COMPOUND_HEADS = {normalise_arabic_persian(w) for w in ("عبد", "عبید")}
 # Leading connector strip for member fragments.
+# «الشيخ» is al-Mufid only where al-Tusi opens a chain; further down it is a
+# veiled reference to an Imam.
+_SHAYKH = normalise_arabic_persian("الشيخ")
 _LEAD_CONNECTOR_RE = re.compile(rf"^(?:{_WAW}\s*|،\s*|؛\s*)+")
 
 
@@ -103,8 +114,35 @@ class PersonLookup:
     father_of: dict[int, tuple[int | None, str | None]]
     # keyed_by_norm -> list of (member_name_ar, member_name_norm, member_person_id, citation, confidence)
     rosters: dict[str, list[tuple[str, str, int | None, str, int]]]
+    verdicts: TitleVerdicts = field(default_factory=TitleVerdicts)
 
-    def candidates_for(self, token_norm: str) -> tuple[list[tuple[int, str, int]], str | None]:
+    def isnad_candidates(
+        self, token_norm: str
+    ) -> tuple[list[tuple[int, str, int]], str | None, bool]:
+        """Candidates for a name standing in an isnad: (ranked, form, shared).
+
+        Al-Khoei's catalogue of the title's own occurrences outranks matching
+        by surface form. Entries he declares to be one man count as one
+        candidate, and a title he declares shared is never decided by form.
+        Not for kinship: a father called «عيسى» is not the «عيسى» of isnads.
+        """
+        key = title_key(token_norm)
+        referent = self.verdicts.referent.get(key)
+        if referent is not None:
+            return [(referent, "title_verdict", 1)], key, False
+        ranked, form = self.candidates_for(token_norm, limit=None)
+        men: dict[int, tuple[int, str, int]] = {}
+        for person_id, derivation, count in ranked:
+            person_id = self.verdicts.representative.get(person_id, person_id)
+            men.setdefault(person_id, (person_id, derivation, count))
+        # «جميل الرواسي» matches bare «جميل» as his full name, but so would any
+        # Jamil: a lone first name with several bearers is shared by nature.
+        shared = key in self.verdicts.shared or (" " not in key and len(men) > 1)
+        return list(men.values()), form, shared
+
+    def candidates_for(
+        self, token_norm: str, limit: int | None = MAX_CANDIDATES
+    ) -> tuple[list[tuple[int, str, int]], str | None]:
         """Return (ranked person candidates, matched_form) for a token.
 
         Candidates are (person_id, derivation, shared_count). A more specific
@@ -151,7 +189,7 @@ class PersonLookup:
             hits.values(),
             key=lambda c: (_DERIVATION_RANK.get(c[1], 9), c[2], c[0]),
         )
-        return ranked[:MAX_CANDIDATES], best_form
+        return ranked[:limit], best_form
 
     def decisive(
         self, ranked: list[tuple[int, str, int]], matched_form: str | None = None
@@ -179,6 +217,7 @@ class PersonLookup:
 
 
 _DERIVATION_RANK = {
+    "title_verdict": 0,
     "full": 0,
     "masum_title": 0,
     "entry_title": 1,
@@ -231,7 +270,13 @@ def _explicit_masum_person(token_norm: str, lookup: PersonLookup) -> int | None:
     return None
 
 
-def build_person_lookup(db: Session) -> PersonLookup:
+def build_person_lookup(db: Session, *, include_namazi: bool = False) -> PersonLookup:
+    """Index of who may stand behind a name.
+
+    People only al-Namazi lists are left out unless asked for: al-Khoei
+    catalogued the Four Books' narrators, so there a namesake from another
+    book would only take a known man's place.
+    """
     form_index: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
     for person_id, form_norm, derivation, shared in db.execute(
         select(
@@ -240,6 +285,8 @@ def build_person_lookup(db: Session) -> PersonLookup:
             PersonSurfaceForm.derivation,
             PersonSurfaceForm.shared_count,
         )
+        .join(Person, Person.id == PersonSurfaceForm.person_id)
+        .where(true() if include_namazi else Person.origin != NAMAZI_ORIGIN)
     ):
         form_index[form_norm].append((person_id, derivation, shared))
 
@@ -278,7 +325,23 @@ def build_person_lookup(db: Session) -> PersonLookup:
     ):
         rosters[keyed].append((m_ar, m_norm, m_pid, citation, conf))
 
+    verdicts = read_title_verdicts(
+        Entry(pid, number, title, text or "", kind == "bare_form_proxy")
+        for pid, number, title, text, kind in db.execute(
+            select(
+                Person.id,
+                RijalEntry.entry_number,
+                Person.canonical_name_norm,
+                RijalEntry.text_normalised,
+                Person.kind,
+            )
+            .join(RijalEntry, RijalEntry.id == Person.primary_entry_id)
+            .where(Person.origin == "mujam_entry", RijalEntry.entry_number.isnot(None))
+        )
+    )
+
     return PersonLookup(
+        verdicts=verdicts,
         form_index=dict(form_index),
         person_kind=person_kind,
         person_name=person_name,
@@ -524,7 +587,13 @@ def rebuild_person_resolutions(
                         opening_person_by_chain[chain_id] = prev_person
                     continue
 
-                cands, matched_form = lookup.candidates_for(node.token_normalised)
+                shared_title = False
+                if node_type == "imam" or (node.token_normalised == _SHAYKH and pos > 0):
+                    cands, matched_form = lookup.candidates_for(node.token_normalised)
+                else:
+                    cands, matched_form, shared_title = lookup.isnad_candidates(
+                        node.token_normalised
+                    )
                 if node_type == "imam":
                     masum_candidates = [
                         candidate
@@ -533,7 +602,11 @@ def rebuild_person_resolutions(
                     ]
                     if masum_candidates:
                         cands = masum_candidates
-                decisive_pid = lookup.decisive(cands, matched_form)
+                decisive_pid = (
+                    None if shared_title
+                    else lookup.decisive(cands, matched_form)
+                )
+                cands = cands if decisive_pid is not None else cands[:MAX_CANDIDATES]
                 if not cands:
                     stats.unresolved += 1
                     emit(node.id, None, 1, "unresolved", "no_surface_form",
@@ -548,7 +621,15 @@ def rebuild_person_resolutions(
                         f"({derivation}, sole match at that specificity): "
                         f"{lookup.person_name_ar.get(decisive_pid)}."
                     )
-                    emit(node.id, decisive_pid, 1, "resolved", f"surface_{derivation}", summary,
+                    method = f"surface_{derivation}"
+                    if derivation == "title_verdict":
+                        method = "mujam_title_verdict"
+                        summary = (
+                            f"Al-Khoei identifies «{matched_form}» in isnads as "
+                            f"{lookup.person_name_ar.get(decisive_pid)}. "
+                            f"{lookup.verdicts.basis[matched_form]}"
+                        )
+                    emit(node.id, decisive_pid, 1, "resolved", method, summary,
                          {"matched_form": matched_form, "derivation": derivation, "shared_count": shared})
                     prev_person = decisive_pid
                 else:

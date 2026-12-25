@@ -84,6 +84,7 @@ All witness counts, book breakdowns, endpoint totals, shared-link overlaps, and 
 
 - **Conservative mode sensitivity (`mode="conservative"`):** `total_witnesses: 14`, `distinct_endpoint_count: 8` (splitting `surface:الحرث بن المغیرة النصری` [`tahdhib-2261`] and `surface:الحارث ابن المغیرة النضری` [`istibsar-1409`] before `ortho_canonical_match` merges them into `person:15997`), and `dual_role_links: []` (because bare `سماعة` in `tahdhib-2971` stays `ambiguous` until `route_prior:samaa_b_mihran` resolves it to `person:5521`).
 - **Stored DB resolution caveat on `tahdhib-2970`:** `compute_witness_ledger` faithfully reports the DB's existing `mention_resolutions` entry `person:2368` (`جميل الرواسي`) for bare `جميل` in `tahdhib-2970`. In classical rijāl (`14036` *Muʿjam*), bare `جميل` transmitted by `ابن أبي عمير` is identified as either `جميل بن دراج` or `جميل بن صالح` (both *thiqa*). No DB override was mutated during this audit.
+- **Correction (2026-12-25, after narrator re-identification):** `person:2368` (`جميل الرواسي`) was a resolver error. Re-running `compute_witness_ledger` on the same 14 witnesses in `most_probable` mode still returns `distinct_endpoint_count: 7`; `tahdhib-2970` now ends at `surface:جمیل` (`ambiguous`), `tahdhib-2260` / `istibsar-1408` at `person:13918` (`أبو بكر الحضرمي`, `resolved`), and the anti-*sahw* witness `tahdhib-2990` at `person:4642` (`زرارة بن أعين`, `resolved`). The JSON above is the original output.
 
 ### 1.2 Exact JSON Summary — Anti-*Sahw* Ledger (`mode="most_probable"`)
 

@@ -1,5 +1,6 @@
 from eshia_research.rijal.mujam_parser import (
     MujamPage,
+    canonical_name_from_title,
     extract_occurrences,
     extract_statements,
     parse_mujam_entries,
@@ -47,6 +48,33 @@ def test_main_sequence_ignores_embedded_numbered_lists():
     assert entries[1].page_start == 107
     assert entries[1].page_end == 108
     assert "أبو الحسن الداخلي" in entries[1].text_raw
+
+
+def test_damaged_header_recovered_only_for_a_skipped_number():
+    text = (
+        "1- آدم:\nترجمة، رجال الشيخ (2).\n2 زينب بنت علي\n(ع)\n:\nعالمة.\n"
+        "3- نوح:\nالحديث 3 آدم ليس عنوانا.\n5- هود:\nلا أثر للرقم الناقص."
+    )
+    entries, _stats = parse_mujam_entries([page(1, 1, 107, text)])
+
+    assert [(e.entry_number, e.canonical_name_raw) for e in entries] == [
+        (1, "آدم"), (2, "زينب بنت علي"), (3, "نوح"), (5, "هود"),
+    ]
+    assert "زينب" not in entries[0].text_raw
+
+
+def test_bracketed_variant_does_not_cut_the_name_short():
+    for title, name in {
+        "أحمد [محمد بن إسحاق القزويني": "أحمد بن إسحاق القزويني",
+        "أحمد بن الحسن [الحسين القزاز": "أحمد بن الحسن القزاز",
+        "أحمد بن عبد الله [عبيد الله بن ربيعة": "أحمد بن عبد الله بن ربيعة",
+        "محمد بن عبد [عبيد الله بن علي": "محمد بن عبد الله بن علي",
+        "أحمد بن [نوح بن علي": "أحمد بن نوح بن علي",
+        # variants with nothing of the man's own name after them
+        "ثوير بن عمار [ثور بن عمارة": "ثوير بن عمار",
+        "أسامة بن أخدري [أجدري أجبري": "أسامة بن أخدري",
+    }.items():
+        assert canonical_name_from_title(title) == name
 
 
 def test_final_entry_stops_at_its_start_page():

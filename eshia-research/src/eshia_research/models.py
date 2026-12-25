@@ -1411,6 +1411,26 @@ class StagedChain(Base):
     )
 
 
+class ChainName(Base):
+    """A name standing in some chain, whether or not any book describes the man."""
+
+    __tablename__ = "chain_names"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name_norm: Mapped[str] = mapped_column(Text, unique=True)
+    # identified | possible_match | shared | probable_spelling_variant | unlisted | imam | not_a_name
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    person_id: Mapped[int | None] = mapped_column(
+        ForeignKey("persons.id"), nullable=True, index=True
+    )
+    candidate_person_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    mentions_four_books: Mapped[int] = mapped_column(Integer, default=0)
+    mentions_bihar: Mapped[int] = mapped_column(Integer, default=0)
+    mentions_other_books: Mapped[int] = mapped_column(Integer, default=0)
+    # What the chains show of him: narrates_from, narrated_by, examples.
+    profile_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
 class StagedChainNode(Base):
     """One narrator or explicit gap token in a `StagedChain`."""
 

@@ -1005,7 +1005,7 @@ def _create_external_person(
     return person
 
 
-def _rehydrate_external_persons(db: Session) -> int:
+def _rehydrate_external_persons(db: Session, known_ids: dict[tuple, int]) -> int:
     represented_narrators = {
         narrator_id
         for narrator_id, in db.execute(
@@ -1037,6 +1037,7 @@ def _rehydrate_external_persons(db: Session) -> int:
             continue
         parsed = parse_name(narrator.canonical_name_norm)
         person = Person(
+            id=known_ids.get(("external_rijal", entry.id)),
             canonical_name_ar=narrator.canonical_name_ar,
             canonical_name_norm=narrator.canonical_name_norm,
             kunya=parsed.kunya,
@@ -1082,14 +1083,16 @@ def _add_flag(entry: RijalEntry, flag: str) -> None:
     entry.flags = ",".join(sorted(flags))
 
 
-def link_external_rijal_entries(db: Session) -> LinkStats:
+def link_external_rijal_entries(
+    db: Session, known_ids: dict[tuple, int] | None = None
+) -> LinkStats:
     """Resolve every defensible witness and create identities that are truly absent."""
 
     entries = _external_entries(db)
     stats = LinkStats()
     if not entries:
         return stats
-    stats.created += _rehydrate_external_persons(db)
+    stats.created += _rehydrate_external_persons(db, known_ids or {})
     entry_ids = [entry.id for entry in entries]
     db.execute(
         delete(PersonEntryLink).where(

@@ -145,6 +145,7 @@ SPRINT3_TIER1B_SOURCE_BOOK_IDS = (
 SPRINT34_REMAINING_RIJAL_SOURCE_BOOK_IDS = (
     "11789",  # Majma' al-Rijal (al-Qahpa'i)
     "27185",  # Naqd al-Rijal (al-Tafrishi)
+    "12156",  # Mustadrakat Ilm Rijal al-Hadith (al-Namazi)
     "14021",  # Jami' al-Ruwat (al-Ardabili)
     "14008",  # al-Fawa'id al-Rijaliyya (Bahr al-'Ulum)
     "11011",  # Khatimat Mustadrak al-Wasa'il (al-Nuri)

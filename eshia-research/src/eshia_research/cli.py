@@ -770,6 +770,30 @@ def rebuild_mujam_index_cmd(
         typer.echo(f"  flag {flag}: {count}")
 
 
+@app.command("import-namazi")
+def import_namazi_cmd() -> None:
+    """Import al-Namazi's Mustadrakat: narrators other biographical books omit."""
+    from eshia_research.rijal.namazi import import_namazi
+
+    with SessionLocal() as db:
+        stats = import_namazi(db)
+        db.commit()
+    for key, value in sorted(stats.items()):
+        typer.echo(f"{key}: {value}")
+
+
+@app.command("build-chain-register")
+def build_chain_register_cmd() -> None:
+    """Register every name standing in any chain, known or not."""
+    from eshia_research.rijal.chain_register import build_chain_register
+
+    with SessionLocal() as db:
+        stats = build_chain_register(db)
+        db.commit()
+    for status, count in stats["names"].most_common():
+        typer.echo(f"{status}: {count} name(s), {stats['mentions'][status]} mention(s)")
+
+
 @app.command("build-person-layer")
 def build_person_layer_cmd() -> None:
     """Bootstrap the Tamyiz Engine person layer (Phase A).
@@ -1269,6 +1293,36 @@ def resolve_persons_cmd(
     )
     for method, count in stats.method_counts.most_common(12):
         typer.echo(f"  {method}: {count}")
+
+
+@app.command("refine-name-context")
+def refine_name_context_cmd(
+    source_book_id: list[str] = typer.Option([], "--source-book-id", help="eShia source_book_id (repeatable)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Run without committing database changes."),
+) -> None:
+    """Resolve shared names from chains that write the name out in full.
+
+    Run directly after resolve-persons. Titles that fail the hidden-name test
+    against the other compilers' books are left ambiguous.
+    """
+    from eshia_research.rijal.name_context import refine_with_name_context
+
+    db = SessionLocal()
+    try:
+        stats = refine_with_name_context(
+            db, source_book_ids=source_book_id or None, commit=not dry_run
+        )
+        if dry_run:
+            db.rollback()
+    finally:
+        db.close()
+    typer.echo(
+        f"{'DRY-RUN' if dry_run else 'APPLIED'}: resolved {stats.resolved} of {stats.ambiguous} "
+        f"ambiguous name(s); hidden-name test {stats.hidden_correct}/{stats.hidden_tests} "
+        f"across {len(stats.titles)} accepted title(s)."
+    )
+    for title, row in sorted(stats.titles.items(), key=lambda kv: -kv[1][3])[:25]:
+        typer.echo(f"  {title}: resolved {row[3]}, hidden test {row[1]}/{row[2]}, share {row[0]}")
 
 
 @app.command("resolve-chain-narrators")

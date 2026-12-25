@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import re
 
 from eshia_research.normalise import normalise_arabic_persian
@@ -18,7 +19,7 @@ from eshia_research.normalise import normalise_arabic_persian
 MUJAM_SOURCE_BOOK_ID = "14036"
 MUJAM_ENTRY_START = (1, 107)
 MUJAM_ENTRY_KIND = "mujam_numbered_entry"
-MUJAM_PARSER_VERSION = "mujam_v2"
+MUJAM_PARSER_VERSION = "mujam_v3"
 MAX_MAIN_ENTRY_NUMBER = 15800
 MAX_ENTRY_NUMBER_GAP = 25
 
@@ -106,6 +107,13 @@ class ParseStats:
 
 
 _HEADER_RE = re.compile(r"(?m)^([0-9]{1,5})-\s+([^\n:]{1,180}):")
+# A header the digitised text damaged: no dash, no colon, glued to the previous
+# sentence, or broken by an honorific. Trusted only for a number the main
+# sequence skips (see `recover_skipped_headers`).
+_DAMAGED_HEADER = (
+    r"(?:(?m:^)|(?<=[.»،] )){number}(?:-[ \t]*|[ \t]+)(?P<title>[^\n:0-9]{{2,180}})"
+    r"(?:\n\([عص]+\))?\s*:?"
+)
 _OCCURRENCE_APPENDIX_RE = re.compile(r"(?m)^\s*تفصيل طبقات الرواة(?:\s|$)")
 _WS_RE = re.compile(r"\s+")
 _BRACKET_ALIAS_RE = re.compile(r"\[([^\[\]]{2,120})\]")
@@ -145,13 +153,39 @@ _BY_RE = re.compile(
 _BY_COMPLEX_RE = re.compile(r"روى\s+(?P<name>.{2,140}?)\s+عنه(?=،\s*و|\.|،)", re.S)
 
 
+_TWO_WORD_NAME_HEADS = {"عبد", "عبيد", "أبو", "أبي", "أبا"}
+
+
+def _alike(left: str, right: str) -> float:
+    return SequenceMatcher(None, left, right).ratio()
+
+
 def compact_text(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
 def canonical_name_from_title(title_raw: str) -> str:
-    canonical = re.sub(r"\s*\[.*$", "", title_raw).strip()
-    return compact_text(canonical.rstrip(":"))
+    """The headword without its bracketed variant reading.
+
+    eShia drops the closing bracket, so «أحمد [محمد بن إسحاق» is printed
+    «أحمد [محمد] بن إسحاق»: the variant is one name and the rest is the man's
+    own. After a dangling «بن» the bracketed name is the only reading there is.
+    """
+    base, bracket, tail = title_raw.replace("]", " ").partition("[")
+    base = compact_text(base.rstrip(": "))
+    words = tail.partition("[")[0].split()
+    if not bracket or not words:
+        return base
+    if base.endswith(" بن"):
+        return " ".join([base, *words])
+    own = base.split()
+    size = 2 if words[0] in _TWO_WORD_NAME_HEADS and own[-1:] != ["عبد"] else 1
+    variant, kept = " ".join(words[:size]), words[size:]
+    if len(own) > size and _alike(variant, own[0]) > _alike(variant, " ".join(own[-size:])):
+        return base  # the bracket repeats the whole name, not its last part
+    if not kept or not re.match(r"(?:بن|ابن|مولى|أخو)$|ال", kept[0]):
+        return base
+    return compact_text(" ".join([base, *kept]))
 
 
 def aliases_from_title(title_raw: str, canonical_name: str) -> list[ParsedAlias]:
@@ -184,15 +218,19 @@ def aliases_from_title(title_raw: str, canonical_name: str) -> list[ParsedAlias]
     return aliases
 
 
-def iter_header_candidates(pages: list[MujamPage]) -> list[HeaderCandidate]:
+def iter_header_candidates(
+    pages: list[MujamPage],
+    header_re: re.Pattern[str] = _HEADER_RE,
+    entry_start: tuple[int, int] = MUJAM_ENTRY_START,
+) -> list[HeaderCandidate]:
     candidates: list[HeaderCandidate] = []
     offset = 0
     for page in sorted(pages, key=lambda p: (p.volume_number, p.page_number)):
         page_text = page.text_raw or ""
-        if (page.volume_number, page.page_number) < MUJAM_ENTRY_START:
+        if (page.volume_number, page.page_number) < entry_start:
             offset += len(page_text) + 2
             continue
-        for match in _HEADER_RE.finditer(page_text):
+        for match in header_re.finditer(page_text):
             candidates.append(
                 HeaderCandidate(
                     entry_number=int(match.group(1)),
@@ -209,7 +247,9 @@ def iter_header_candidates(pages: list[MujamPage]) -> list[HeaderCandidate]:
     return candidates
 
 
-def select_main_headers(candidates: list[HeaderCandidate]) -> tuple[list[HeaderCandidate], ParseStats]:
+def select_main_headers(
+    candidates: list[HeaderCandidate], max_number: int = MAX_MAIN_ENTRY_NUMBER
+) -> tuple[list[HeaderCandidate], ParseStats]:
     accepted: list[HeaderCandidate] = []
     previous = 0
     sequence_gaps = 0
@@ -222,7 +262,7 @@ def select_main_headers(candidates: list[HeaderCandidate]) -> tuple[list[HeaderC
             continue
         if number <= previous:
             continue
-        if number > MAX_MAIN_ENTRY_NUMBER:
+        if number > max_number:
             continue
         if number - previous > MAX_ENTRY_NUMBER_GAP:
             continue
@@ -238,6 +278,39 @@ def select_main_headers(candidates: list[HeaderCandidate]) -> tuple[list[HeaderC
         sequence_gaps=sequence_gaps,
         last_entry_number=accepted[-1].entry_number if accepted else None,
     )
+
+
+def recover_skipped_headers(
+    headers: list[HeaderCandidate],
+    full_text: str,
+    starts: list[int],
+    pages: list[MujamPage],
+) -> list[HeaderCandidate]:
+    """Fill numbers missing between two accepted headers from damaged ones."""
+    recovered: list[HeaderCandidate] = []
+    for current, following in zip(headers, headers[1:]):
+        position = current.match_end
+        for number in range(current.entry_number + 1, following.entry_number):
+            pattern = re.compile(_DAMAGED_HEADER.format(number=number))
+            matches = list(pattern.finditer(full_text, position, following.global_start))
+            if len(matches) != 1:
+                continue
+            match = matches[0]
+            page = _page_for_offset(match.start(), starts, pages)
+            recovered.append(
+                HeaderCandidate(
+                    entry_number=number,
+                    title_raw=compact_text(match.group("title")).rstrip(" ."),
+                    page_id=page.id,
+                    volume_number=page.volume_number,
+                    page_number=page.page_number,
+                    source_url=page.source_url,
+                    global_start=match.start(),
+                    match_end=match.end(),
+                )
+            )
+            position = match.end()
+    return sorted([*headers, *recovered], key=lambda header: header.entry_number)
 
 
 def _page_spans(pages: list[MujamPage]) -> tuple[str, list[int], list[MujamPage]]:
@@ -412,6 +485,7 @@ def parse_mujam_entries(pages: list[MujamPage]) -> tuple[list[ParsedMujamEntry],
     full_text, starts, ordered_pages = _page_spans(pages)
     candidates = iter_header_candidates(pages)
     headers, stats = select_main_headers(candidates)
+    headers = recover_skipped_headers(headers, full_text, starts, ordered_pages)
     entries: list[ParsedMujamEntry] = []
 
     for index, header in enumerate(headers):

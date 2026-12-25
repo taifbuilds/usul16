@@ -254,6 +254,34 @@ The rebuilt research DB remains local; production data has not been replaced.
 - **2-Monograph Micro-Pull (`graph_partition="none"`, zero chain/Stage 2 writes):** Ingested verbatim from `lib.eshia.ir` and indexed in `pages_fts`: `10431` (al-Sharīf al-Murtaḍā, *Tanzīh al-Anbiyāʾ*, `188` pages including page `0`, `187` FTS rows; `15145` logged `COLLATION_ONLY`) and `15202` (al-Shaykh al-Mufīd, *ʿAdam Sahw al-Nabī*, `32` pages, `32` FTS rows). Both registered in `SPRINT34_KALAM_USUL_SOURCE_BOOK_IDS` (hidden from `public_catalog_filters()`, `0` leaks) and `docs/corpus/Usul16-Manifest.json`. Production & Stage 2 counts strictly unchanged (`PRAGMA quick_check = ok`, `hadiths=90,407`, `chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=605,900`, `persons=16,991`, `staged_reports=27,263`).
 - **Re-sealed *Sahw al-Nabī* Audit (v3.1):** Saved at `docs/audits/sahw-al-nabi-isma-v3.1-20261225.md` using exact `compute_witness_ledger` JSON (`14` Four Books pro-*sahw* witnesses across `7` endpoints / `6` disjoint from dual-role `person:5521` Samāʿa b. Mihrān vs. `1` anti-*sahw* witness `tahdhib-2990`), verbatim rational proofs from `15202` & `10431`, strict witness/causal hygiene, and 3-model Logical Reduction.
 
+**Narrator identification from al-Khūʾī's own title verdicts (COMPLETE locally, 2026-12-25; production unchanged).**
+- **Root cause:** al-Khūʾī says who most bare titles are ("X هذا هو Y", "متحد مع من بعده", "مشترك بين…"), but the resolver discarded those entries, cut candidates to six, and let a lone first name pick a nisba-only entry. `rijal/title_verdicts.py` now reads the verdicts; `rijal/name_context.py` (`refine-name-context`) identifies further titles from written-out names between the same neighbours, only where a hidden-name test on the other compilers' books reaches 95%.
+- **Changed:** `mention_resolutions` 605,900 → 380,453 rows (same 200,134 mentions; the rest were losing candidates), `person_generations` 6,524 → 6,638, `persons` 16,991 → 16,994 (latent). Chains, chain nodes, hadith text, reviewed decisions and Stage 2 compared identical.
+- **Named mentions identified, Four Books:** 87,684 → 125,280 of 157,673 (55.6% → 79.5%; Kāfī 79.5, Faqīh 79.0, Tahdhīb 78.8, Istibṣār 81.1). Chains with every man identified: 6,224 → 14,048 of 43,051.
+- **Corrected "confident" errors:** 3,674 identities changed and 1,219 withdrawn to ambiguous, chiefly صفوان (al-Jammāl → Ibn Yaḥyā, 1,616) and جميل (no longer al-Rawāsī).
+- **Checks:** parallel copies agree 135/140 (was 53/82); hidden-name test 22,370/22,876; links running backwards on one fitted timeline 1.06% → 1.12% while links doubled (excluding ʿAlī b. Ibrāhīm from his father); 0 bare-form leaks; 0 reliable generation violations; 619 tests, `alembic check`, `quick_check` pass.
+- **Caveats:** the generation gate now covers fewer links (Kāfī 2,495 → 1,061 checkable) because the lattice marks a well-attested man `conflict` after one odd link. `eval-resolution` corroboration uses truncated occurrence lists, so its fall in Tahdhīb (79.9% → 54.2%) is not an error rate; against al-Khūʾī's full lists it rose 84.1% → 94.0%, though that check shares its source with the verdicts. 32,393 named mentions remain unidentified, led by أحمد بن محمد, أبو بصير and محمد بن يحيى. Stage 2 works have not been re-resolved.
+- **Rollback:** the untouched original, `eshia-research/eshia_research.before-title-verdicts.20261225.db`.
+
+**Narrator register: every name in every parsed chain recorded (local only, 2026-12-25; production unchanged).**
+- **Scope:** rebuilt Muʿjam parse + person layer + resolution pipeline, added al-Namāzī's *Mustadrakāt* (`12156`, hidden from the catalogue), added table `chain_names` (migration `c3a8d9e0f215`). Rollback: `eshia-research/eshia_research.before-narrator-register.20261225.db`.
+- **Muʿjam (`mujam_v3`):** 108 of 113 missing entries recovered (their text had been glued to the previous man) and names cut at a lost closing bracket repaired. Still missing: 1901, 8471, 9032, 13107, 14438. Person ids now survive rebuilds, so reviewed decisions keep their man.
+- **Namāzī:** 18,793 entries, 8 of 18,120 contents headings missing; 9,991 marked "not mentioned by earlier authors". 11,442 became new persons (`namazi_entry`); some may be catalogued men under a variant name. They never compete in Four Books resolution. Persons 16,994 → 28,560, every one except the 14 maʿṣūmūn and 17 latent fathers with a biography entry.
+- **`chain_names`** (one row per *name*, not per proven person; 28,109 names after 9,952 non-names):
+
+| Status | Names | Mentions | Meaning |
+|---|---|---|---|
+| identified | 11,943 | 241,018 | one catalogued man |
+| imam | 1,178 | 11,176 | |
+| shared | 2,082 | 112,586 | several known men answer to it |
+| possible_match | 5,048 | 9,838 | like a catalogued man, but his biography does not give the extra words |
+| probable_spelling_variant | 219 | 315 | one letter from a catalogued name |
+| unlisted | 7,639 | 15,372 | in no biographical book held; profile built from his chains |
+| not_a_name | 9,952 | 48,150 | "his father", book titles, report text; kept visible |
+
+- **Unchanged:** hadiths, chains, chain nodes, Stage 2 tables and external reviews compared identical. Four Books named mentions identified 126,889 → 126,881 (all node types).
+- **Caveats:** covers the Four Books, Biḥār and the 45 staged works; *Wasāʾil* and the rest have no parsed chains. Fragments and spelling variants remain among `unlisted`. The register's identity is by name alone; `mention_resolutions` remains the authority for a given chain. One reliable generation violation: `alkafi-442`, «محمد بن عمارة» read as al-Dhuhlī; the rule behind it is right for 3,000+ other mentions, so it stands.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)
@@ -268,14 +296,10 @@ intervals) · **D** global/context resolution + compiler & kunya priors · **E**
 criticism (annotate only, never edit text).
 
 **Re-run order matters** — changing Mu'jam or the person layer invalidates everything
-downstream: `build-person-layer` → `materialize-same-person-links` → `resolve-persons` →
-`build-tabaqat` → `refine-tabaqat` → `refine-compiler-priors` → `refine-imam-priors` →
-the corpus-scoped `refine-collective-context` pass. Repeat the final command to prove it
-resolves and expands zero additional rows.
+downstream. The order is in §10. Repeat the final command to prove it resolves and expands
+zero additional rows.
 
-**Al-Kafi measured state:** 61.6% of chain nodes resolved, 58.0% repaired-ledger Mu'jam
-corroboration, **0 reliable
-generation violations**, bare-form leak 0.
+**Measured state:** see the 2026-12-25 narrator-identification entry in §3.
 
 **DONE definition (standing):** every node is either resolved-with-dalil, ranked-ambiguous
 with candidates shown, or flagged. The current plateau is the *honest* answer —
@@ -956,14 +980,20 @@ onboarding mode.
 # from eshia-research/, venv active; PYTHONIOENCODING=utf-8 for Arabic output
 python -m eshia_research.cli --help
 
-# rijal pipeline (ORDER MATTERS)
+# rijal pipeline (ORDER MATTERS); FB = all four --source-book-id 11005 11021 10083 11002
 ... build-person-layer
-... resolve-persons          --source-book-id 11005
-... build-tabaqat            --source-book-id 11005 --source-book-id 11021
-... refine-tabaqat           --source-book-id 11005
-... refine-imam-priors       --source-book-id 11021   # kunya priors (أبو عبد الله → al-Sadiq)
+... materialize-same-person-links
+... resolve-persons
+... refine-name-context
+... build-tabaqat FB
+... refine-tabaqat FB
+... refine-compiler-priors    --source-book-id 11005
+... refine-imam-priors FB                              # kunya priors (أبو عبد الله → al-Sadiq)
 ... refine-collective-context --source-book-id 11005   # round 1 ONLY
+... refine-collective-context --source-book-id 11021
 ... refine-collective-context --source-book-id 10083 --source-book-id 11002  # idempotent
+... import-namazi            # pages of 12156 must be crawled first
+... build-chain-register     # replaces chain_names; ~1 min
 
 # audits / measurement (read-only)
 ... eval-resolution   --source-book-id 11005
@@ -971,7 +1001,7 @@ python -m eshia_research.cli --help
 ... audit-hadith-splits --source-book-id 11005 --include-chain-index
 
 # tests
-pytest -q        # 574 passing
+pytest -q        # 634 passing
 ```
 Frontend: `npm run lint && npm run build` in `web/`.
 Local dev: API `127.0.0.1:8000`, web `127.0.0.1:3000` (backend takes ~60–90 s to boot —
