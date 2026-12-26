@@ -282,6 +282,27 @@ The rebuilt research DB remains local; production data has not been replaced.
 - **Unchanged:** hadiths, chains, chain nodes, Stage 2 tables and external reviews compared identical. Four Books named mentions identified 126,889 → 126,881 (all node types).
 - **Caveats:** covers the Four Books, Biḥār and the 45 staged works; *Wasāʾil* and the rest have no parsed chains. Fragments and spelling variants remain among `unlisted`. The register's identity is by name alone; `mention_resolutions` remains the authority for a given chain. One reliable generation violation: `alkafi-442`, «محمد بن عمارة» read as al-Dhuhlī; the rule behind it is right for 3,000+ other mentions, so it stands.
 
+**Unlisted names matched to known men (local only, 2026-12-25; production unchanged).**
+- **Scope:** rebuild `chain_names` only, plus six Sunni dictionaries as reference (`import-sunni-rijal`: `40205` al-Jarḥ wa-l-taʿdīl, `40341` Tahdhīb al-tahdhīb, `22013` Tārīkh Baghdād, `40424` Lisān al-mīzān, `40200` Thiqāt Ibn Ḥibbān, `40173` al-Iṣāba; 75,111 entries, 28,268 pages). Rollback: `eshia-research/eshia_research.before-name-matching.20261225.db`.
+- **Sunni entries identify, never grade:** no person, no narrator id, no `pages_fts` rows, hidden from the public catalogue, not audit sources. A later `rebuild-fts` would index their pages.
+- **How** (`rijal/chain_context.py`): a name is matched when its words fit a known name *and* (a) the same rare neighbours stand beside both in the chains, or (b) the entry names his chain neighbours, with more evidence required the more namesakes the book has.
+- **Result** (names / mentions): identified 11,943 → 14,838 / 249,737; possible_match 5,048 → 4,376 / 7,274; unlisted 7,639 → 4,621 / 7,652; spelling 219 → 141 / 195. New: `variant` 578 / 880 (another spelling of a commoner unlisted name) and `sunni_books` 295 / 805 (biography only in a Sunni dictionary). `shared`, `imam` and `not_a_name` unchanged.
+- **The original 7,639 unlisted:** 1,541 identified, 390 variants, 244 Sunni books, 843 possible (`profile_json.same_name_in`: a sole namesake exists but nothing confirms him), 4,621 left (3,449 occur once).
+- **Checks:** given another name's neighbours, (a) matches 24 of 12,906 names against 2,614 with the right ones, and (b) 26 of 5,000 against 825. All other tables lost or changed no row.
+- **Caveats:** some of the 4,621 are not men (book titles, text fragments). A few well-known men known by title remain (الحبري, أبو الصلت الهروي, أبو جعفر الطوسي). Khūʾī and Namāzī list some men twice, so persons are over-counted. `mention_resolutions` was not changed.
+
+**All surviving Shiʿi hadith books: download, split, repeat grouping & full-shelf topic census (COMPLETE locally, 2026-12-26; production unchanged).**
+- **Rollback:** `eshia-research/eshia_research.before-hadith-books.20261226.db` (`9,311.9 MB`); active local DB `eshia-research/eshia_research.db` (`14,048.6 MB`).
+- **Crawler & HTML footnote fix (`crawler/jobs.py`, `crawler/parser.py`):** preserved `response.url` on redirect so out-of-range volume/page requests no longer duplicate title pages (cleaned 171 existing duplicate cover rows), preserved HTML footnote dividers before text extraction, replaced Persian *Ṣaḥīfa al-Sajjādiyya* with an Arabic edition, and crawled all 34 missing hadith works + *Wasāʾil* HTML (`pages` `205,473` → `308,950`; `0` lost/changed rows across all 40+ untouched tables; `PRAGMA quick_check = ok`, `foreign_key_check = []`).
+- **107-book split hadith shelf (`collection_split.py`, `stage2_extract.py` — `351,903` split reports total):**
+  - **Core canon & *Biḥār* (`5` books in `hadiths`):** **`90,407` reports** (`chains=89,536`, `chain_nodes=405,799`, `mention_resolutions=380,589`, `persons=28,560` — production reader/graph tables 100% immutable).
+  - **Re-split 45 early primary chained books (`tiers 1B + 1C` in `staged_reports`):** **`28,639` reports** (`25,673` `primary_text`, `2,431` `unmarked_text`, `514` `modern_mustadrak`, `21` `editorial_supplement`), **`24,580` `staged_chains`**, **`126,600` `staged_chain_nodes`**. Repaired under-split works (*Baṣāʾir* `397` → `1,440+`, *ʿIlal* `954` → `1,447`) and over-split works (*Amālī al-Ṭūsī* `2,401` → `~1,550`), eliminated `2,000+` false chains from follow-up questions (`«وسألته عن…»` in *Qurb al-Isnād* / *Masāʾil ʿAlī b. Jaʿfar*), tagged modern editors' additions as `modern_mustadrak`, separated misattributed *Uṣūl 16* sub-notebooks, and corrected *Tafsīr al-Qummī* Abū al-Jārūd scope (`909` → `198`). Note: earlier v2/v3 sweep counts over Stage 2 reflect the prior split until re-swept.
+  - **57 collection / unchained works (`tier="collection"` in `staged_reports`, `0` chains so secondary re-quotes never add witnesses):** **`232,857` reports** (`221,621` `primary_text`, `11,236` `unmarked_text`), including *Jāmiʿ Aḥādīth al-Shīʿa* (`43,976`), *Wasāʾil al-Shīʿa* (`35,943`), *al-Wāfī* (`25,670`), *Mustadrak al-Wasāʾil* (`23,209`), *Nūr al-Thaqalayn* (`13,406`), *al-Burhān* (`12,117`), *Ghurar al-Ḥikam* (`11,821`), *Ithbāt al-Hudāt* (`8,669`), *Mustadrak al-ʿAwālim* (`7,924`), *ʿAwālī al-Laʾālī* (`4,923`), *Daʿāʾim al-Islām* (`3,505`), *Makārim al-Akhlāq*, *Ḥilyat al-Abrār*, *Nahj al-Balāgha*, *al-Ṣaḥīfa al-Sajjādiyya*, *Kitāb Sulaym*, *al-Iḥtijāj*, *Tuḥaf al-ʿUqūl*, and *Tafsīr al-ʿAyyāshī*.
+  - **Indexes rebuilt:** `staged_reports_fts = 261,496` rows (`102` `staged_reports` books); `chain_names = 36,713` rows (`identified=15,152`, `imam=1,145`, `shared=2,089`, `possible_match=4,197`, `unlisted=4,504`, `variant=686`, `sunni_books=304`, `probable_spelling_variant=137`, `not_a_name=8,499`).
+- **Cross-compendium repeat grouping & orphan engine (`report_groups.py`):** strips chains, compiler sigla (*Biḥār*, *Wasāʾil*, *Jāmiʿ*, *Mustadrak*), honorifics and trailing remarks (`بيان:`/`أقول:`), matches both full copies and *taqṭīʿ* legal excerpts with a rare-word floor, collapses derivative compendia under `secondary_citations` (`0` witness weight) beneath the earliest surviving primary witness (`early_primary` / `unchained_monograph`), verifies candidate `late_compendium_orphan` items via FTS across all early books, and parses the late compiler's cited source.
+- **Full-shelf topic census & blind recall benchmark (`topic_census.py`, CLI `topic-census` / `benchmark-recall`, read-only MCP `query_topic_hadiths` / `measure_topic_recall`):** multi-channel FTS5 + chapter/bāb retrieval (`hadiths.section_title`, `topics`, `thaqalayn_structure_maps`, `staged_reports.metadata_json $.chapter`) + ditto-matn (`مثله`/`نحوه`) resolution, Imam speaker attribution, primary chain scoring (`compute_witness_ledger` + `run_forensic_sweep`), and explicit coverage ledger. On the 5-chapter / 189-report blind recall benchmark (*Uṣūl al-Kāfī*, *Furūʿ al-Kāfī*, *Wasāʾil*), text-only + parallel grouping with target headings masked recovers **`92 / 189` (`48.7%`)** while hybrid chapter + text retrieval recovers **`189 / 189` (`100.0%`)**.
+- **Caveats:** where an online OCR edition misprints or drops a printed hadith number (*Wasāʾil* ~281, *Mustadrak* ~148, *al-Wāfī* ~182, *ʿAwālī* ~452+), the hadith's text stays joined to the preceding entry rather than vanishing; prose-heavy treatises without printed report numbers (*al-Ṭarāʾif*, *Saʿd al-Suʿūd*, *Kashf al-Maḥajja*) split at passage openings. **711 backend tests** and `alembic check` pass.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)
@@ -993,7 +1014,14 @@ python -m eshia_research.cli --help
 ... refine-collective-context --source-book-id 11021
 ... refine-collective-context --source-book-id 10083 --source-book-id 11002  # idempotent
 ... import-namazi            # pages of 12156 must be crawled first
-... build-chain-register     # replaces chain_names; ~1 min
+... import-sunni-rijal       # pages of the six dictionaries must be crawled first
+... build-chain-register     # after both imports; replaces chain_names; ~3 min
+
+# stage 2 & full-shelf collection split / topic census
+... extract-stage2           # re-splits & chain-extracts the 45 primary audited books
+... split-collections        # splits the 57 unchained/collection books + rebuilds staged_reports_fts
+... topic-census -q "البداء" -c "باب البداء"   # full-shelf 107-book grouped census (read-only)
+... benchmark-recall         # 5-chapter blind vs hybrid recall benchmark (read-only)
 
 # audits / measurement (read-only)
 ... eval-resolution   --source-book-id 11005
@@ -1001,7 +1029,7 @@ python -m eshia_research.cli --help
 ... audit-hadith-splits --source-book-id 11005 --include-chain-index
 
 # tests
-pytest -q        # 634 passing
+pytest -q        # 711 passing
 ```
 Frontend: `npm run lint && npm run build` in `web/`.
 Local dev: API `127.0.0.1:8000`, web `127.0.0.1:3000` (backend takes ~60–90 s to boot —

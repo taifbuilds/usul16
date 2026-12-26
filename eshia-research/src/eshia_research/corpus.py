@@ -262,6 +262,17 @@ STAGED_AUDIT_SOURCE_BOOK_IDS = (
     *EXTERNAL_LOCAL_AUDIT_SOURCE_BOOK_IDS,
 )
 
+# Sunni biographical dictionaries, held only to identify the Sunni transmitters
+# in Shiʿi chains. Not audit sources: sweeps of the Imami rijal spine skip them.
+SUNNI_RIJAL_SOURCE_BOOK_IDS = (
+    "40205",  # al-Jarh wa-l-Ta'dil (Ibn Abi Hatim)
+    "40341",  # Tahdhib al-Tahdhib (Ibn Hajar)
+    "22013",  # Ta'rikh Baghdad (al-Khatib al-Baghdadi)
+    "40424",  # Lisan al-Mizan (Ibn Hajar)
+    "40200",  # al-Thiqat (Ibn Hibban)
+    "40173",  # al-Isaba (Ibn Hajar)
+)
+
 # Every source id hidden from readers, for whatever reason. The catalogue, the
 # book pages, search and the stat tiles must all agree: a book the catalogue
 # refuses to list should not be reachable by searching for it either.
@@ -270,6 +281,7 @@ HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS = (
     *UNPUBLISHED_SOURCE_BOOK_IDS,
     *EXTERNAL_RIJAL_SOURCE_BOOK_IDS,
     *STAGED_AUDIT_SOURCE_BOOK_IDS,
+    *SUNNI_RIJAL_SOURCE_BOOK_IDS,
 )
 
 BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"

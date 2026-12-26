@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, SoupStrainer, Tag
 
 # Matches the numeric book id that starts every content/book URL on eShia,
 # e.g. https://lib.eshia.ir/26395 or https://lib.eshia.ir/10009/1/1
@@ -142,6 +142,9 @@ def _heading_own_text(heading: Tag | None) -> str | None:
     return None
 
 
+FOOTNOTE_RULE = "_" * 8
+
+
 def parse_page(html: str, page_url: str) -> ParsedPage:
     soup = BeautifulSoup(html, "lxml")
     book_id = extract_book_id(page_url) or ""
@@ -181,6 +184,10 @@ def parse_page(html: str, page_url: str) -> ParsedPage:
             # but cloud/batch crawls may only carry text_raw.
             for br in content_cell.find_all("br"):
                 br.replace_with("\n")
+            # The rule above a page's footnotes: without it the editor's notes
+            # read as part of the last hadith on the page.
+            for hr in content_cell.find_all("hr"):
+                hr.replace_with(f"\n{FOOTNOTE_RULE}\n")
             lines = [line.strip() for line in content_cell.get_text("\n").splitlines() if line.strip()]
             text = "\n".join(lines) or None
 
@@ -201,6 +208,37 @@ def parse_page(html: str, page_url: str) -> ParsedPage:
         last_page_url=urljoin(page_url, last_link["href"]) if last_link and last_link.get("href") else None,
         toc_url=urljoin(page_url, toc_link["href"]) if toc_link and toc_link.get("href") else None,
     )
+
+
+def page_paragraphs(html: str) -> list[str]:
+    """The page's own paragraphs, without its footnotes and note marks.
+
+    `ParsedPage.text` breaks lines wherever the HTML source wraps, so a line
+    start there says nothing about where a hadith starts; a paragraph does.
+    """
+    only_text = SoupStrainer("td", class_="book-page-show")  # most of the page is menus
+    cell = BeautifulSoup(html, "lxml", parse_only=only_text).find("td")
+    if cell is None:
+        return []
+    for part in cell.select("div.sticky-menue, div.footnote, a[name^=_ftn], a[href^='#_ftn'], sup"):
+        part.extract()
+    rule = cell.find("hr")
+    if rule is not None:
+        for part in list(rule.find_all_next()):
+            if cell in part.parents:
+                part.extract()
+        for text in list(rule.find_all_next(string=True)):
+            if cell in text.parents:
+                text.extract()
+        rule.extract()
+    for mark in cell.find_all(["br", "p", "div"]):
+        mark.insert_before("\0")
+        mark.insert_after("\0")
+    paragraphs = [text for part in cell.get_text().split("\0") if (text := " ".join(part.split()))]
+    # «الأمور [٣٣١٩]»: a note mark typed into the line; one that opens it is a hadith's number.
+    paragraphs = [re.sub(r"(?<=\S)\s*\[\d+\]", "", text) for text in paragraphs]
+    typed_rule = next((i for i, text in enumerate(paragraphs) if len(text) > 7 and not text.strip("_ ")), None)
+    return paragraphs[:typed_rule]
 
 
 def last_page_number(parsed: ParsedPage) -> int | None:

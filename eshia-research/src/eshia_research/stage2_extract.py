@@ -29,6 +29,7 @@ from typing import Any
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from eshia_research.collection_split import RULES, read_volumes, split_volume
 from eshia_research.corpus import (
     QUARANTINED_SOURCE_BOOK_IDS,
     STAGE2_CHAINED_SOURCE_BOOK_IDS,
@@ -234,40 +235,17 @@ def _searchable_view(raw: str) -> tuple[str, list[int]]:
 
 
 # Regexes executed on `_searchable_view` (diacritic-free, alif/yeh/kaf/digit normalised!)
-_ISNAD_LOOKAHEAD = (
-    r"(?:و\s*)?(?:حدثن|اخبرن|عن\s|عنه|قال|روي|بالاسناد|بهذا|عده|عدة|"
-    r"علي\s|محمد|احمد|جعفر|ابو|ابي|الحسن|الحسين|عباد|سالت|سيل|دخلت|ذكر|في\s+روايه|في\s+رواية|من\s+كتاب|وبالاسناد|وبهذا)"
-)
-_NUMBERED_REPORT_RE = re.compile(
-    r"(?:^|\n|[.؟!]\s+)\s*(?:\[\s*[0-9]+\s*\]\s*\n?\s*)?"
-    r"(?:[0-9]{1,4}\s*[/\-]\s*)?"
-    r"(?P<num>[0-9]{1,5})\s*(?:[-ـ–—.)]|\s+[-ـ–—.]|\n\s*[-ـ–—]?|\s+(?=(?:و\s*)?(?:حدثن|اخبرن|بالاسناد|بهذا|عنه\s+عن|عن\s)))\s*"
-    + r"(?="
-    + _ISNAD_LOOKAHEAD
-    + r")",
-    re.MULTILINE,
-)
-_INLINE_NUM_ISNAD_RE = re.compile(
-    r"(?<=\s)(?P<num>[0-9]{1,5})\s*[-ـ–—]\s*"
-    r"(?=(?:و\s*)?(?:حدثن|اخبرن|بالاسناد|بهذا\s+الاسناد|عنه\s+عن|عن\s+(?:ابي|علي|محمد|احمد|جعفر|الحسن|الحسين)))",
-)
-_UNNUMBERED_ISNAD_START_RE = re.compile(
-    r"(?:^|\n)\s*(?=(?:و\s*)?(?:حدثنا|حدثني|اخبرنا|اخبرني|وبالاسناد|بالاسناد|وبهذا\s+الاسناد|بهذا\s+الاسناد|وعنه\s*،?\s*عن|عنه\s*،?\s*عن|روي\s+عن|قال\s+ابو\s+الحسن\s+علي\s+بن\s+ابراهيم|قال\s+مصنف\s+هذا\s+الكتاب|قال\s+محمد\s+بن\s+علي\s+بن\s+الحسين))",
-    re.MULTILINE,
-)
-
 # Structural headers (all diacritic-free normalised)
 _CHAPTER_HEADER_RE = re.compile(
     r"(?:^|\n)\s*(?:[0-9]+\s*[-ـ–—.)]?\s*)?(?:باب\s+|الباب\s+|كتاب\s+|المجلس\s+|سوره\s+|سورة\s+|فصل\s+|ذكر\s+ما\s+روي|رجع\s+الي\s+روايه|رجع\s+الي\s+رواية)",
     re.MULTILINE,
 )
-_MAJLIS_RE = re.compile(r"(?:^|\n)\s*(المجلس\s+[^\n]{1,100})", re.MULTILINE)
+_MAJLIS_RE = re.compile(r"(?:^|\n)\s*((?:\[\s*\d+\s*\]\s*(?:ال)?|ال)مجلس\s+[^\n]{1,100})", re.MULTILINE)
 _USUL16_SUBBOOK_RE = re.compile(
-    r"(?:^|\n)\s*((?:كتاب|اصل|نسخه|نسخة)\s+[^\n]{3,120})", re.MULTILINE
+    r"(?:^|\n)[\s<]*(?:فهرس\s+الموضوعات[\s>]*)?((?:كتاب|اصل|نسخه|نسخة|من\s+نوادر|المختار\s+من\s+كتاب)\s+[^\n<]{3,120})", re.MULTILINE
 )
 _IQAB_RESET_RE = re.compile(r"كتاب\s+عقاب\s+الاعمال|عقاب\s+الاعمال")
 _QUMMI_JARUD_RE = re.compile(r"في\s+رواي[هة]\s+ابي\s+الجارود|حدثني\s+ابي\s+عن\s+ابي\s+الجارود")
-_QUMMI_RETURN_RE = re.compile(r"رجع\s+الي\s+رواي[هة]|رجع\s+الحديث|رجع\s*:")
 _AUTHOR_COMMENTARY_RE = re.compile(
     r"^\s*(?:قال\s+مصنف\s+هذا\s+الكتاب|قال\s+محمد\s+بن\s+علي\s+بن\s+الحسين|قال\s+الشيخ\s+المفيد|قال\s+ابو\s+جعفر\s+الطوسي|قال\s+المولف)"
 )
@@ -277,7 +255,7 @@ _EMBEDDED_LETTER_RE = re.compile(
 _INDEX_PAGE_RE = re.compile(
     r"(?:^|\n)\s*(?:الفهرس|فهرس\s+|الفهارس|كشاف\s+|مصادر\s+التحقيق|المصادر\s+والمراجع|مقدم[هة]\s+المحقق|\(\s*[ابجدهوزحطيكلمنسعفصقرشتثخذضظغ]\s*\)\s*\n)"
 )
-_MUSTADRAK_HEAD_RE = re.compile(r"المستدرك|مستدرك\s+|الملحق|ملحق\s+")
+_MUSTADRAK_HEAD_RE = re.compile(r"المستدرك|مستدركات|مستدرك\s+|الملحق|ملحق\s+")
 _APPARATUS_SIGLUM_RE = re.compile(r"\(\s*(?:مج|ب|خ|ظ|ن|ك|ص|ط)\s*\)")
 
 # Isnad/Matn split markers (all executed on `_searchable_view`)
@@ -300,6 +278,8 @@ _MATN_SPLIT_RE = re.compile(
     r"في\s+قول\s+الله|في\s+قوله\s+تعالي|في\s+قوله\s+عز"
     r")"
 )
+# «And I asked him about …»: the next question of one conversation names nobody.
+_QUESTION_OPEN_RE = re.compile(r"^\W*(?:و\s*)?سال(?:ته|ناه)\s")
 _COLON_AFTER_IMAM_RE = re.compile(
     r"(?:عليه\s+السلام|عليهم\s+السلام|صلي\s+الله\s+عليه\s+واله(?:\s+وسلم)?|\(\s*ع\s*\)|\(\s*ص\s*\)|\sع\s|\sص\s)\s*[:،]?\s*(?:قال|قالت|يقول|سيل|انه)?\s*[:،]"
 )
@@ -473,10 +453,10 @@ def _split_isnad_and_matn(report_text: str) -> tuple[str | None, str, float]:
 
     sv, pos_map = _searchable_view(text)
     lead_m = re.match(
-        r"^(?:\[\s*[0-9]+\s*\]\s*)?(?:[0-9]{1,4}\s*[/\-]\s*)?[0-9]{1,5}\s*[-ـ–—./)]\s*",
+        r"^(?:\[\s*[0-9]+\s*\]\s*)?(?:(?:[0-9]{1,4}\s*[/\-]\s*)?[0-9]{1,5}\s*[-ـ–—./)]\s*)?",
         sv,
     )
-    body_start_sv = lead_m.end() if lead_m else 0
+    body_start_sv = lead_m.end()
     body_sv = sv[body_start_sv:]
     body_raw = text[pos_map[body_start_sv] :].strip()
     if not body_raw:
@@ -486,7 +466,7 @@ def _split_isnad_and_matn(report_text: str) -> tuple[str | None, str, float]:
     sv, pos_map = _searchable_view(body_raw)
     window = sv[:1000]
 
-    if not _ISNAD_SIGNAL_RE.search(window[:450]):
+    if _QUESTION_OPEN_RE.match(window) or not _ISNAD_SIGNAL_RE.search(window[:450]):
         return None, body_raw, 0.2
 
     candidates: list[tuple[int, float]] = []
@@ -524,77 +504,6 @@ def _split_isnad_and_matn(report_text: str) -> tuple[str | None, str, float]:
     if not matn_raw or len(isnad_raw) < 6:
         return None, body_raw, 0.25
     return isnad_raw, matn_raw, conf
-
-
-def _segment_page_block(text: str) -> list[tuple[str | None, str, int, int]]:
-    """Split a contiguous text buffer into `(report_number, chunk_text, start_off, end_off)`.
-
-    Executes all boundary regexes on the 1-to-1 diacritic-free view and maps
-    every slice back to exact raw offsets in `text`.
-    """
-    if not text.strip():
-        return []
-
-    sv, pos_map = _searchable_view(text)
-    boundaries: list[tuple[int, str | None]] = []
-
-    for m in _NUMBERED_REPORT_RE.finditer(sv):
-        num = m.group("num")
-        pos = m.start("num")
-        boundaries.append((pos, num))
-
-    for m in _INLINE_NUM_ISNAD_RE.finditer(sv):
-        num = m.group("num")
-        pos = m.start("num")
-        boundaries.append((pos, num))
-
-    numbered_positions = {pos for pos, _ in boundaries}
-    for m in _UNNUMBERED_ISNAD_START_RE.finditer(sv):
-        pos = m.start()
-        if sv[pos : pos + 1] == "\n":
-            pos += 1
-        if any(abs(pos - np) <= 18 for np in numbered_positions):
-            continue
-        boundaries.append((pos, None))
-
-    header_positions: list[int] = []
-    for m in _CHAPTER_HEADER_RE.finditer(sv):
-        pos = m.start()
-        if sv[pos : pos + 1] == "\n":
-            pos += 1
-        header_positions.append(pos)
-    header_positions.sort()
-
-    if not boundaries:
-        stripped = text.strip()
-        if len(stripped) >= 25:
-            return [(None, stripped, 0, len(text))]
-        return []
-
-    boundaries.sort(key=lambda x: x[0])
-    deduped: list[tuple[int, str | None]] = []
-    for pos, num in boundaries:
-        if deduped and pos - deduped[-1][0] < 10:
-            if deduped[-1][1] is None and num is not None:
-                deduped[-1] = (deduped[-1][0], num)
-            continue
-        deduped.append((pos, num))
-
-    import bisect
-
-    chunks: list[tuple[str | None, str, int, int]] = []
-    for i, (start_sv, num) in enumerate(deduped):
-        end_sv = deduped[i + 1][0] if i + 1 < len(deduped) else len(sv)
-        # Trim trailing chapter header belonging to next section via binary search
-        hi_idx = bisect.bisect_right(header_positions, start_sv + 40)
-        if hi_idx < len(header_positions) and header_positions[hi_idx] < end_sv:
-            end_sv = header_positions[hi_idx]
-        raw_start = pos_map[start_sv]
-        raw_end = pos_map[end_sv]
-        chunk = text[raw_start:raw_end].strip()
-        if len(chunk) >= 20:
-            chunks.append((num, chunk, raw_start, raw_end))
-    return chunks
 
 
 _CROSS_REF_SUFFIX_RE = re.compile(
@@ -964,23 +873,8 @@ def _extract_book_stage2(
         db.execute(delete(StagedReport).where(StagedReport.source_book_id == sid))
         db.flush()
 
-    pages = list(
-        db.scalars(
-            select(Page)
-            .where(Page.book_id == book.id)
-            .order_by(Page.volume_number, Page.page_number)
-        )
-    )
-    stats.pages_scanned = len(pages)
-    if not pages:
-        return stats
-
-    # Group pages by volume
-    by_vol: dict[int, list[Page]] = defaultdict(list)
-    for p in pages:
-        by_vol[int(p.volume_number or 0)].append(p)
-
-    for vol_num, vol_pages in sorted(by_vol.items()):
+    for vol_num, urls, vol_pages in read_volumes(db, book, RULES[sid]):
+        stats.pages_scanned += len(vol_pages)
         book_state: dict[str, Any] = {
             "in_mustadrak": False,
             "in_index": False,
@@ -993,50 +887,31 @@ def _extract_book_stage2(
             "active_block_header": None,
         }
 
-        # Concatenate cleaned text per volume while recording page spans & page layers
-        buf_parts: list[str] = []
-        page_spans: list[tuple[int, int, Page, str]] = []  # (start_off, end_off, Page, page_layer)
-        max_page_in_vol = max((p.page_number for p in vol_pages), default=0)
-        cursor = 0
-        for p in vol_pages:
-            cleaned = _strip_page_footnotes(p.text_raw or "")
+        max_page_in_vol = max(urls, default=0)
+        layer_of: dict[int, str] = {}
+        cleaned_pages: list[tuple[int, list[str]]] = []
+        for number, paragraphs in vol_pages:
+            cleaned = _strip_page_footnotes("\n".join(paragraphs))
             if not cleaned:
                 continue
-            p_layer = _classify_page_layer(
-                sid, vol_num, p.page_number, max_page_in_vol, cleaned, book_state
+            layer_of[number] = _classify_page_layer(
+                sid, vol_num, number, max_page_in_vol, cleaned, book_state
             )
-            start_off = cursor
-            buf_parts.append(cleaned)
-            cursor += len(cleaned)
-            page_spans.append((start_off, cursor, p, p_layer))
-            buf_parts.append("\n")
-            cursor += 1
+            cleaned_pages.append((number, cleaned.splitlines()))
 
-        full_text = "".join(buf_parts)
-        if not full_text.strip():
-            continue
-
-        # Helper to map character offset to Page & base page layer
-        def _page_at(offset: int) -> tuple[Page, str]:
-            lo, hi = 0, len(page_spans) - 1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                s_off, e_off, pg, ply = page_spans[mid]
-                if offset < s_off:
-                    hi = mid - 1
-                elif offset > e_off:
-                    lo = mid + 1
-                else:
-                    return pg, ply
-            idx = max(0, min(lo, len(page_spans) - 1))
-            return page_spans[idx][2], page_spans[idx][3]
-
-        # Track book-specific running headers before each chunk
-        chunks = _segment_page_block(full_text)
-        prev_chunk_end = 0
-        for rep_num, chunk_text, c_start, c_end in chunks:
-            gap_text = full_text[prev_chunk_end:c_start]
-            prev_chunk_end = c_end
+        before = ""  # end of the previous piece, where a header may still stand
+        chapter = None
+        for piece in split_volume(cleaned_pages, RULES[sid]):
+            rep_num = None if piece.number is None else str(piece.number)
+            chunk_text = piece.text
+            headers = [before]
+            if piece.chapter != chapter:
+                chapter = piece.chapter
+                headers.append(chapter or "")
+            if not piece.marked:
+                headers.append(chunk_text)
+            gap_text = "\n".join(headers)
+            before = chunk_text[-800:]
             gap_sv, _ = _searchable_view(gap_text)
             chunk_head_sv, _ = _searchable_view(chunk_text[:350])
 
@@ -1055,10 +930,9 @@ def _extract_book_stage2(
                     book_state["sub_book_title"] = " ".join(raw_title.split())[:200]
                     book_state["sub_book_opening_route"] = None
             elif sid == "12015":
-                if _QUMMI_JARUD_RE.search(scan_ctx_sv):
-                    book_state["stratum"] = "abu_al_jarud"
-                if _QUMMI_RETURN_RE.search(scan_ctx_sv):
-                    book_state["stratum"] = "ali_ibn_ibrahim"
+                # Said of this report alone: the next one is 'Ali b. Ibrahim's own again.
+                jarud = _QUMMI_JARUD_RE.search(chunk_head_sv[:120])
+                book_state["stratum"] = "abu_al_jarud" if jarud else "ali_ibn_ibrahim"
             elif sid == "15151":
                 if _IQAB_RESET_RE.search(scan_ctx_sv):
                     book_state["sub_work"] = "iqab_al_amal"
@@ -1069,19 +943,20 @@ def _extract_book_stage2(
                     raw_mj = gap_text[g_map[mj_m.start(1)] : g_map[mj_m.end(1)]]
                     book_state["majlis"] = " ".join(raw_mj.split())[:150]
 
-            start_page_obj, base_layer = _page_at(c_start)
-            end_page_obj, _ = _page_at(max(c_start, c_end - 1))
+            base_layer = layer_of[piece.start_page]
+            if base_layer == "primary_text" and not piece.marked:
+                base_layer = "unmarked_text"
 
             # Report-level layer overrides (author commentary, embedded letters)
             layer = base_layer
-            if layer == "primary_text":
+            if layer in ("primary_text", "unmarked_text"):
                 if sid in _SADUQ_COMMENTARY_BOOK_IDS and _AUTHOR_COMMENTARY_RE.search(chunk_head_sv):
                     layer = "author_commentary"
                 elif sid in ("27045", "15084", "15220") and _EMBEDDED_LETTER_RE.search(chunk_head_sv) and not _ISNAD_SIGNAL_RE.search(chunk_head_sv[:180]):
                     layer = "embedded_letter"
 
             isnad_raw, matn_raw, parser_conf = _split_isnad_and_matn(chunk_text)
-            if layer in ("author_commentary", "editorial_supplement"):
+            if layer in ("author_commentary", "editorial_supplement", "unmarked_text"):
                 isnad_raw = None
             elif isnad_raw and _EDITORIAL_ISNAD_JUNK_RE.search(_n(isnad_raw)):
                 isnad_raw = None
@@ -1109,6 +984,10 @@ def _extract_book_stage2(
                     book_state["active_block_header"] = isnad_raw[:400]
 
             meta: dict[str, Any] = {}
+            if piece.chapter:
+                meta["chapter"] = piece.chapter
+            if piece.note:
+                meta["compiler_note"] = piece.note
             if sid == "86022":
                 if book_state["sub_book_title"]:
                     meta["sub_book_title"] = book_state["sub_book_title"]
@@ -1137,14 +1016,14 @@ def _extract_book_stage2(
                 tier=tier,
                 compiler_death_ah=death_ah,
                 volume=vol_num,
-                start_page=start_page_obj.page_number,
-                end_page=end_page_obj.page_number,
+                start_page=piece.start_page,
+                end_page=piece.end_page,
                 report_number=rep_num,
                 layer=layer,
                 isnad_raw=isnad_raw,
                 matn_raw=matn_raw,
                 matn_norm=matn_norm,
-                source_url=start_page_obj.source_url,
+                source_url=urls[piece.start_page],
                 parser_confidence=parser_conf,
                 manifest_traps_json=traps_payload,
                 metadata_json=meta or None,

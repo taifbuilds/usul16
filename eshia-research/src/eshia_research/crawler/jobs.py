@@ -338,6 +338,7 @@ def _fetch_and_store_page(
         _log(db, url, status="error", http_status=response.status_code)
         return None, None
 
+    url = str(response.url)  # a page that does not exist redirects to the first that does
     checksum = compute_checksum(response.text)
     parsed = parse_page(response.text, url)
 
@@ -823,6 +824,7 @@ def _fetch_page_record(
     if response.status_code != 200:
         return None, None
 
+    url = str(response.url)  # a page that does not exist redirects to the first that does
     checksum = compute_checksum(response.text)
     parsed = parse_page(response.text, url)
     record = {

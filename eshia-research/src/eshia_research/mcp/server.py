@@ -34,6 +34,10 @@ from eshia_research.forensic_sweep import (
 from eshia_research.witness_ledger import (
     compute_witness_ledger as _compute_witness_ledger,
 )
+from eshia_research.topic_census import (
+    measure_blind_chapter_recall as _measure_blind_chapter_recall,
+    query_topic_hadiths as _query_topic_hadiths,
+)
 from eshia_research.mcp.audit import (
     _attribution_metadata,
     _manifest_for_book,
@@ -487,6 +491,42 @@ def compute_witness_ledger(
         )
 
 
+def query_topic_hadiths(
+    queries: list[str],
+    *,
+    chapter_cues: list[str] | None = None,
+    source_book_ids: list[str] | None = None,
+    include_collections: bool = True,
+    include_supplemental_layers: bool = False,
+    verify_orphans: bool = True,
+    evaluate_primary_chains: bool = True,
+    max_groups_returned: int = 120,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Search all 107 split Shia hadith books (351,903 reports) for a belief or fiqh topic, group cross-compendium repeats under their earliest primary witness, surface late-only orphan reports with their cited sources, identify attributed Imams, score primary chains, and report full corpus coverage."""
+    with readonly_session(db) as session:
+        return _query_topic_hadiths(
+            session,
+            queries=queries,
+            chapter_cues=chapter_cues,
+            source_book_ids=source_book_ids,
+            include_collections=include_collections,
+            include_supplemental_layers=include_supplemental_layers,
+            verify_orphans=verify_orphans,
+            evaluate_primary_chains=evaluate_primary_chains,
+            max_groups_returned=max_groups_returned,
+        )
+
+
+def measure_topic_recall(
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Run the empirical blind chapter-recall benchmark across known belief and fiqh chapters (masking chapter headings to measure text + parallel-grouping recall vs hybrid recall)."""
+    with readonly_session(db) as session:
+        return _measure_blind_chapter_recall(session)
+
+
 def build_mcp_server() -> Any:
     """Create and configure the stdio MCP server with all read-only audit tools."""
     if _MCPServerClass is None:  # pragma: no cover
@@ -714,6 +754,36 @@ def build_mcp_server() -> Any:
                 mode=mode,
             )
         )
+
+    @mcp_app.tool(name="query_topic_hadiths")
+    async def mcp_query_topic_hadiths(
+        queries: list[str],
+        chapter_cues: list[str] | None = None,
+        source_book_ids: list[str] | None = None,
+        include_collections: bool = True,
+        include_supplemental_layers: bool = False,
+        verify_orphans: bool = True,
+        evaluate_primary_chains: bool = True,
+        max_groups_returned: int = 120,
+    ) -> dict[str, Any]:
+        """Search all 107 split Shia hadith books (351,903 reports: Four Books + 45 early Stage 2 books + Bihar + 57 fiqh/aqida/tafsir compendia like Wasa'il, Mustadrak, Jami' Ahadith al-Shi'a, al-Wafi, al-Burhan, Nur al-Thaqalayn) for any belief or fiqh topic. Collapses secondary re-quotes under their earliest primary witness without inflating chain counts, flags late-only orphan reports with their cited sources, identifies attributed Imams, scores primary chains, and includes a full coverage ledger."""
+        return await _run_safe(
+            lambda: query_topic_hadiths(
+                queries=queries,
+                chapter_cues=chapter_cues,
+                source_book_ids=source_book_ids,
+                include_collections=include_collections,
+                include_supplemental_layers=include_supplemental_layers,
+                verify_orphans=verify_orphans,
+                evaluate_primary_chains=evaluate_primary_chains,
+                max_groups_returned=max_groups_returned,
+            )
+        )
+
+    @mcp_app.tool(name="measure_topic_recall")
+    async def mcp_measure_topic_recall() -> dict[str, Any]:
+        """Run the empirical blind chapter-recall benchmark (hiding target chapter headings to measure text-only + cross-compendium grouping recovery vs hybrid chapter+text recovery)."""
+        return await _run_safe(lambda: measure_topic_recall())
 
     return mcp_app
 

@@ -128,3 +128,14 @@ def test_parse_page_detects_image_only_scanned_book():
     assert parsed.source_book_id == "26395"
     assert parsed.is_image_only is True
     assert parsed.text is None
+
+
+def test_footnotes_stay_apart_from_the_hadith_above_them():
+    from eshia_research.stage2_extract import _strip_page_footnotes
+
+    def body(rule: str) -> str:
+        html = f'<td class="book-page-show"><p>قال عليه السلام: الصلاة عمود الدين.</p>{rule}<p>[1] في المصدر: عماد.</p></td>'
+        return _strip_page_footnotes(parse_page(html, "https://lib.eshia.ir/1/1/1").text)
+
+    assert body("<hr>") == "قال عليه السلام: الصلاة عمود الدين."
+    assert "عماد" in body("")  # no rule, nothing cut

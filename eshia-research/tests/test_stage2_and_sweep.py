@@ -85,7 +85,9 @@ def _add_book_page(
         page_number=page,
         text_raw=text_raw,
         text_normalised=normalise_arabic_persian(text_raw),
-        html_raw=text_raw,
+        html_raw="<td class='book-page-show'>"
+        + "".join(f"<p>{line}</p>" for line in text_raw.split("\n"))
+        + "</td>",
         source_url=f"https://lib.eshia.ir/{source_book_id}/{volume}/{page}",
         checksum=f"{source_book_id}-{volume}-{page}",
     )

@@ -782,6 +782,20 @@ def import_namazi_cmd() -> None:
         typer.echo(f"{key}: {value}")
 
 
+@app.command("import-sunni-rijal")
+def import_sunni_rijal_cmd() -> None:
+    """Store the entries of the Sunni biographical dictionaries whose pages
+    are crawled (see SUNNI_RIJAL_SOURCE_BOOK_IDS). Rebuild
+    the chain register afterwards."""
+    from eshia_research.rijal.sunni_rijal import import_sunni_rijal
+
+    with SessionLocal() as db:
+        stats = import_sunni_rijal(db)
+        db.commit()
+    for source_id, entries in stats.items():
+        typer.echo(f"{source_id}: {entries} entries")
+
+
 @app.command("build-chain-register")
 def build_chain_register_cmd() -> None:
     """Register every name standing in any chain, known or not."""
@@ -2927,6 +2941,28 @@ def extract_stage2_cmd(
         )
 
 
+@app.command("split-collections")
+def split_collections_cmd(
+    source_book_ids: list[str] = typer.Option(
+        [], "--book-id", help="Defaults to every book with a rule that extract-stage2 does not cover."
+    ),
+) -> None:
+    """Split the hadith books outside the audit into single reports, without chains."""
+    from eshia_research.collection_split import RULES, split_book
+    from eshia_research.corpus import STAGE2_CHAINED_SOURCE_BOOK_IDS
+    from eshia_research.fts import rebuild_staged_reports_fts
+
+    _init_db()
+    with SessionLocal() as db:
+        for source_id in source_book_ids or [b for b in RULES if b not in STAGE2_CHAINED_SOURCE_BOOK_IDS]:
+            stats = split_book(db, source_id)
+            typer.echo(
+                f"{source_id}: reports={stats.reports} numbered={stats.numbered} unmarked={stats.unmarked} "
+                f"missing={sum(map(len, stats.missing.values()))}"
+            )
+        typer.echo(f"staged_reports_fts: {rebuild_staged_reports_fts(db)}")
+
+
 @app.command("sweep")
 def sweep_cmd(
     queries: list[str] = typer.Option(
@@ -3083,6 +3119,74 @@ def ingest_local_cmd(
         f"(arabic_primary={rep.pages_arabic_primary}, editorial_supplement={rep.pages_editorial_or_non_arabic}) "
         f"digital_warning={rep.digital_warning}"
     )
+
+
+@app.command("topic-census")
+def topic_census_cmd(
+    queries: list[str] = typer.Option(..., "--query", "-q", help="Arabic phrase/keyword query (repeatable)."),
+    chapter_cues: list[str] = typer.Option([], "--chapter-cue", "-c", help="Optional chapter/bab cue (repeatable)."),
+    include_collections: bool = typer.Option(True, "--collections/--primary-only", help="Include Bihar + 57 secondary compendia."),
+    evaluate_chains: bool = typer.Option(True, "--evaluate-chains/--no-evaluate-chains", help="Evaluate primary chains."),
+    max_groups: int = typer.Option(120, "--max-groups", help="Maximum grouped hadiths returned."),
+    output_json: str | None = typer.Option(None, "--output-json", help="Optional JSON output file path."),
+) -> None:
+    """Search all 107 split Shia hadith books (351,903 reports) for a belief or fiqh topic, grouping repeats and scoring chains."""
+    import json as _json
+    from pathlib import Path
+    from eshia_research.topic_census import query_topic_hadiths
+
+    with SessionLocal() as db:
+        res = query_topic_hadiths(
+            db,
+            queries=queries,
+            chapter_cues=chapter_cues or None,
+            include_collections=include_collections,
+            evaluate_primary_chains=evaluate_chains,
+            max_groups_returned=max_groups,
+        )
+    if res.get("status") != "ok":
+        typer.echo(f"ERROR: {res.get('error')}", err=True)
+        raise typer.Exit(code=1)
+
+    cov = res["coverage_ledger"]
+    dedup = cov["deduplication"]
+    ev = res["evidence_overview"]
+    typer.echo(
+        f"Searched {cov['total_split_hadith_books']} split hadith books ({cov['total_split_reports']:,} reports). "
+        f"Matched {dedup['raw_matched_reports']:,} raw reports across {cov['retrieval']['distinct_books_matched']} books -> "
+        f"{dedup['unique_hadith_groups']:,} unique hadith groups {dedup['groups_by_origin_class']} "
+        f"(collapsed {dedup['secondary_requotes_collapsed']:,} secondary re-quotes)."
+    )
+    typer.echo(f"Evidence tier: {ev['tier']} — {ev['explanation']}")
+    if output_json:
+        out_p = Path(output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(_json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        typer.echo(f"Wrote JSON: {out_p.resolve()}")
+
+
+@app.command("benchmark-recall")
+def benchmark_recall_cmd() -> None:
+    """Run empirical blind chapter-recall benchmark over ground-truth belief and fiqh chapters."""
+    from eshia_research.topic_census import measure_blind_chapter_recall
+
+    with SessionLocal() as db:
+        res = measure_blind_chapter_recall(db)
+    typer.echo(
+        f"Evaluated {res['cases_evaluated']} chapters ({res['total_ground_truth_reports']} ground-truth reports): "
+        f"blind_recall={100.0 * res['overall_blind_recall_rate']:.1f}% "
+        f"({res['blind_text_plus_grouping_recovered']}/{res['total_ground_truth_reports']}), "
+        f"hybrid_recall={100.0 * res['overall_hybrid_recall_rate']:.1f}%."
+    )
+    for c in res["cases"]:
+        if c.get("skipped"):
+            continue
+        typer.echo(
+            f"  {c['slug']} ({c['source_book_id']}): gt={c['ground_truth_count']} "
+            f"blind_text={c['blind_text_only_found']} blind_grouped={c['blind_text_plus_grouping_found']} "
+            f"({100.0 * c['blind_recall_rate']:.1f}%) hybrid={c['hybrid_with_chapters_found']} "
+            f"({100.0 * c['hybrid_recall_rate']:.1f}%)"
+        )
 
 
 if __name__ == "__main__":

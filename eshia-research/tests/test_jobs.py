@@ -1,10 +1,14 @@
 import threading
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
+from eshia_research.config import Settings
+from eshia_research.crawler.client import Checkpoint
 from eshia_research.crawler.jobs import (
     category_name_from_url,
+    crawl_single_page,
     get_or_create_category_by_name,
     upsert_book_from_entry,
 )
@@ -51,6 +55,18 @@ def test_category_name_keeps_subcategory_segment():
 
 def test_category_name_handles_trailing_slash():
     assert category_name_from_url("https://lib.eshia.ir/فقه/all/") == "فقه"
+
+
+@pytest.mark.parametrize("served", [(2, 7), (2, 1)])
+def test_a_page_is_stored_under_the_address_it_came_from(db: Session, tmp_path, served):
+    # Volume 2 may start at page 7: asked for 2/1, the site redirects there.
+    address = "https://lib.eshia.ir/71664/{}/{}".format(*served)
+    html = '<table><tr><td class="book-page-show"><p>نص</p></td></tr></table>'
+    client = SimpleNamespace(get=lambda url: SimpleNamespace(status_code=200, text=html, url=address))
+    page = crawl_single_page(
+        db, "https://lib.eshia.ir/71664/2/1", client=client, checkpoint=Checkpoint(tmp_path / "c.json"), settings=Settings()
+    )
+    assert (page.volume_number, page.page_number) == served
 
 
 def _entry(book_id: str = "10009") -> CategoryBookEntry:

@@ -1419,6 +1419,7 @@ class ChainName(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name_norm: Mapped[str] = mapped_column(Text, unique=True)
     # identified | possible_match | shared | probable_spelling_variant | unlisted | imam | not_a_name
+    # | variant (of a commoner unlisted name) | sunni_books (found only in a Sunni dictionary)
     status: Mapped[str] = mapped_column(String(32), index=True)
     person_id: Mapped[int | None] = mapped_column(
         ForeignKey("persons.id"), nullable=True, index=True

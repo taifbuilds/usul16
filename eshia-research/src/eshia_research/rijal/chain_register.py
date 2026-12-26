@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
@@ -25,22 +25,33 @@ from eshia_research.models import (
     ChainNode,
     Hadith,
     Person,
+    PersonEntryLink,
     RijalEntry,
     StagedChain,
     StagedChainNode,
     StagedReport,
 )
 from eshia_research.normalise import normalise_arabic_persian as _n
-from eshia_research.rijal.namazi import NAMAZI_ORIGIN
+from eshia_research.rijal.chain_context import (
+    OLD_SPELLINGS,
+    BiographyIndex,
+    ChainContext,
+    established_words,
+    fold,
+    name_words,
+)
+from eshia_research.rijal.namazi import LINK_SUBJECT, NAMAZI_ORIGIN
 from eshia_research.rijal.person_resolver import (
     PersonLookup,
     _explicit_masum_person,
     build_person_lookup,
 )
+from eshia_research.rijal.sunni_rijal import SUNNI_ENTRY_KIND
 
 IDENTIFIED, POSSIBLE, SHARED = "identified", "possible_match", "shared"
 SPELLING, UNLISTED, NOT_A_NAME = "probable_spelling_variant", "unlisted", "not_a_name"
-IMAM = "imam"
+IMAM, VARIANT, SUNNI = "imam", "variant", "sunni_books"
+_UNRESOLVED = {POSSIBLE, SPELLING, UNLISTED}
 _MAX_EXAMPLES = 5
 _MAX_NEIGHBOURS = 12
 _MAX_CANDIDATES = 40
@@ -261,18 +272,10 @@ def _group(rows):
         yield (*head, tokens)
 
 
-_OLD_SPELLINGS = {
-    _n(old): _n(new)
-    for old, new in {
-        "الحرث": "الحارث", "اسحق": "اسحاق", "ابرهيم": "ابراهيم", "داوود": "داود", "الرحمان": "الرحمن",
-    }.items()
-}
-
-
 def _spellings(name: str) -> Iterable[str]:
     """The same name written otherwise: old spellings, «ه» for «ة», and the
     article chains drop or add («فضيل بن يسار» is «الفضيل بن يسار»)."""
-    yield " ".join(_OLD_SPELLINGS.get(word, word) for word in name.split())
+    yield " ".join(OLD_SPELLINGS.get(word, word) for word in name.split())
     yield re.sub(r"(?<=\w{2})ه(?= |$)", "ة", name)
     words = name.split()
     for i, word in enumerate(words):
@@ -286,12 +289,8 @@ _AL = _n("ال")
 _NEAR = 12  # words around a man's name in his own biography
 
 
-def _fold(word: str) -> str:
-    return _OLD_SPELLINGS.get(word, word).removeprefix(_AL).replace("ة", "ه").replace("ء", "")
-
-
 def _folded(text: str) -> list[str]:
-    return [_fold(word) for word in re.findall(r"\w+", text)]
+    return [fold(word) for word in re.findall(r"\w+", text)]
 
 
 def _unattested(name: str, form: str, biography: list[str]) -> bool:
@@ -375,6 +374,91 @@ def _identify(
     return UNLISTED, None, None
 
 
+def _match_by_context(
+    chains: list[list[list[str]]], rows: dict[str, dict], lookup: PersonLookup,
+    established: frozenset[str], unsettled: Iterable[str],
+) -> None:
+    """Second pass: names the books do not settle, by the company they keep."""
+    named = {name: row["person_id"] for name, row in rows.items() if row["person_id"]}
+    context = ChainContext(chains, named, established)
+    for name, person_id in named.items():
+        context.add(person_id, name)
+    in_chains = set(named.values())
+    for form, claims in lookup.form_index.items():
+        # A short form several men claim says nothing about which one is meant.
+        if len(name_words(form)) >= 2 and len({person_id for person_id, *_ in claims}) == 1:
+            if claims[0][0] in in_chains:
+                context.add(claims[0][0], form)
+    unresolved = sorted(unsettled, key=lambda name: (-_total(rows[name]), name))
+    for name in unresolved:
+        context.add(name, name)
+    for name in unresolved:
+        match = context.match(name)
+        if match is None:
+            continue
+        row = rows[name]
+        if isinstance(match.bearer, int):
+            row.update(status=IDENTIFIED, person_id=match.bearer, candidate_person_ids_json=None)
+        elif (_total(rows[match.bearer]), match.bearer) > (_total(row), name):
+            row.update(status=VARIANT)  # of the commoner spelling
+        else:
+            continue
+        row["profile_json"]["same_as"] = {"name": match.name, "shared_chain_bits": round(match.bits)}
+
+
+def _match_by_biography(
+    db: Session, rows: dict[str, dict], established: frozenset[str], unsettled: list[str]
+) -> None:
+    """Third pass: names whose neighbours in the chains an author lists among
+    a like-named man's teachers and students."""
+    beside = {
+        name: [other for key in ("narrates_from", "narrated_by") for other, _n in rows[name]["profile_json"][key]]
+        for name in unsettled
+    }
+    person_of = {}
+    entries = []
+    for person_id, entry_id, book_id, name, text in db.execute(
+        select(Person.id, RijalEntry.id, RijalEntry.book_id, RijalEntry.canonical_name_normalised,
+               RijalEntry.text_normalised)
+        .join(PersonEntryLink, PersonEntryLink.person_id == Person.id)
+        .join(RijalEntry, RijalEntry.id == PersonEntryLink.entry_id)
+        .where(or_(RijalEntry.id == Person.primary_entry_id, PersonEntryLink.link_type == LINK_SUBJECT))
+    ):
+        if entry_id in person_of:
+            continue
+        person_of[entry_id] = person_id
+        entries.append((entry_id, book_id, name, text))
+    entries += db.execute(
+        select(RijalEntry.id, RijalEntry.book_id, RijalEntry.canonical_name_normalised, RijalEntry.text_normalised)
+        .where(RijalEntry.entry_kind == SUNNI_ENTRY_KIND)
+    ).all()
+    index = BiographyIndex(entries, {other for others in beside.values() for other in others}, established)
+    for name in unsettled:
+        matches, row = index.match(name, beside[name]), rows[name]
+        if not matches:
+            namesakes = index.only_namesakes(name)
+            if namesakes and row["status"] == UNLISTED:
+                row["status"] = POSSIBLE
+                row["candidate_person_ids_json"] = row["candidate_person_ids_json"] or sorted(
+                    {person_of[entry_id] for entry_id in namesakes if entry_id in person_of}
+                )
+                row["profile_json"]["same_name_in"] = namesakes
+            continue
+        people = [person_of[match.bearer] for match in matches if match.bearer in person_of]
+        if people:
+            row.update(status=IDENTIFIED, person_id=people[0], candidate_person_ids_json=None)
+        else:
+            row.update(status=SUNNI, candidate_person_ids_json=None)
+        row["profile_json"]["biographies"] = [
+            {"entry_id": match.bearer, "name": match.name, "shared_chain_bits": round(match.bits)}
+            for match in matches
+        ]
+
+
+def _total(row: dict) -> int:
+    return row["mentions_four_books"] + row["mentions_bihar"] + row["mentions_other_books"]
+
+
 def compute_chain_register(db: Session) -> tuple[list[dict], dict[str, Counter]]:
     lookup = build_person_lookup(db, include_namazi=True)
     known_first = {name.split()[0] for name in lookup.form_index if name}
@@ -410,30 +494,36 @@ def compute_chain_register(db: Session) -> tuple[list[dict], dict[str, Counter]]
     ).all()
     biographies = {person_id: _folded(f"{name} {text}") for person_id, name, text in entries}
     quoted = QuotedNames((person_id, text) for person_id, _name, text in entries)
-    rows, stats = [], {"names": Counter(), "mentions": Counter()}
+    rows: dict[str, dict] = {}
     for name, counts in mentions.items():
         status, person_id, candidates = (
             _identify(name, lookup, spelling, quoted, namazi_only, biographies) if name in real else (NOT_A_NAME, None, None)
         )
-        stats["names"][status] += 1
-        stats["mentions"][status] += counts.total()
-        rows.append(
-            {
-                "name_norm": name,
-                "status": status,
-                "person_id": person_id,
-                "candidate_person_ids_json": candidates,
-                "mentions_four_books": counts["four_books"],
-                "mentions_bihar": counts["bihar"],
-                "mentions_other_books": counts["other_books"],
-                "profile_json": {
-                    "narrates_from": teachers[name].most_common(_MAX_NEIGHBOURS),
-                    "narrated_by": students[name].most_common(_MAX_NEIGHBOURS),
-                    "examples": list(examples[name]),
-                },
-            }
-        )
-    return rows, stats
+        rows[name] = {
+            "name_norm": name,
+            "status": status,
+            "person_id": person_id,
+            "candidate_person_ids_json": candidates,
+            "mentions_four_books": counts["four_books"],
+            "mentions_bihar": counts["bihar"],
+            "mentions_other_books": counts["other_books"],
+            "profile_json": {
+                "narrates_from": teachers[name].most_common(_MAX_NEIGHBOURS),
+                "narrated_by": students[name].most_common(_MAX_NEIGHBOURS),
+                "examples": list(examples[name]),
+            },
+        }
+    established = established_words(lookup.form_index)
+    _match_by_context(
+        [[names_in[token] if token else [] for token in chain] for *_, chain in chains],
+        rows, lookup, established, [name for name, row in rows.items() if row["status"] in _UNRESOLVED],
+    )
+    _match_by_biography(db, rows, established, [name for name, row in rows.items() if row["status"] in _UNRESOLVED])
+    stats = {"names": Counter(), "mentions": Counter()}
+    for row in rows.values():
+        stats["names"][row["status"]] += 1
+        stats["mentions"][row["status"]] += _total(row)
+    return list(rows.values()), stats
 
 
 def build_chain_register(db: Session) -> dict[str, Counter]:
