@@ -52,10 +52,12 @@ from eshia_research.fts import (
     fts_table_exists,
     search_hadiths_fts,
     search_pages_fts,
+    search_pages_fts_by_book,
     search_staged_reports_fts,
 )
 from eshia_research.mcp.audit import (
     _cached_same_person_clusters,
+    _sqlite_db_cache_key,
     _extract_distinct_rijal_signals,
     _extract_verbatim_window,
     _get_manifest_index,
@@ -1499,6 +1501,19 @@ def _slice_fihrist_verdict(verdict_slice: str, book_route_ratings: dict[str, str
     return " ".join(clean_sents)
 
 
+_PAGE_HITS: dict[tuple[str, int, int], dict[str, dict[str, list[int]]]] = {}
+
+
+def _rijal_page_hits_cache(db: Session) -> dict[str, dict[str, list[int]]]:
+    """Name phrase -> best pages per rijal book, kept while the database file is unchanged."""
+    key = _sqlite_db_cache_key(db)
+    if key is None:
+        return {}
+    if key not in _PAGE_HITS:
+        _PAGE_HITS.clear()
+    return _PAGE_HITS.setdefault(key, {})
+
+
 def _programmatic_rijal_join(
     db: Session,
     person_roots: set[int],
@@ -1608,20 +1623,20 @@ def _programmatic_rijal_join(
             select(Book).where(Book.source_book_id.in_(_ALL_MATRIX_RIJAL_IDS))
         )
     }
-    fts_cache: dict[tuple[str, str, bool], list[int]] = {}
+    page_hits = _rijal_page_hits_cache(db)
     page_obj_cache: dict[int, Page] = {}
 
-    def _fetch_pages_for_book(sbid: str, query_phrase: str, *, phrase: bool) -> list[Page]:
-        ck = (sbid, query_phrase, phrase)
-        if ck not in fts_cache:
-            fts_cache[ck] = search_pages_fts(
+    def _fetch_pages_for_book(sbid: str, query_phrase: str) -> list[Page]:
+        hits = page_hits.get(query_phrase)
+        if hits is None:
+            hits = page_hits[query_phrase] = search_pages_fts_by_book(
                 db,
                 query_phrase,
-                source_book_ids=[sbid],
-                limit=14,
-                phrase=phrase,
+                source_book_ids=_ALL_MATRIX_RIJAL_IDS,
+                per_book_limit=14,
+                phrase=True,
             )
-        pids = fts_cache[ck]
+        pids = hits[sbid]
         missing = [pid for pid in pids if pid not in page_obj_cache]
         if missing:
             for pg in db.scalars(
@@ -1729,7 +1744,7 @@ def _programmatic_rijal_join(
                 best_match: tuple[int, Page, str, str, int] | None = None
 
                 for q_phrase in candidate_phrases:
-                    pages = _fetch_pages_for_book(sbid, q_phrase, phrase=True)
+                    pages = _fetch_pages_for_book(sbid, q_phrase)
                     if not pages:
                         continue
                     for rank_idx, pg in enumerate(pages):

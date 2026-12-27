@@ -14,6 +14,7 @@ const en = {
     investigateDetail: "Narrator network",
     about: "About",
     aboutProject: "About the project",
+    mcp: "MCP / AI",
     searchCorpus: "Search corpus",
     brandSub: "Shia hadith research",
     skip: "Skip to content",
@@ -92,6 +93,7 @@ const en = {
     searchCorpus: "Search the corpus",
     investigate: "Investigate transmissions",
     corpusStatus: "Corpus status and methodology",
+    mcp: "Connect your AI (MCP)",
     whatHeading: "What you're reading",
     whatBody:
       "The Arabic is the original; the English sits alongside it, credited to its translator. Every narration links back to its volume and page, so you can always check it yourself.",
@@ -174,6 +176,7 @@ const ar: Dictionary = {
     investigateDetail: "شبكة الرواة",
     about: "عن المشروع",
     aboutProject: "عن المشروع",
+    mcp: "MCP / AI",
     searchCorpus: "ابحث في المصنَّفات",
     brandSub: "بحوث الحديث الشيعي",
     skip: "تخطَّ إلى المحتوى",
@@ -252,6 +255,7 @@ const ar: Dictionary = {
     searchCorpus: "ابحث في المصنَّفات",
     investigate: "تحقَّق في الأسانيد",
     corpusStatus: "حالة المصنَّفات والمنهجية",
+    mcp: "اربط مساعدك الذكي (MCP)",
     whatHeading: "محتوى السجل",
     whatBody:
       "العربية هي النص الأصل، وتُعرض الإنجليزية إلى جانبها مع نسبة الترجمة إلى صاحبها. تتضمن كل رواية إحالة إلى الجزء والصفحة المطبوعة.",

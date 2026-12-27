@@ -8,6 +8,7 @@ export function SiteFooter({ foot }: { foot: Dictionary["footer"] }) {
     { href: "/search", label: foot.searchCorpus },
     { href: "/graph", label: foot.investigate },
     { href: "/methodology", label: foot.corpusStatus },
+    { href: "/mcp", label: foot.mcp },
   ];
 
   return (

@@ -328,6 +328,36 @@ def search_pages_fts(
     return [int(r[0]) for r in rows]
 
 
+def search_pages_fts_by_book(
+    db: Session,
+    query: str,
+    *,
+    source_book_ids: Sequence[str],
+    per_book_limit: int,
+    phrase: bool = False,
+) -> dict[str, list[int]]:
+    """`search_pages_fts` for several books in one pass: each book's best `page_id`s.
+
+    `source_book_id` is not indexed, so filtering to a single book still reads
+    every match; asking once for all the books costs the same as asking for one.
+    """
+    ranked: dict[str, list[int]] = {sid: [] for sid in source_book_ids}
+    expr = build_fts_match_expression(query, phrase=phrase)
+    if not expr or not ranked or not fts_table_exists(db, FTS_PAGES_TABLE):
+        return ranked
+    names = {f"in_{idx}": sid for idx, sid in enumerate(ranked)}
+    sql = (
+        f"SELECT source_book_id, page_id FROM {FTS_PAGES_TABLE} "
+        f"WHERE {FTS_PAGES_TABLE} MATCH :match_expr "
+        f"AND source_book_id IN ({', '.join(f':{key}' for key in names)}) "
+        f"ORDER BY bm25({FTS_PAGES_TABLE}), book_id, volume_number, page_number"
+    )
+    for sid, page_id in db.execute(text(sql), {"match_expr": expr, **names}):
+        if len(ranked[str(sid)]) < per_book_limit:
+            ranked[str(sid)].append(int(page_id))
+    return ranked
+
+
 def search_commentaries_fts(
     db: Session,
     query: str,

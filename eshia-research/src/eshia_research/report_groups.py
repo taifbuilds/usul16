@@ -983,6 +983,27 @@ def _find_originals(
     ]
 
 
+def find_parallels(db: Session, item: ReportItem) -> ReportGroup:
+    """Every held repeat of one report, its primary witnesses apart from the re-quotings."""
+    hadith_ids: set[int] = set()
+    staged_ids: set[int] = set()
+    primary = (*STAGE2_CHAINED_SOURCE_BOOK_IDS, *_STANDALONE_IDS)
+    # Each kind of book is asked apart, so that many re-quotings cannot crowd out an early witness.
+    for telling in _lookups(item):
+        for books in (FOUR_BOOK_IDS, (BIHAR,)):
+            hadith_ids.update(search_hadiths_fts(db, telling, source_book_ids=books, limit=_HITS))
+        for books in (primary, tuple(DERIVATIVE_COMPENDIUM_IDS)):
+            staged_ids.update(search_staged_reports_fts(db, telling, source_book_ids=books, limit=_HITS))
+    group = next(
+        group
+        for group in group_reports([*load_report_items(db, hadith_ids=hadith_ids, staged_report_ids=staged_ids), item])
+        if any(member.uid == item.uid for member in (*group.primary_witnesses, *group.secondary_citations))
+    )
+    if group.origin_class == LATE_ORPHAN and not group.cited_sources:
+        group.cited_sources = _source_of_entry_before(db, item)
+    return group
+
+
 def _recover_originals(db: Session, groups: list[ReportGroup]) -> list[ReportGroup]:
     """Attach what the first search missed, and join the groups that turn out to repeat one original."""
     holder = {item.uid: at for at, g in enumerate(groups) for item in (*g.primary_witnesses, *g.secondary_citations)}

@@ -96,6 +96,15 @@ _PARENS_RE = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 _NOISE_RE = re.compile(r"[^\w\s:]|[\d_]")
 
 
+def register_keys(name: str) -> list[str]:
+    """How the register may spell a printed name: as it is, without honorifics, «أبي فلان» as «أبو فلان»."""
+    printed = _n(name)
+    words = _HONORIFIC_RE.sub(" ", f" {printed}").split()
+    bare = " ".join(words)
+    nominative = " ".join([_n("ابو"), *words[1:]]) if words and words[0] in _KUNYA else bare
+    return list(dict.fromkeys(key for key in (printed, bare, nominative) if key))
+
+
 @dataclass
 class NameReader:
     """Turns a chain token into the names it holds. `known_first` are the first

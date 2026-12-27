@@ -20,6 +20,10 @@ export function SiteHeader({ locale, nav }: { locale: Locale; nav: Dictionary["n
     { href: "/search", label: nav.find, detail: nav.findDetail },
     { href: "/graph", label: nav.investigate, detail: nav.investigateDetail },
   ];
+  const quietLinks = [
+    { href: "/mcp", label: nav.mcp, menuLabel: nav.mcp },
+    { href: "/about", label: nav.about, menuLabel: nav.aboutProject },
+  ];
 
   function isActive(href: string) {
     return pathname === href || (href !== "/" && pathname.startsWith(href));
@@ -72,14 +76,18 @@ export function SiteHeader({ locale, nav }: { locale: Locale; nav: Dictionary["n
           </nav>
 
           <div className="ms-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
-            <Link
-              href="/about"
-              className={`hidden min-h-11 items-center px-3 text-sm font-medium transition-colors sm:inline-flex ${
-                isActive("/about") ? "text-accent" : "text-muted hover:text-foreground"
-              }`}
-            >
-              {nav.about}
-            </Link>
+            {quietLinks.map((link) => (
+              <Link
+                key={link.href}
+                href={link.href}
+                aria-current={isActive(link.href) ? "page" : undefined}
+                className={`hidden min-h-11 items-center whitespace-nowrap px-2 text-sm font-medium transition-colors sm:inline-flex xl:px-3 ${
+                  isActive(link.href) ? "text-accent" : "text-muted hover:text-foreground"
+                }`}
+              >
+                {link.label}
+              </Link>
+            ))}
             <LanguageToggle locale={locale} className="h-10 max-sm:w-10 max-sm:justify-center max-sm:px-0 sm:h-11" />
             <ThemeToggle className="h-10 w-10 sm:h-11 sm:w-11" />
             <Link
@@ -147,7 +155,9 @@ export function SiteHeader({ locale, nav }: { locale: Locale; nav: Dictionary["n
                     <span aria-hidden className="text-muted transition-transform duration-200 group-hover:translate-x-1 rtl:-scale-x-100 rtl:group-hover:-translate-x-1">→</span>
                   </Link>
                 ))}
-                <Link href="/about" onClick={() => setMenuOpen(false)} className="flex min-h-14 items-center px-1 text-sm font-semibold text-foreground">{nav.aboutProject}</Link>
+                {quietLinks.map((link) => (
+                  <Link key={link.href} href={link.href} onClick={() => setMenuOpen(false)} aria-current={isActive(link.href) ? "page" : undefined} className={`flex min-h-14 items-center px-1 text-sm font-semibold ${isActive(link.href) ? "text-accent" : "text-foreground"}`}>{link.menuLabel}</Link>
+                ))}
               </nav>
             </motion.div>
           </motion.div>

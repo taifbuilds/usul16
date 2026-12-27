@@ -5,12 +5,16 @@ SQLite research database (`eshia_research.db`) using strictly read-only SQLite
 connections (`mode=ro` + `PRAGMA query_only = ON`) so AI audit sessions can
 never mutate corpus data or spawn stray empty database files.
 
-Run over stdio MCP transport:
+Run over stdio (the default) or a local HTTP port:
     python -m eshia_research.mcp.server
+    python -m eshia_research.mcp.server --transport streamable-http --port 8765
+
+The public deployment is mounted on the FastAPI app instead: see `http_mount`.
 """
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,7 +29,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 from sqlalchemy.pool import NullPool
 
-import anyio
+from mcp.server.mcpserver import MCPServer
+from mcp_types import ToolAnnotations
 
 from eshia_research.config import get_settings
 from eshia_research.forensic_sweep import (
@@ -47,17 +52,15 @@ from eshia_research.mcp.audit import (
     quarantined_source_book_ids as _quarantined_source_book_ids,
     search_reference_texts as _search_reference_texts,
 )
+from eshia_research.mcp.corpus_tools import (
+    get_report_detail as _get_report_detail,
+    list_corpus_books as _list_corpus_books,
+    lookup_chain_name as _lookup_chain_name,
+)
 from eshia_research.models import Book, BookAuthor, Page
 from eshia_research.search import search_pages
 
-try:
-    from mcp.server.mcpserver import MCPServer as _MCPServerClass
-except ImportError:  # pragma: no cover - fallback for mcp 1.x or missing extra
-    try:
-        from mcp.server.fastmcp import FastMCP as _MCPServerClass  # type: ignore[no-redef]
-    except ImportError:
-        _MCPServerClass = None  # type: ignore[assignment]
-
+PUBLIC_SITE_URL = "https://usul16.com"
 _PACKAGE_ROOT = Path(__file__).resolve().parents[3]  # .../eshia-research
 _FACTORY_LOCK = threading.Lock()
 _RO_ENGINE: Engine | None = None
@@ -527,270 +530,85 @@ def measure_topic_recall(
         return _measure_blind_chapter_recall(session)
 
 
-def build_mcp_server() -> Any:
-    """Create and configure the stdio MCP server with all read-only audit tools."""
-    if _MCPServerClass is None:  # pragma: no cover
-        raise RuntimeError(
-            "The `mcp` package is not installed. Run `pip install -e .[mcp]` in eshia-research."
+def list_corpus_books(
+    tier: str | None = None,
+    query: str | None = None,
+    split_only: bool = False,
+    include_quarantined: bool = True,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Corpus totals and a directory of the split hadith books and the reference shelf."""
+    with readonly_session(db) as session:
+        return _list_corpus_books(
+            session, tier=tier, query=query, split_only=split_only, include_quarantined=include_quarantined
         )
 
-    mcp_app = _MCPServerClass(
+
+def get_report_detail(
+    uid: str,
+    find_parallels: bool = True,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Inspect any one report by public id, staged/collection uid, or short form."""
+    with readonly_session(db) as session:
+        return _get_report_detail(session, uid, find_parallel_reports=find_parallels)
+
+
+def lookup_chain_name(
+    name: str,
+    limit: int = 15,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Look a printed name up in the register of every name that stands in a chain."""
+    with readonly_session(db) as session:
+        return _lookup_chain_name(session, name, limit=limit)
+
+
+def build_mcp_server(*, wait_seconds: float | None = None, max_chars: int | None = None) -> MCPServer:
+    """The MCP server with every read-only tool, prompt and resource.
+
+    `wait_seconds` and `max_chars` bound one tool answer for remote clients
+    (see `tools.call_tool`); a local stdio session has neither limit.
+    """
+    from eshia_research.mcp.guides import INSTRUCTIONS, register_guides
+    from eshia_research.mcp.tools import TOOLS, as_mcp_handler
+
+    server = MCPServer(
         "usul16-audit-engine",
-        instructions=(
-            "Read-only scholarly audit engine over the local Usul16 / eShia corpus "
-            "(eshia_research.db). Enforce docs/audits/AUDIT_PROTOCOL.md (v3.1 Judge Mode) "
-            "on every session: "
-            "(1) zero prior religious commitments & strict neutral judicial register "
-            "(no prosecutorial framing like 'kalam override', 'rebranding', 'weaponised', "
-            "or 'a priori axiom'); "
-            "(2) deterministic counts only — copy every witness total, distinct endpoint "
-            "count, and shared lower-link / dual-role transmitter claim verbatim from "
-            "compute_witness_ledger / run_forensic_sweep JSON (never hand-count in prose); "
-            "(3) strict witness & causal hygiene — never blend narrative details across "
-            "witnesses and never infer causation from biographical co-occurrence or "
-            "contested rijal text variants without independent proof; "
-            "(4) mandatory 4-way conflict taxonomy: tanaqud (تناقض), taarud_zahiri "
-            "(تعارض ظاهري), ikhtilaf (اختلاف), adam_mulazama (عدم الملازمة); "
-            "(5) strict corpus-scoped negative statements citing exact source_book_id & "
-            "digital_warning (never 'Scholar X overlooked Y'); "
-            "(6) 4-level evidential separation (early circulation / attribution / "
-            "intended meaning / historical reality); "
-            "(7) mandatory Logical Reduction stage steelmanning competing schools, "
-            "stress-testing premises, and isolating irreducible axioms; "
-            "(8) symmetric cross-pillar comparisons only (raw vs raw, audited vs audited). "
-            "Always cite hadith public_id, printed volume/page, source_url, digital_warning, "
-            "action/QUARANTINE, attribution_status, and manifest trap notes."
-        ),
+        title="Usul16",
+        website_url=PUBLIC_SITE_URL,
+        instructions=INSTRUCTIONS,
+        log_level=None,  # otherwise the SDK replaces the host application's logging
     )
-
-    # Bound concurrent worker threads so huge parallel tool bursts (e.g. 50+ calls
-    # in one turn) queue smoothly without starving the stdio event loop or SQLite.
-    db_semaphore = anyio.Semaphore(8)
-
-    async def _run_safe(fn):
-        async with db_semaphore:
-            try:
-                return await anyio.to_thread.run_sync(fn)
-            except Exception as exc:
-                return {
-                    "status": "error",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-
-    @mcp_app.tool(name="get_hadith_dossier")
-    async def mcp_get_hadith_dossier(
-        public_id: str,
-        include_unmatched_commentaries: bool = False,
-    ) -> dict[str, Any]:
-        """Retrieve a complete source-verifiable hadith dossier: raw/effective isnad & matn, parsed chain_nodes, ranked Person resolutions + dalil, Mashyakha proposals, gradings, and aligned Mir'at/Mazandarani sharh."""
-        dossier = await _run_safe(
-            lambda: get_hadith_dossier(
-                public_id=public_id,
-                include_unmatched_commentaries=include_unmatched_commentaries,
-            )
-        )
-        if dossier is None:
-            return {"status": "not_found", "public_id": public_id}
-        return dossier
-
-    @mcp_app.tool(name="get_narrator_dossier")
-    async def mcp_get_narrator_dossier(
-        person_id: int | None = None,
-        name: str | None = None,
-        max_matches: int = 10,
-        include_occurrences_limit: int = 15,
-        verbose: bool = False,
-    ) -> dict[str, Any]:
-        """Retrieve a canonical Person dossier by `person_id` or Arabic `name`: same_person cluster, tabaqat intervals, surface-form ambiguity, and Mu'jam + Sprint 1/2 primary rijal statements side by side (compact by default; set verbose=True for full raw dumps)."""
-        return await _run_safe(
-            lambda: get_narrator_dossier(
-                person_id=person_id,
-                name=name,
-                max_matches=max_matches,
-                include_occurrences_limit=include_occurrences_limit,
-                verbose=verbose,
-            )
-        )
-
-    @mcp_app.tool(name="audit_claim_cluster")
-    async def mcp_audit_claim_cluster(
-        query: str | None = None,
-        public_ids: list[str] | None = None,
-        source_book_ids: list[str] | None = None,
-        limit: int = 25,
-        include_uncertain: bool = False,
-        include_quarantined: bool = False,
-    ) -> dict[str, Any]:
-        """Audit a cluster of reports (by query and/or public_ids) and deduplicate shared madar / common links across the Person graph, returning fan-out, route components, shared chain signatures, and unresolved/Mashyakha caveats. Excludes 71860 Bihar and QUARANTINE books by default unless include_quarantined=True."""
-        return await _run_safe(
-            lambda: audit_claim_cluster(
-                query=query,
-                public_ids=public_ids,
-                source_book_ids=source_book_ids,
-                limit=limit,
-                include_uncertain=include_uncertain,
-                include_quarantined=include_quarantined,
-            )
-        )
-
-    @mcp_app.tool(name="search_reference_texts")
-    async def mcp_search_reference_texts(
-        query: str,
-        source_book_ids: list[str] | None = None,
-        tiers: list[str] | None = None,
-        sprints: list[int] | None = None,
-        actions: list[str] | None = None,
-        include_mujam: bool = False,
-        phrase: bool = False,
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """Search staged classical rijal, hadith/ghayba, tafsir/qira'at, and kalam/usul texts (Sprints 1-2; optionally 14036) via FTS5 with optional tiers/sprints/actions filters, returning verbatim passages with action, graph_partition, digital_warning, and trap metadata."""
-        return await _run_safe(
-            lambda: search_reference_texts(
-                query=query,
-                source_book_ids=source_book_ids,
-                tiers=tiers,
-                sprints=sprints,
-                actions=actions,
-                include_mujam=include_mujam,
-                phrase=phrase,
-                limit=limit,
-            )
-        )
-
-    @mcp_app.tool(name="search_library")
-    async def mcp_search_library(
-        query: str,
-        limit: int = 20,
-        include_quarantined: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Search the mirrored public library for Arabic or English text, returning citable snippets. Excludes 71860 Bihar and QUARANTINE works by default unless include_quarantined=True."""
-        res = await _run_safe(
-            lambda: search_library(
-                query=query,
-                limit=limit,
-                include_quarantined=include_quarantined,
-            )
-        )
-        if isinstance(res, dict) and res.get("status") == "error":
-            return [res]
-        return res
-
-    @mcp_app.tool(name="get_page")
-    async def mcp_get_page(
-        volume: int,
-        page: int,
-        book_id: int | None = None,
-        source_book_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Fetch the verbatim printed text of one book/volume/page with citation and manifest caveats. Accepts internal `book_id` OR eShia `source_book_id` (e.g. '86022' or book_id=86022)."""
-        result = await _run_safe(
-            lambda: get_page(
-                book_id=book_id,
-                volume=volume,
-                page=page,
-                source_book_id=source_book_id,
-            )
-        )
-        if result is None:
-            return {
-                "status": "not_found",
-                "book_id": book_id,
-                "source_book_id": source_book_id,
-                "volume": volume,
-                "page": page,
-            }
-        return result
-
-    @mcp_app.tool(name="get_book_metadata")
-    async def mcp_get_book_metadata(
-        book_id: int | None = None,
-        source_book_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Fetch metadata (title, authors, category, volume count, source URL, manifest caveats) by internal `book_id` or eShia `source_book_id`."""
-        result = await _run_safe(
-            lambda: get_book_metadata(book_id=book_id, source_book_id=source_book_id)
-        )
-        if result is None:
-            return {
-                "status": "not_found",
-                "book_id": book_id,
-                "source_book_id": source_book_id,
-            }
-        return result
-
-    @mcp_app.tool(name="run_forensic_sweep")
-    async def mcp_run_forensic_sweep(
-        queries: list[str] | None = None,
-        topic_preset: str | None = None,
-        source_book_ids: list[str] | None = None,
-        tiers: list[str] | None = None,
-        include_quarantined: bool = False,
-        include_supplemental_layers: bool = False,
-        include_full_rijal_matrix: bool = False,
-    ) -> dict[str, Any]:
-        """Run a 100% deterministic full-corpus forensic sweep across Four Books + all 41 Stage 2 chained books. Returns census totals, matn clustering & high_textual_coupling, split gap taxonomy, 3 sensitivity modes with vertex-disjoint independent paths, chronological strata, and programmatic Rijal chain survival buckets."""
-        return await _run_safe(
-            lambda: run_forensic_sweep(
-                queries=queries,
-                topic_preset=topic_preset,
-                source_book_ids=source_book_ids,
-                tiers=tiers,
-                include_quarantined=include_quarantined,
-                include_supplemental_layers=include_supplemental_layers,
-                include_full_rijal_matrix=include_full_rijal_matrix,
-            )
-        )
-
-    @mcp_app.tool(name="compute_witness_ledger")
-    async def mcp_compute_witness_ledger(
-        witness_ids: list[str],
-        mode: str = "most_probable",
-    ) -> dict[str, Any]:
-        """Deterministically compute exact witness counts, per-book breakdown, deduplicated companion endpoints below the Imam, shared lower links across both endpoint & intermediary roles, narrator profiles, and per-witness verbatim snippet hashes for any list of verified witness UIDs (`alkafi-*`, `tahdhib-*`, `faqih-*`, `istibsar-*`, `staged:*`)."""
-        return await _run_safe(
-            lambda: compute_witness_ledger(
-                witness_ids=witness_ids,
-                mode=mode,
-            )
-        )
-
-    @mcp_app.tool(name="query_topic_hadiths")
-    async def mcp_query_topic_hadiths(
-        queries: list[str],
-        chapter_cues: list[str] | None = None,
-        source_book_ids: list[str] | None = None,
-        include_collections: bool = True,
-        include_supplemental_layers: bool = False,
-        verify_orphans: bool = True,
-        evaluate_primary_chains: bool = True,
-        max_groups_returned: int = 120,
-    ) -> dict[str, Any]:
-        """Search all 107 split Shia hadith books (351,903 reports: Four Books + 45 early Stage 2 books + Bihar + 57 fiqh/aqida/tafsir compendia like Wasa'il, Mustadrak, Jami' Ahadith al-Shi'a, al-Wafi, al-Burhan, Nur al-Thaqalayn) for any belief or fiqh topic. Collapses secondary re-quotes under their earliest primary witness without inflating chain counts, flags late-only orphan reports with their cited sources, identifies attributed Imams, scores primary chains, and includes a full coverage ledger."""
-        return await _run_safe(
-            lambda: query_topic_hadiths(
-                queries=queries,
-                chapter_cues=chapter_cues,
-                source_book_ids=source_book_ids,
-                include_collections=include_collections,
-                include_supplemental_layers=include_supplemental_layers,
-                verify_orphans=verify_orphans,
-                evaluate_primary_chains=evaluate_primary_chains,
-                max_groups_returned=max_groups_returned,
-            )
-        )
-
-    @mcp_app.tool(name="measure_topic_recall")
-    async def mcp_measure_topic_recall() -> dict[str, Any]:
-        """Run the empirical blind chapter-recall benchmark (hiding target chapter headings to measure text-only + cross-compendium grouping recovery vs hybrid chapter+text recovery)."""
-        return await _run_safe(lambda: measure_topic_recall())
-
-    return mcp_app
+    for tool in TOOLS:
+        server.tool(
+            name=tool.name,
+            title=tool.title,
+            description=tool.description,
+            annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False),
+            # One JSON text block: structured output would send every answer twice.
+            structured_output=False,
+        )(as_mcp_handler(tool, wait_seconds=wait_seconds, max_chars=max_chars))
+    register_guides(server)
+    return server
 
 
-def main() -> None:  # pragma: no cover
-    server = build_mcp_server()
-    server.run(transport="stdio")
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="python -m eshia_research.mcp.server", description=__doc__)
+    parser.add_argument("--transport", choices=("stdio", "streamable-http", "sse"), default="stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if args.transport == "stdio":
+        build_mcp_server().run(transport="stdio")
+        return
+    from eshia_research.mcp.tools import REMOTE_LIMITS
+
+    options = {"stateless_http": True} if args.transport == "streamable-http" else {}
+    build_mcp_server(**REMOTE_LIMITS).run(transport=args.transport, host=args.host, port=args.port, **options)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -5,6 +5,7 @@ from eshia_research.api.routes_books import router as books_router
 from eshia_research.api.routes_search import router as search_router
 from eshia_research.api.routes_topics import router as topics_router
 from eshia_research.config import get_settings
+from eshia_research.mcp.http_mount import mcp_lifespan, mount_tools
 
 settings = get_settings()
 allowed_origins = [
@@ -20,6 +21,7 @@ app = FastAPI(
     docs_url="/docs" if settings.api_enable_docs else None,
     redoc_url="/redoc" if settings.api_enable_docs else None,
     openapi_url="/openapi.json" if settings.api_enable_docs else None,
+    lifespan=mcp_lifespan,
 )
 
 # Local Next.js dev server (web/) — every route here is read-only, so this is
@@ -34,6 +36,8 @@ app.add_middleware(
 app.include_router(books_router)
 app.include_router(search_router)
 app.include_router(topics_router)
+# After the reader's CORS policy, which it leaves alone: only the tool routes are open to any origin.
+mount_tools(app)
 
 
 @app.get("/health")

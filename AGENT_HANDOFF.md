@@ -303,6 +303,14 @@ The rebuilt research DB remains local; production data has not been replaced.
 - **Full-shelf topic census & blind recall benchmark (`topic_census.py`, CLI `topic-census` / `benchmark-recall`, read-only MCP `query_topic_hadiths` / `measure_topic_recall`):** multi-channel FTS5 + chapter/bāb retrieval (`hadiths.section_title`, `topics`, `thaqalayn_structure_maps`, `staged_reports.metadata_json $.chapter`) + ditto-matn (`مثله`/`نحوه`) resolution, Imam speaker attribution, primary chain scoring (`compute_witness_ledger` + `run_forensic_sweep`), and explicit coverage ledger. On the 5-chapter / 189-report blind recall benchmark (*Uṣūl al-Kāfī*, *Furūʿ al-Kāfī*, *Wasāʾil*), text-only + parallel grouping with target headings masked recovers **`92 / 189` (`48.7%`)** while hybrid chapter + text retrieval recovers **`189 / 189` (`100.0%`)**.
 - **Caveats:** where an online OCR edition misprints or drops a printed hadith number (*Wasāʾil* ~281, *Mustadrak* ~148, *al-Wāfī* ~182, *ʿAwālī* ~452+), the hadith's text stays joined to the preceding entry rather than vanishing; prose-heavy treatises without printed report numbers (*al-Ṭarāʾif*, *Saʿd al-Suʿūd*, *Kashf al-Maḥajja*) split at passage openings. **711 backend tests** and `alembic check` pass.
 
+**Public Remote MCP, OpenAPI REST Tools, `/mcp` Setup Hub & 107-Book Production Deployment (COMPLETE, 2026-12-27).**
+- **External Zero-Auth Multi-Transport Tools (`mcp/tools.py`, `mcp/corpus_tools.py`, `mcp/guides.py`, `mcp/http_mount.py`, `api/main.py`):** expanded the read-only MCP engine (`mode=ro` + `PRAGMA query_only = ON`) to **14 tools** (adding `list_corpus_books`, universal `get_report_detail` across all `351,903` canonical/staged/collection UIDs with cross-compendium parallel lookup, and `lookup_chain_name` over the `36,713`-row narrator register), MCP Resources, MCP Prompts, background `status="running"` continuation for long sweeps, and 4.4× faster FTS/sweep execution (`151s → 34s`). Mounted with open CORS (`*`) and `enable_dns_rebinding_protection=False` at:
+  - **Streamable HTTP MCP:** `https://usul16.com/api/mcp` and `https://usul16.com/mcp` (via `web/src/proxy.ts` content-negotiated proxy; browsers receive the `/mcp` setup guide)
+  - **Legacy SSE MCP:** `https://usul16.com/api/mcp-sse/sse` (and `/mcp-sse/sse`)
+  - **OpenAPI 3.1 REST Tools:** `https://usul16.com/api/tools/<tool_name>` + `https://usul16.com/api/tools/openapi.json`
+- **Public Setup Guide (`web/src/app/mcp/`, `SiteHeader.tsx`, `SiteFooter.tsx`, `dictionaries.ts`, `sitemap.ts`):** bilingual (`en`/`ar`), light/dark copy-paste setup guide for Claude, Claude Code, ChatGPT, Codex, Gemini, Antigravity, Cursor, Windsurf, VS Code, and REST/cURL.
+- **Production Database Refresh (`usul16.com`):** deployed compact 107-book (`351,903`-report) snapshot (`5,950.0 MB` after stripping crawl-only `pages.html_raw` + `VACUUM`; SHA-256 `2127c610b377c294025cd3e0d8fad6ca5cb080f158176435ef98eccc232b70e9`; `PRAGMA quick_check = ok`), preserving the prior `3.1 GB` DB as rollback backup on the VPS (`~9.8 GB` free disk remaining). **743 backend tests** and Next.js production build pass.
+
 ---
 
 ## 4. Rijal / Tamyiz engine (person identity)
@@ -1029,7 +1037,7 @@ python -m eshia_research.cli --help
 ... audit-hadith-splits --source-book-id 11005 --include-chain-index
 
 # tests
-pytest -q        # 711 passing
+pytest -q        # 743 passing
 ```
 Frontend: `npm run lint && npm run build` in `web/`.
 Local dev: API `127.0.0.1:8000`, web `127.0.0.1:3000` (backend takes ~60–90 s to boot —
