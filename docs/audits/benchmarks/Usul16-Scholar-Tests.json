@@ -1,0 +1,607 @@
+{
+  "date": "2026-12-28",
+  "scope": "Targeted live MCP audit. Manually evaluated fixtures, not a population estimate or executable test runner. Calls include follow-up page checks for replication. Treat new IDs as a review event, not as empty evidence. Each accept field specifies proposed regression criteria, including improvements beyond the observed behaviour.",
+  "cases": [
+    {
+      "id": "identity-possessive",
+      "priority": "P0",
+      "result": "fail",
+      "sources": [
+        "https://lib.eshia.ir/14036/7/168",
+        "https://lib.eshia.ir/14036/13/242",
+        "https://lib.eshia.ir/11005/3/518"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_lookup_chain_name",
+          "args": {
+            "name": "علي بن يقطين",
+            "limit": 1
+          }
+        },
+        {
+          "tool": "usul16_get_narrator_dossier",
+          "args": {
+            "person_id": 3813,
+            "include_occurrences_limit": 0
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5780",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-5780"
+            ],
+            "mode": "conservative"
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-5780",
+              "tahdhib-4195",
+              "istibsar-1899"
+            ],
+            "mode": "most_probable"
+          }
+        }
+      ],
+      "observed": {
+        "lookup": 8546,
+        "cluster": [
+          [
+            3813,
+            "حفص المؤذن"
+          ],
+          [
+            8546,
+            "علي بن يقطين"
+          ],
+          [
+            14730,
+            "أبو محمد المؤذن"
+          ]
+        ],
+        "single": [
+          {
+            "endpoint_key": "person:3813",
+            "cluster_root_person_id": 3813,
+            "canonical_name_ar": "حفص المؤذن",
+            "resolution_status": "resolved",
+            "witness_uids": [
+              "alkafi-5780"
+            ],
+            "witness_count": 1
+          }
+        ]
+      },
+      "accept": "Keep 8546 separate from 3813. مؤذن علي بن يقطين describes a relationship. Preserve لا يبعد as tentative. Require the singleton endpoint to be Ali b. Yaqtin in both modes. Rebuild dependent caches."
+    },
+    {
+      "id": "compiler-as-matn",
+      "priority": "P0",
+      "result": "fail",
+      "sources": [
+        "https://lib.eshia.ir/11002/3/56",
+        "https://lib.eshia.ir/10083/6/372"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_query_topic_hadiths",
+          "args": {
+            "queries": [
+              "عذرة الناس",
+              "عذرة البهائم من الابل"
+            ],
+            "chapter_cues": [],
+            "source_book_ids": [
+              "11002",
+              "10083"
+            ],
+            "max_groups_returned": 20
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-3262",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-8063",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-3261",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-3263",
+            "find_parallels": true
+          }
+        }
+      ],
+      "observed": {
+        "hits": [
+          "istibsar-3262",
+          "tahdhib-8063"
+        ],
+        "leakage": [
+          "فلا ينافي الخبر الأول",
+          "لأن هذا الخبر محمول",
+          "فلولا أن المراد"
+        ]
+      },
+      "accept": "Return zero matn hits on these phrases in the two cited records. Preserve both comments in a compiler layer. Preserve both apparently opposing clauses within the report of Samaʿa before فلولا. Never delete text from the raw page."
+    },
+    {
+      "id": "zakat-missing-father",
+      "priority": "P1",
+      "result": "partial",
+      "sources": [
+        "https://lib.eshia.ir/14036/13/254",
+        "https://lib.eshia.ir/11005/3/518",
+        "https://lib.eshia.ir/10083/4/7",
+        "https://lib.eshia.ir/11002/2/7"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5780",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-4195",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-1899",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-5780",
+              "tahdhib-4195",
+              "istibsar-1899"
+            ],
+            "mode": "conservative"
+          }
+        },
+        {
+          "tool": "usul16_audit_claim_cluster",
+          "args": {
+            "public_ids": [
+              "alkafi-5780",
+              "tahdhib-4195",
+              "istibsar-1899"
+            ]
+          }
+        }
+      ],
+      "observed": [
+        [
+          "alkafi-5780",
+          [
+            "tahdhib-4195",
+            "istibsar-1899"
+          ]
+        ],
+        [
+          "tahdhib-4195",
+          [
+            "alkafi-5780",
+            "istibsar-1899"
+          ]
+        ],
+        [
+          "istibsar-1899",
+          []
+        ]
+      ],
+      "accept": "For each seed expose the same three candidate witnesses via a symmetric comparison view. Mark the father slot explicit, absent, or pronominal. Attribute preference to al-Khui and preserve the uncorrected reading. Distinguish candidate matching from historical independence."
+    },
+    {
+      "id": "funeral-anonymous-link",
+      "priority": "P0",
+      "result": "partial",
+      "sources": [
+        "https://lib.eshia.ir/14036/13/254",
+        "https://lib.eshia.ir/10083/3/331",
+        "https://lib.eshia.ir/11002/1/480",
+        "https://lib.eshia.ir/11002/1/481"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-4169",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-1859",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-4168",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-1858",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "tahdhib-4169",
+              "istibsar-1859",
+              "tahdhib-4168",
+              "istibsar-1858"
+            ],
+            "mode": "conservative"
+          }
+        }
+      ],
+      "observed": [
+        {
+          "endpoint_key": "surface:احمد بن محمد",
+          "cluster_root_person_id": null,
+          "canonical_name_ar": "احمد بن محمد",
+          "resolution_status": "ambiguous",
+          "witness_uids": [
+            "tahdhib-4168",
+            "istibsar-1858"
+          ],
+          "witness_count": 2
+        },
+        {
+          "endpoint_key": "surface:ابیه علی ابن یقطین",
+          "cluster_root_person_id": null,
+          "canonical_name_ar": "ابیه علی ابن یقطین",
+          "resolution_status": "unresolved",
+          "witness_uids": [
+            "istibsar-1859"
+          ],
+          "witness_count": 1
+        },
+        {
+          "endpoint_key": "surface:اخیه الحسین بن علی بن یقطین",
+          "cluster_root_person_id": null,
+          "canonical_name_ar": "اخیه الحسین بن علی بن یقطین",
+          "resolution_status": "unresolved",
+          "witness_uids": [
+            "tahdhib-4169"
+          ],
+          "witness_count": 1
+        }
+      ],
+      "accept": "Keep عن رجل as the unknown direct reporter in the two anonymous routes. Ahmad b. Muhammad is the last named transmitter, not a confirmed eyewitness. Keep both versions of the Yaqtin route. Do not equate the printed number 1860 with the global UID suffix."
+    },
+    {
+      "id": "mursal-application",
+      "priority": "P0",
+      "result": "fail",
+      "sources": [
+        "https://lib.eshia.ir/14036/1/61",
+        "https://lib.eshia.ir/14036/1/62",
+        "https://lib.eshia.ir/10083/8/257",
+        "https://lib.eshia.ir/11002/4/27"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-11079",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "istibsar-4514",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "tahdhib-11079",
+              "istibsar-4514"
+            ],
+            "mode": "conservative"
+          }
+        },
+        {
+          "tool": "usul16_query_topic_hadiths",
+          "args": {
+            "queries": [
+              "لا يعارض به الأخبار المسندة"
+            ],
+            "chapter_cues": [],
+            "source_book_ids": [
+              "11002",
+              "10083"
+            ],
+            "max_groups_returned": 20
+          }
+        }
+      ],
+      "observed": {
+        "hits": [
+          "istibsar-233",
+          "istibsar-371",
+          "istibsar-5163",
+          "tahdhib-11079"
+        ],
+        "independent_witness_count": 2
+      },
+      "accept": "Keep عن بعض أصحابنا as an unresolved intermediary. Separate al-Tusi’s criticism and his alternative interpretation from the reported speech. Compare the two wordings يعارض and يعترض. Do not infer two independent origins from two books."
+    },
+    {
+      "id": "mursal-grade",
+      "priority": "P1",
+      "result": "partial",
+      "sources": [
+        "https://lib.eshia.ir/11005/3/518",
+        "https://lib.eshia.ir/71429/16/35",
+        "https://lib.eshia.ir/14036/15/297"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5781",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "71429",
+            "volume": 16,
+            "page": 35
+          }
+        }
+      ],
+      "observed": {
+        "commentary_url": "https://lib.eshia.ir/16/35",
+        "verified_url": "https://lib.eshia.ir/71429/16/35",
+        "grade": "صحيح"
+      },
+      "accept": "Retain anonymous intermediary and Majlisi’s grade independently. Show al-Khui’s general objection as a rule, not his grade for this report. Use full eShia book ID in the commentary URL."
+    },
+    {
+      "id": "counterexample-prefix",
+      "priority": "P1",
+      "result": "control",
+      "sources": [
+        "https://lib.eshia.ir/14036/1/64",
+        "https://lib.eshia.ir/14028/1/53",
+        "https://lib.eshia.ir/11005/6/270",
+        "https://lib.eshia.ir/10083/9/92"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-11521",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "tahdhib-11752",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-11521",
+              "tahdhib-11752"
+            ],
+            "mode": "conservative"
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "14028",
+            "volume": 1,
+            "page": 53
+          }
+        }
+      ],
+      "observed": "Both records show Ibn Abi Umayr transmitting from al-Husayn b. Ahmad al-Minqari, followed by his unnamed uncle. Najashi entry 118 criticises al-Minqari.",
+      "accept": "Expose the named teacher edge even if the full chain is weak. Treat evidence for a transmission relation separately from evidence for the final saying. Do not infer the teacher’s status at every date."
+    },
+    {
+      "id": "nested-attribution",
+      "priority": "P0",
+      "result": "fail",
+      "sources": [
+        "https://lib.eshia.ir/10241/1/389",
+        "https://lib.eshia.ir/14036/17/162",
+        "https://lib.eshia.ir/14036/17/169",
+        "https://lib.eshia.ir/14028/1/328"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_narrator_dossier",
+          "args": {
+            "person_id": 10875,
+            "verbose": true
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "10241",
+            "volume": 1,
+            "page": 389
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "14036",
+            "volume": 17,
+            "page": 162
+          }
+        }
+      ],
+      "observed": {
+        "source_name": "barqi",
+        "witness_layer": "mujam_quoted_or_comment",
+        "link_type": "is_subject",
+        "statement_type": "quoted_statement",
+        "quote_raw": "قال حمدويه: كتب أحاديث محمد بن سنان، عن أيوب بن نوح، و قال: لا أستحل أن أروي أحاديث محمد بن سنان",
+        "citation": "معجم رجال الحديث · #10938 · vol.17 p.160",
+        "confidence": 85
+      },
+      "accept": "Attribute the cited Hamduwayh passage to al-Kashshi as quoted by al-Khui, not al-Barqi. Store the location of the statement separately from the entry start. Keep spiritual praise and transmission criticism separate."
+    },
+    {
+      "id": "shared-route",
+      "priority": "control",
+      "result": "pass endpoint only",
+      "sources": [
+        "https://lib.eshia.ir/11005/3/517",
+        "https://lib.eshia.ir/11005/3/518"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5776",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5777",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "alkafi-5779",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-5776",
+              "alkafi-5777"
+            ],
+            "mode": "conservative"
+          }
+        },
+        {
+          "tool": "usul16_compute_witness_ledger",
+          "args": {
+            "witness_ids": [
+              "alkafi-5776",
+              "alkafi-5779"
+            ],
+            "mode": "conservative"
+          }
+        }
+      ],
+      "observed": [
+        [
+          "same endpoint pair",
+          2,
+          1
+        ],
+        [
+          "different endpoint pair",
+          2,
+          2
+        ]
+      ],
+      "accept": "First pair shares Safwan, Ibn Muskan and Muhammad al-Halabi. Second pair ends with al-Halabi and Rifaʿa. Require 1 and 2 endpoints respectively. Do not infer historical independence from endpoint count alone."
+    },
+    {
+      "id": "theology-speakers",
+      "priority": "control",
+      "result": "pass boundary",
+      "sources": [
+        "https://lib.eshia.ir/11021/1/358",
+        "https://lib.eshia.ir/11021/1/359",
+        "https://lib.eshia.ir/15141/1/135"
+      ],
+      "calls": [
+        {
+          "tool": "usul16_get_report_detail",
+          "args": {
+            "uid": "faqih-1031",
+            "find_parallels": true
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "11021",
+            "volume": 1,
+            "page": 359
+          }
+        },
+        {
+          "tool": "usul16_get_page",
+          "args": {
+            "source_book_id": "15141",
+            "volume": 1,
+            "page": 135
+          }
+        }
+      ],
+      "observed": "The effective matn ends before the compiler’s polemic. Al-Mufid separately discusses a conditional report concerning Ibn al-Walid.",
+      "accept": "Keep the prayer narrative, al-Saduq’s answer to an objection, and al-Mufid’s conditional criticism of Ibn al-Walid distinct. Never attribute all three to the Imam."
+    }
+  ]
+}

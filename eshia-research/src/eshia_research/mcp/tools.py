@@ -437,6 +437,54 @@ def measure_topic_recall() -> dict[str, Any]:
     return server.measure_topic_recall()
 
 
+def reconstruct_isnad_variants(
+    witness_ids: Annotated[
+        list[_Id] | None,
+        Field(
+            max_length=30,
+            description='Parallel report ids to align, e.g. ["alkafi-5780", "tahdhib-4195", "istibsar-1899"]. Optional if `seed_uid` is supplied.',
+        ),
+    ] = None,
+    seed_uid: Annotated[
+        _Id | None,
+        Field(
+            description="Any one report id (e.g. `istibsar-1899`); automatically discovers its parallel primary witnesses symmetrically.",
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Compare and align parallel chains of the same report across books (`اختلاف الكتب وتعويض السقط بالقرائن`). Preserves every verbatim printed reading while marking each chain slot `explicit`, `pronominal` (`عن أبيه`), or `absent` (scribal drop), checks how often the missing edge recurs across the Four Books, retrieves al-Khu'i's `اختلاف الكتب` discussions from the Mu'jam (14036), and ranks competing reconstructions while distinguishing textual parallels from independent historical origins."""
+    return server.reconstruct_isnad_variants(witness_ids=witness_ids, seed_uid=seed_uid)
+
+
+def test_rijal_principle(
+    subject: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=200,
+            description="Narrator Arabic name or numeric `person_id`, e.g. `محمد بن أبي عمير` or `صفوان بن يحيى`.",
+        ),
+    ],
+    proposition: Annotated[
+        str,
+        Field(
+            max_length=200,
+            description="General rijal principle being tested, e.g. `لا يروي ولا يرسل إلا عن ثقة`.",
+        ),
+    ] = "لا يروي ولا يرسل إلا عن ثقة",
+    max_examples_per_category: Annotated[
+        int,
+        Field(ge=3, le=30, description="Maximum sample counterexamples returned per category."),
+    ] = 12,
+) -> dict[str, Any]:
+    """Empirically test a general methodological claim about a transmitter against the live corpus. Scans all outgoing chain edges (`subject -> teacher`) to separate: (1) explicitly weakened direct teachers (keeping evidence for the transmission edge separate from downstream chain gaps and chronological status), (2) unaccredited teachers, (3) anonymous intermediaries (`عن رجل`, `عن بعض أصحابنا`), (4) contrary applications where al-Tusi himself rejects the narrator's mursal in Tahdhib/Istibsar commentary, and (5) primary theoretical discussions in al-Khu'i's Mu'jam."""
+    return server.test_rijal_principle(
+        subject=subject,
+        proposition=proposition,
+        max_examples_per_category=max_examples_per_category,
+    )
+
+
 @dataclass(frozen=True)
 class Tool:
     function: Callable[..., dict[str, Any]]
@@ -511,6 +559,19 @@ TOOLS: tuple[Tool, ...] = (
         "Find common links",
         "POST",
         "Find the common links (madar) of a set of Four Books reports: shared narrators, connected routes, identical chains.",
+    ),
+    Tool(
+        reconstruct_isnad_variants,
+        "Align parallel isnad variants",
+        "POST",
+        "Compare parallel chains of one report across books: marks explicit, pronominal and omitted links, checks corpus frequencies, and retrieves Mu'jam ikhtilaf discussions.",
+    ),
+    Tool(
+        test_rijal_principle,
+        "Test a general rijal principle",
+        "POST",
+        "Empirically test a general rijal rule (e.g. Ibn Abi 'Umayr only narrates from thiqat) against weakened teachers, anonymous links, and al-Tusi's own commentary.",
+        heavy=True,
     ),
     Tool(
         lookup_chain_name,

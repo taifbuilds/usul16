@@ -562,10 +562,8 @@ def build_source_runs(units: list[MazandaraniUnit]) -> list[ChapterRun]:
 
 
 def _source_url(book: Book, unit: MazandaraniUnit) -> str:
-    base = book.source_url.rstrip("/")
-    if re.search(r"/\d+(/\d+)?$", base):
-        base = re.sub(r"/\d+(/\d+)?$", "", base)
-    return f"{base}/{unit.volume_start}/{unit.page_start}"
+    sbid = (book.source_book_id or SHARH_AL_MAZANDARANI.source_book_id).strip("/")
+    return f"https://lib.eshia.ir/{sbid}/{unit.volume_start}/{unit.page_start}"
 
 
 def index_sharh_al_mazandarani(db: Session) -> MazandaraniIndexStats:

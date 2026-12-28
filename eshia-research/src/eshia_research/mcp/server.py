@@ -569,6 +569,47 @@ def lookup_chain_name(
         return _lookup_chain_name(session, name, limit=limit)
 
 
+def reconstruct_isnad_variants(
+    witness_ids: list[str] | None = None,
+    seed_uid: str | None = None,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Align parallel chains of a report across compilations, detect omitted/pronominal links, and retrieve Mu'jam ikhtilaf notes."""
+    from eshia_research.scholarly_reasoning import (
+        reconstruct_isnad_variants as _reconstruct_isnad_variants,
+    )
+
+    with readonly_session(db) as session:
+        return _reconstruct_isnad_variants(
+            session, witness_ids=witness_ids, seed_uid=seed_uid
+        )
+
+
+def test_rijal_principle(
+    subject: str,
+    proposition: str = "لا يروي ولا يرسل إلا عن ثقة",
+    max_examples_per_category: int = 12,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Empirically test a general rijal proposition about a narrator against all parsed chains and compiler commentaries."""
+    from eshia_research.scholarly_reasoning import (
+        test_rijal_principle as _test_rijal_principle,
+    )
+
+    with readonly_session(db) as session:
+        return _test_rijal_principle(
+            session,
+            subject=subject,
+            proposition=proposition,
+            max_examples_per_category=max_examples_per_category,
+        )
+
+
+test_rijal_principle.__test__ = False  # type: ignore[attr-defined]
+
+
 def build_mcp_server(*, wait_seconds: float | None = None, max_chars: int | None = None) -> MCPServer:
     """The MCP server with every read-only tool, prompt and resource.
 

@@ -142,15 +142,34 @@ _TAMYIZ_PHRASES = tuple(
     _n(p) for p in ("متحد مع", "اتحاده مع", "مشترک بین", "تقدم بعنوان", "یاتی بعنوان")
 )
 _TAMYIZ_RE = re.compile("|".join(re.escape(p) for p in _TAMYIZ_PHRASES))
-_TAMYIZ_QUOTE_WINDOW = 160
+_TAMYIZ_QUOTE_WINDOW = 220
+_TAMYIZ_PRE_WINDOW = 85
 
 
-def _tamyiz_quotes(text_norm: str) -> list[str]:
-    quotes = []
+def extract_tamyiz_quotes(text_norm: str) -> list[str]:
+    """Extract sentence-anchored tamyiz windows preserving preceding hedges/negations.
+
+    Slicing from `match.start()` alone previously dropped leading modifiers such
+    as `و لا يبعد ` or `لا يمكن ` immediately before `اتحاده مع`.
+    """
+    quotes: list[str] = []
     for match in _TAMYIZ_RE.finditer(text_norm):
-        window = text_norm[match.start() : match.start() + _TAMYIZ_QUOTE_WINDOW]
-        quotes.append(window.strip())
+        pre_start = max(0, match.start() - _TAMYIZ_PRE_WINDOW)
+        pre_slice = text_norm[pre_start : match.start()]
+        # Snap after the last sentence delimiter before the marker so we keep
+        # `و لا يبعد` / `و يحتمل` / `قيل في` without pulling unrelated prior sentences.
+        cut = max(pre_slice.rfind("."), pre_slice.rfind("۔"), pre_slice.rfind("\n"))
+        if cut >= 0:
+            actual_start = pre_start + cut + 1
+        else:
+            actual_start = pre_start
+        window = text_norm[actual_start : match.start() + _TAMYIZ_QUOTE_WINDOW].strip(" .،:؛")
+        if window and window not in quotes:
+            quotes.append(window)
     return quotes
+
+
+_tamyiz_quotes = extract_tamyiz_quotes
 
 
 def build_person_layer(

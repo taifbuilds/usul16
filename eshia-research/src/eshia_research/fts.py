@@ -226,12 +226,27 @@ def build_fts_match_expression(
 
 
 def _register_sqlite_norm_udf(db: Session) -> bool:
-    """Register `norm_ar` on the underlying SQLite connection so FTS rebuilds normalise raw columns."""
+    """Register `norm_ar` and discourse-layer UDFs on the underlying SQLite connection."""
     try:
         raw_conn = db.connection().connection.dbapi_connection
         if raw_conn is not None and hasattr(raw_conn, "create_function"):
+            from eshia_research.discourse_layers import (
+                extract_compiler_commentary_norm,
+                extract_transmitted_matn_norm,
+            )
+
             raw_conn.create_function(
                 "norm_ar", 1, lambda s: normalise_arabic_persian(s or "")
+            )
+            raw_conn.create_function(
+                "transmitted_matn_norm_ar",
+                2,
+                lambda sbid, m: extract_transmitted_matn_norm(str(sbid or ""), m),
+            )
+            raw_conn.create_function(
+                "compiler_commentary_norm_ar",
+                2,
+                lambda sbid, m: extract_compiler_commentary_norm(str(sbid or ""), m),
             )
             return True
     except Exception:
@@ -239,9 +254,29 @@ def _register_sqlite_norm_udf(db: Session) -> bool:
     return False
 
 
+def _hadiths_fts_has_compiler_col(db: Session) -> bool:
+    if not is_sqlite(db):
+        return False
+    cols = [
+        str(r[1])
+        for r in db.execute(text(f"PRAGMA table_info({FTS_HADITHS_TABLE})")).fetchall()
+    ]
+    return "compiler_norm" in cols
+
+
 def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
     has_udf = _register_sqlite_norm_udf(db)
     sec_expr = "norm_ar(COALESCE(h.section_title, ''))" if has_udf else "COALESCE(h.section_title, '')"
+    matn_expr = (
+        "transmitted_matn_norm_ar(b.source_book_id, COALESCE(h.matn_raw, h.full_text_raw, ''))"
+        if has_udf
+        else "COALESCE(h.matn_normalised, h.full_text_normalised, '')"
+    )
+    comp_expr = (
+        "compiler_commentary_norm_ar(b.source_book_id, COALESCE(h.matn_raw, ''))"
+        if has_udf
+        else "''"
+    )
     db.execute(text(f"DROP TABLE IF EXISTS {FTS_HADITHS_TABLE}"))
     db.execute(
         text(
@@ -253,6 +288,7 @@ def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
                 isnad_norm,
                 matn_norm,
                 section_norm,
+                compiler_norm,
                 tokenize='unicode61 remove_diacritics 2'
             )
             """
@@ -262,15 +298,16 @@ def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
         text(
             f"""
             INSERT INTO {FTS_HADITHS_TABLE} (
-                hadith_id, public_id, source_book_id, isnad_norm, matn_norm, section_norm
+                hadith_id, public_id, source_book_id, isnad_norm, matn_norm, section_norm, compiler_norm
             )
             SELECT
                 h.id,
                 h.public_id,
                 b.source_book_id,
                 COALESCE(h.isnad_normalised, ''),
-                COALESCE(h.matn_normalised, h.full_text_normalised, ''),
-                {sec_expr}
+                {matn_expr},
+                {sec_expr},
+                {comp_expr}
             FROM hadiths h
             JOIN books b ON b.id = h.book_id
             WHERE COALESCE(h.review_status, '') != :rejected
@@ -399,10 +436,30 @@ def search_hadiths_fts(
     exclude_source_book_ids: Sequence[str] | None = None,
     limit: int = 25,
     phrase: bool = False,
+    include_compiler_commentary: bool = False,
+    compiler_commentary_only: bool = False,
 ) -> list[int]:
-    """Return `hadith_id`s ranked by BM25 from `hadiths_fts`."""
-    expr = build_fts_match_expression(query, phrase=phrase)
-    if not expr or not fts_table_exists(db, FTS_HADITHS_TABLE):
+    """Return `hadith_id`s ranked by BM25 from `hadiths_fts`.
+
+    By default (`include_compiler_commentary=False`), searches ONLY transmitted
+    hadith columns (`isnad_norm`, `matn_norm`, `section_norm`) so appended
+    compiler reconciliations/objections (`compiler_norm`) never appear as speech
+    of the Imam.
+    """
+    if not fts_table_exists(db, FTS_HADITHS_TABLE):
+        return []
+    has_comp = _hadiths_fts_has_compiler_col(db)
+    col_scope: str | None = None
+    if has_comp:
+        if compiler_commentary_only:
+            col_scope = "compiler_norm"
+        elif not include_compiler_commentary:
+            col_scope = "{isnad_norm matn_norm section_norm}"
+    elif compiler_commentary_only:
+        return []
+
+    expr = build_fts_match_expression(query, phrase=phrase, column=col_scope)
+    if not expr:
         return []
 
     params: dict[str, object] = {"match_expr": expr, "limit": max(1, limit)}
@@ -422,10 +479,11 @@ def search_hadiths_fts(
             params[key] = sid
         where_parts.append(f"source_book_id NOT IN ({', '.join(placeholders)})")
 
+    bm25_weights = "1.0, 2.0, 0.5, 0.25" if has_comp else "1.0, 2.0, 0.5"
     sql = (
         f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} "
         f"WHERE {' AND '.join(where_parts)} "
-        f"ORDER BY bm25({FTS_HADITHS_TABLE}, 1.0, 2.0, 0.5) "
+        f"ORDER BY bm25({FTS_HADITHS_TABLE}, {bm25_weights}) "
         f"LIMIT :limit"
     )
     rows = db.execute(text(sql), params).fetchall()

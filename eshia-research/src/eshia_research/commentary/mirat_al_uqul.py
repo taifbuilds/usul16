@@ -506,10 +506,8 @@ def _score_report(report: SourceReport | None, hadith: Hadith) -> float | None:
 
 
 def _source_url(book: Book, passage: CommentaryPassage) -> str:
-    base = book.source_url.rstrip("/")
-    if re.search(r"/\d+(/\d+)?$", base):
-        base = re.sub(r"/\d+(/\d+)?$", "", base)
-    return f"{base}/{passage.volume_start}/{passage.page_start}"
+    sbid = (book.source_book_id or MIRAT_AL_UQUL_SOURCE_BOOK_ID).strip("/")
+    return f"https://lib.eshia.ir/{sbid}/{passage.volume_start}/{passage.page_start}"
 
 
 def _local_section_index(hadiths: list[Hadith]) -> dict[tuple[str, int], list[Hadith]]:

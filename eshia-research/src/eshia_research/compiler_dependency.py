@@ -307,11 +307,22 @@ def texts_share_report_matn(
     method = _compare(ta, tb)
     if method is not None:
         return method
-    # Fallback for folded conjunction spacing or substring containment on >= 7 telling words
+    # Fallback for folded conjunction spacing or substring containment on >= 6 telling words
     fa = fold_conjunction_spacing(" ".join(ta.words))
     fb = fold_conjunction_spacing(" ".join(tb.words))
     if fa and fb and min(len(ta.words), len(tb.words)) >= 6 and (fa in fb or fb in fa):
         return "folded_substring"
+    # Short parallel maxim variant (3-8 telling words with minor orthographic/inflectional variant, e.g. المعتق/العتق)
+    if (
+        fa
+        and fb
+        and 3 <= min(len(ta.words), len(tb.words)) <= 8
+        and abs(len(ta.words) - len(tb.words)) <= 1
+    ):
+        from difflib import SequenceMatcher
+
+        if SequenceMatcher(None, fa, fb).ratio() >= 0.85:
+            return "short_parallel_variant"
     return None
 
 

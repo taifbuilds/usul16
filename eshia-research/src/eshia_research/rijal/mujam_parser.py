@@ -135,9 +135,15 @@ _SOURCE_LABELS = {
 }
 _SOURCE_ALT = "|".join(re.escape(label) for label in sorted(_SOURCE_LABELS, key=len, reverse=True))
 _QUOTED_STATEMENT_RE = re.compile(
-    rf"(?P<verb>قال|ذكر|عده|روى)\s+(?P<label>{_SOURCE_ALT})(?P<prefix>[^«»]{{0,180}})"
+    rf"(?P<verb>قال|ذكر|عده|روى)\s+(?P<label>{_SOURCE_ALT})"
+    rf"(?P<prefix>(?:(?!(?:و\s*)?(?:قال|ذكر|عده|روى)\s+(?:{_SOURCE_ALT})\b)[^«»]){{0,180}}?)"
     r"[:،]?\s*«(?P<quote>[^»]{2,5000})»"
 )
+_COUNTED_COMPANION_RE = re.compile(
+    r"(?P<verb>عده|ذكره)\s+(?P<label>البرقي|الشيخ)"
+    r"(?P<body>[^.«»\n]{2,200}?من\s+أصحاب\s+[^.«»\n]{2,150})"
+)
+_REPORT_NUM_IN_PREFIX_RE = re.compile(r"\(\s*([0-9٠-٩]+)\s*\)")
 _AQUL_RE = re.compile(r"أقول:\s*(?P<comment>.{20,1400}?)(?=(?:\n[0-9]{1,5}-\s)|$)", re.S)
 _TABAQAH_RE = re.compile(
     r"(?P<quote>من أصحاب\s+(?P<imam>[^،.]{2,80})(?:\s*\(\s*ع\s*\))?[^.]{0,120}رجال الشيخ\s*\((?P<number>[0-9]+)\))"
@@ -387,42 +393,302 @@ def _volume_appendix_boundary(
     return starts[boundary_index]
 
 
-def extract_statements(text_raw: str) -> list[ParsedStatement]:
+_DIMENSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "transmission_reliability",
+        re.compile(
+            normalise_arabic_persian(
+                r"\b(?:ثقة|ضعيف|لا استحل ان اروي|لا يعتمد|لا يعمل|لا يلتفت|لا يعبا|صحيح الحديث|مطعون)\b"
+            )
+        ),
+    ),
+    (
+        "memory_or_confusion",
+        re.compile(
+            normalise_arabic_persian(r"\b(?:تخليط|يخلط|مضطرب|يعرف وينكر|سهو|غلط)\b")
+        ),
+    ),
+    (
+        "fabrication_accusation",
+        re.compile(
+            normalise_arabic_persian(r"\b(?:يضع|وضاع|كذاب|يكذب|موضوع)\b")
+        ),
+    ),
+    (
+        "doctrinal_affiliation",
+        re.compile(
+            normalise_arabic_persian(
+                r"\b(?:غال|غالي|غلو|واقفي|فطحي|زيدي|خطابي|ناووسي|مفوض|فاسد المذهب|مرتفع القول)\b"
+            )
+        ),
+    ),
+    (
+        "moral_or_loyalty_praise",
+        re.compile(
+            normalise_arabic_persian(
+                r"\b(?:ممدوح|خير|فاضل|صالح|وجه|جليل|ثابت|مخلص|دعا له|رضي عنه)\b"
+            )
+        ),
+    ),
+    (
+        "book_or_route_specific",
+        re.compile(
+            normalise_arabic_persian(
+                r"(?:له كتاب|له كتب|له اصل|كتب اشتريتها من السوق|طريقه|استثني)"
+            )
+        ),
+    ),
+    (
+        "retraction_or_period_note",
+        re.compile(
+            normalise_arabic_persian(
+                r"(?:عند موته|لا ترووا عني|رجع|استقام|في اخر عمره)"
+            )
+        ),
+    ),
+    (
+        "tabaqah_companionship",
+        re.compile(normalise_arabic_persian(r"من اصحاب")),
+    ),
+)
+
+_INTERNAL_SPEAKER_RE = re.compile(
+    r"(?:^|[.،؛:]\s*)(?:حدثني|حدثنا|قال|سمعت|أخبرني|أخبرنا|روى)\s+"
+    r"(?P<speaker>[\u0600-\u06ff][^\n:،.()«»]{1,50}?)(?=\s*[:،.]|\s+قال\b|\s+يكتب\b|\s+كتب\b)"
+)
+_INTERNAL_AN_RE = re.compile(
+    r"\bعن\s+(?P<authority>[\u0600-\u06ff][^\n:،.()«»]{2,50}?)(?=\s*[،.:]|\s+و\s*قال\b|\s+قال\b|$)"
+)
+
+
+def classify_rijal_evaluation_dimensions(quote_raw: str, statement_type: str = "") -> list[str]:
+    norm_q = normalise_arabic_persian(quote_raw or "")
+    dims: list[str] = []
+    if statement_type == "tabaqah_membership":
+        dims.append("tabaqah_companionship")
+    for dim_name, rx in _DIMENSION_PATTERNS:
+        if dim_name not in dims and rx.search(norm_q):
+            dims.append(dim_name)
+    return dims or ["biographical_or_general"]
+
+
+def extract_nested_attribution_chain(
+    *,
+    source_name: str,
+    label_raw: str | None,
+    prefix: str | None,
+    quote_raw: str,
+    volume: int | None = None,
+    page: int | None = None,
+) -> list[dict]:
+    """Build explicit nested quotation layers: al-Khu'i -> quoted rijal author -> internal reporters."""
+    chain: list[dict] = [
+        {
+            "layer": 0,
+            "role": "compiling_author",
+            "speaker_ar": "السيد أبو القاسم الخوئي",
+            "work_ar": "معجم رجال الحديث",
+            "source_book_id": MUJAM_SOURCE_BOOK_ID,
+            "volume": volume,
+            "page": page,
+            "source_url": (
+                f"https://lib.eshia.ir/{MUJAM_SOURCE_BOOK_ID}/{volume}/{page}"
+                if volume is not None and page is not None
+                else None
+            ),
+        }
+    ]
+    if source_name == "khui":
+        return chain
+
+    rep_num = None
+    if prefix:
+        m_num = _REPORT_NUM_IN_PREFIX_RE.search(prefix)
+        if m_num:
+            rep_num = m_num.group(1)
+
+    chain.append(
+        {
+            "layer": 1,
+            "role": "quoted_rijal_source",
+            "source_key": source_name,
+            "speaker_ar": label_raw or source_name,
+            "cited_entry_or_report_number": rep_num,
+        }
+    )
+
+    seen_speakers: set[str] = set()
+    head_window = (quote_raw or "")[:260]
+    for m_sp in _INTERNAL_SPEAKER_RE.finditer(head_window):
+        sp = compact_text(m_sp.group("speaker")).strip(" -،:")
+        sp_norm = normalise_arabic_persian(sp)
+        if (
+            sp
+            and len(sp_norm) >= 3
+            and sp_norm not in seen_speakers
+            and not sp_norm.startswith(("لا ", "ما ", "انه ", "ان "))
+        ):
+            seen_speakers.add(sp_norm)
+            chain.append(
+                {
+                    "layer": len(chain),
+                    "role": "internal_transmitter_or_speaker",
+                    "speaker_ar": sp,
+                }
+            )
+            if len(chain) >= 5:
+                break
+
+    for m_an in _INTERNAL_AN_RE.finditer(head_window):
+        auth = compact_text(m_an.group("authority")).strip(" -،:")
+        auth_norm = normalise_arabic_persian(auth)
+        if (
+            auth
+            and len(auth_norm) >= 4
+            and auth_norm not in seen_speakers
+            and not auth_norm.startswith(("مما ", "شيئا", "احاديث"))
+        ):
+            seen_speakers.add(auth_norm)
+            chain.append(
+                {
+                    "layer": len(chain),
+                    "role": "cited_evaluating_authority",
+                    "speaker_ar": auth,
+                }
+            )
+            if len(chain) >= 6:
+                break
+
+    return chain
+
+
+def extract_statements(
+    text_raw: str,
+    *,
+    base_offset: int = 0,
+    starts: list[int] | None = None,
+    pages: list[MujamPage] | None = None,
+) -> list[ParsedStatement]:
+    def _loc_meta(local_offset: int) -> dict:
+        if starts and pages:
+            pg = _page_for_offset(base_offset + local_offset, starts, pages)
+            return {
+                "statement_volume": pg.volume_number,
+                "statement_page": pg.page_number,
+                "statement_source_url": f"https://lib.eshia.ir/{MUJAM_SOURCE_BOOK_ID}/{pg.volume_number}/{pg.page_number}",
+            }
+        return {}
+
     statements: list[ParsedStatement] = []
+    quoted_spans: list[tuple[int, int]] = []
     for match in _QUOTED_STATEMENT_RE.finditer(text_raw):
+        quoted_spans.append((match.start(), match.end()))
         label = match.group("label")
+        src_key = _SOURCE_LABELS[label]
+        prefix = match.group("prefix") or ""
         quote = compact_text(match.group("quote"))
         evidence = compact_text(match.group(0))
+        loc = _loc_meta(match.start("quote"))
+        meta = {
+            "label_raw": label,
+            "verb": match.group("verb"),
+            **loc,
+            "nested_attribution_chain": extract_nested_attribution_chain(
+                source_name=src_key,
+                label_raw=label,
+                prefix=prefix,
+                quote_raw=quote,
+                volume=loc.get("statement_volume"),
+                page=loc.get("statement_page"),
+            ),
+            "evaluation_dimensions": classify_rijal_evaluation_dimensions(
+                quote, "quoted_statement"
+            ),
+        }
         statements.append(
             ParsedStatement(
-                source_name=_SOURCE_LABELS[label],
+                source_name=src_key,
                 statement_type="quoted_statement",
                 quote_raw=quote,
                 evidence_text_raw=evidence,
-                metadata={"label_raw": label, "verb": match.group("verb")},
+                metadata=meta,
                 confidence=85,
             )
         )
 
+    for match in _COUNTED_COMPANION_RE.finditer(text_raw):
+        if any(qs <= match.start() < qe for qs, qe in quoted_spans):
+            continue
+        label = match.group("label")
+        src_key = "barqi" if label == "البرقي" else "tusi_rijal"
+        quote = compact_text(match.group(0))
+        loc = _loc_meta(match.start())
+        statements.append(
+            ParsedStatement(
+                source_name=src_key,
+                statement_type="tabaqah_membership",
+                quote_raw=quote,
+                evidence_text_raw=quote,
+                metadata={
+                    "label_raw": label,
+                    "verb": match.group("verb"),
+                    **loc,
+                    "nested_attribution_chain": extract_nested_attribution_chain(
+                        source_name=src_key,
+                        label_raw=label,
+                        prefix="",
+                        quote_raw=quote,
+                        volume=loc.get("statement_volume"),
+                        page=loc.get("statement_page"),
+                    ),
+                    "evaluation_dimensions": ["tabaqah_companionship"],
+                },
+                confidence=82,
+            )
+        )
+
     for match in _TABAQAH_RE.finditer(text_raw):
+        loc = _loc_meta(match.start())
+        q_txt = compact_text(match.group("quote"))
         statements.append(
             ParsedStatement(
                 source_name="tusi_rijal",
                 statement_type="tabaqah_membership",
-                quote_raw=compact_text(match.group("quote")),
+                quote_raw=q_txt,
                 evidence_text_raw=compact_text(match.group(0)),
-                metadata={"imam_raw": compact_text(match.group("imam")), "rijal_tusi_number": match.group("number")},
+                metadata={
+                    "imam_raw": compact_text(match.group("imam")),
+                    "rijal_tusi_number": match.group("number"),
+                    **loc,
+                    "evaluation_dimensions": ["tabaqah_companionship"],
+                },
                 confidence=80,
             )
         )
 
     for match in _AQUL_RE.finditer(text_raw):
+        loc = _loc_meta(match.start())
+        c_txt = compact_text(match.group("comment"))
         statements.append(
             ParsedStatement(
                 source_name="khui",
                 statement_type="compiler_comment",
-                quote_raw=compact_text(match.group("comment")),
+                quote_raw=c_txt,
                 evidence_text_raw=compact_text(match.group(0)),
+                metadata={
+                    **loc,
+                    "nested_attribution_chain": extract_nested_attribution_chain(
+                        source_name="khui",
+                        label_raw="السيد الخوئي",
+                        prefix="",
+                        quote_raw=c_txt,
+                        volume=loc.get("statement_volume"),
+                        page=loc.get("statement_page"),
+                    ),
+                    "evaluation_dimensions": classify_rijal_evaluation_dimensions(
+                        c_txt, "compiler_comment"
+                    ),
+                },
                 confidence=70,
             )
         )
@@ -534,7 +800,12 @@ def parse_mujam_entries(pages: list[MujamPage]) -> tuple[list[ParsedMujamEntry],
                 text_raw=entry_text,
                 flags=flags,
                 aliases=aliases_from_title(header.title_raw, canonical_name),
-                statements=extract_statements(entry_text),
+                statements=extract_statements(
+                    entry_text,
+                    base_offset=header.global_start,
+                    starts=starts,
+                    pages=ordered_pages,
+                ),
                 occurrences=extract_occurrences(entry_text),
             )
         )

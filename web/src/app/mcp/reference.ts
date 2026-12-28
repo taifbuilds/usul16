@@ -80,6 +80,8 @@ export const TOOLS = {
   compute_witness_ledger: ["witness_ids", "mode", "proposition_queries"],
   run_forensic_sweep: ["queries", "topic_preset", "source_book_ids", "tiers", "include_quarantined", "include_supplemental_layers", "include_full_rijal_matrix"],
   audit_claim_cluster: ["query", "public_ids", "source_book_ids", "limit", "include_uncertain", "include_quarantined"],
+  reconstruct_isnad_variants: ["witness_ids", "seed_uid"],
+  test_rijal_principle: ["subject", "proposition", "max_examples_per_category"],
   lookup_chain_name: ["name", "limit"],
   get_narrator_dossier: ["person_id", "name", "max_matches", "include_occurrences_limit", "verbose"],
   search_reference_texts: ["query", "source_book_ids", "tiers", "sprints", "actions", "include_mujam", "phrase", "limit"],

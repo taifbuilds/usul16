@@ -45,6 +45,8 @@ TOOL_NAMES = {
     "compute_witness_ledger",
     "run_forensic_sweep",
     "audit_claim_cluster",
+    "reconstruct_isnad_variants",
+    "test_rijal_principle",
     "lookup_chain_name",
     "get_narrator_dossier",
     "search_reference_texts",

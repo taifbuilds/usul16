@@ -362,11 +362,41 @@ def _parallels(db: Session, item: ReportItem) -> dict[str, Any]:
         if other.uid != item.uid
     ]
     requotes = [line(other) for other in group.secondary_citations if other.uid != item.uid]
+
+    variant_alignment: dict[str, Any] | None = None
+    if len(group.primary_witnesses) >= 2:
+        from eshia_research.scholarly_reasoning import align_parallel_isnads
+        from eshia_research.witness_ledger import compute_witness_ledger
+
+        all_p_uids = [pw.uid for pw in group.primary_witnesses[:12]]
+        led_cons = compute_witness_ledger(db, witness_ids=all_p_uids, mode="conservative")
+        led_mp = compute_witness_ledger(db, witness_ids=all_p_uids, mode="most_probable")
+        if led_cons.get("status") == "ok":
+            mp_map = {w["witness_uid"]: w for w in led_mp.get("witnesses", [])}
+            enriched = []
+            for w in led_cons.get("witnesses", []):
+                w_mp = mp_map.get(w["witness_uid"], w)
+                mp_links = w_mp.get("non_masum_links") or []
+                m_links = [
+                    {
+                        **lnk,
+                        "cluster_root_person_id": lnk.get("cluster_root_person_id")
+                        or (mp_links[idx].get("cluster_root_person_id") if idx < len(mp_links) else None),
+                        "canonical_name_ar": lnk.get("canonical_name_ar")
+                        or (mp_links[idx].get("canonical_name_ar") if idx < len(mp_links) else None),
+                    }
+                    for idx, lnk in enumerate(w.get("non_masum_links") or [])
+                ]
+                enriched.append({**w, "non_masum_links": m_links})
+            variant_alignment = align_parallel_isnads(enriched)
+
     return {
         "origin_class": group.origin_class,
         "earliest_witness_uid": group.canonical_head.uid,
+        "all_primary_witness_uids": [pw.uid for pw in group.primary_witnesses],
         "other_primary_witness_count": len(primary),
         "other_primary_witnesses": primary,
+        "isnad_variant_alignment": variant_alignment,
         "secondary_requote_count": len(requotes),
         "secondary_requotes": requotes,
         "sources_cited_by_compendia": group.cited_sources,

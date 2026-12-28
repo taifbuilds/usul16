@@ -44,9 +44,14 @@ from eshia_research.corpus import (
     CANONICAL_FOUR_BOOK_SOURCE_IDS,
     STAGE2_CHAINED_SOURCE_BOOK_IDS,
 )
+from eshia_research.discourse_layers import (
+    extract_transmitted_matn_norm,
+    segment_hadith_discourse,
+)
 from eshia_research.fts import (
     FTS_HADITHS_TABLE,
     FTS_STAGED_REPORTS_TABLE,
+    _hadiths_fts_has_compiler_col,
     fts_table_exists,
     is_sqlite,
     search_hadiths_fts,
@@ -391,10 +396,13 @@ def _match_hadiths_fts_matn_isnad_only(
             placeholders.append(f":{key}")
             params[key] = sid
         where_parts.append(f"source_book_id NOT IN ({', '.join(placeholders)})")
+    bm25_weights = (
+        "1.0, 2.0, 0.0, 0.0" if _hadiths_fts_has_compiler_col(db) else "1.0, 2.0, 0.0"
+    )
     sql = (
         f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} "
         f"WHERE {' AND '.join(where_parts)} "
-        f"ORDER BY bm25({FTS_HADITHS_TABLE}, 1.0, 2.0, 0.0) "
+        f"ORDER BY bm25({FTS_HADITHS_TABLE}, {bm25_weights}) "
         f"LIMIT :limit"
     )
     return [int(r[0]) for r in db.execute(text(sql), params).fetchall()]
@@ -417,17 +425,25 @@ def _match_hadiths_sql_fallback(
         )
     ]
     stmt = (
-        select(Hadith.id)
+        select(Hadith.id, Book.source_book_id, Hadith.isnad_normalised, Hadith.matn_raw)
         .join(Book, Book.id == Hadith.book_id)
         .where(
             func.coalesce(Hadith.review_status, "") != _REJECTED_HADITH_STATUS,
             or_(*like_clauses),
         )
-        .limit(limit)
+        .limit(limit * 2)
     )
     if source_book_ids:
         stmt = stmt.where(Book.source_book_id.in_(list(source_book_ids)))
-    return [int(r) for r in db.scalars(stmt)]
+    out: list[int] = []
+    for hid, sbid, isnad_n, m_raw in db.execute(stmt):
+        trans_n = extract_transmitted_matn_norm(str(sbid or ""), m_raw)
+        hay = f"{isnad_n or ''} {trans_n}"
+        if any(qv in hay for qv in q_variants):
+            out.append(int(hid))
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _match_staged_sql_fallback(
@@ -557,8 +573,9 @@ def retrieve_topic_items(
     )
 
     clean_queries = [q.strip() for q in queries if q and q.strip()]
+    raw_cues = chapter_cues if chapter_cues is not None else clean_queries
     clean_cues = (
-        [c.strip() for c in (chapter_cues or clean_queries) if c and c.strip()]
+        [c.strip() for c in raw_cues if c and c.strip()]
         if use_chapter_channel
         else []
     )
@@ -814,8 +831,10 @@ def retrieve_topic_items(
                 matn_raw = f"{p_txt} [{matn_raw.strip()}]"
                 inherits_from = p_uid
 
+        seg_disc = segment_hadith_discourse(sbid, matn_raw)
+        clean_matn = seg_disc["transmitted_matn_raw"]
         stratum = classify_fn(sbid, "FOUR_BOOKS" if sbid in CANONICAL_FOUR_BOOK_SOURCE_IDS else "2/3", "primary_text")
-        speaker = infer_attributed_speaker(h.isnad_raw, matn_raw)
+        speaker = infer_attributed_speaker(h.isnad_raw, clean_matn)
         items.append(
             ItemCls(
                 uid=h.public_id,
@@ -828,8 +847,8 @@ def retrieve_topic_items(
                 report_number=h.printed_number,
                 source_url=h.source_url,
                 isnad_raw=h.isnad_raw,
-                matn_raw=matn_raw,
-                matn_norm=normalise_arabic_persian(strip_diacritics(matn_raw)),
+                matn_raw=clean_matn,
+                matn_norm=normalise_arabic_persian(strip_diacritics(clean_matn)),
                 chapter=h.section_title,
                 layer="primary_text",
                 extra={
@@ -837,6 +856,7 @@ def retrieve_topic_items(
                     "gradings": gradings_by_hid.get(hid, []),
                     "english_translation": trans_by_hid.get(hid),
                     "inherits_matn_from": inherits_from,
+                    "compiler_commentary": seg_disc["compiler_commentary"],
                     **speaker,
                 },
             )

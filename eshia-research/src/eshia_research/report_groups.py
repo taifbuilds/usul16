@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from eshia_research.corpus import STAGE2_CHAINED_SOURCE_BOOK_IDS
+from eshia_research.discourse_layers import segment_hadith_discourse
 from eshia_research.fts import search_hadiths_fts, search_staged_reports_fts
 from eshia_research.models import Book, Hadith, StagedReport
 from eshia_research.normalise import (
@@ -636,7 +637,7 @@ _DROPPED = frozenset(word.translate(_FOLD) for word in (*_SAID, "قلت", "فق�
 _SAME = 0.45  # shared share of all the words of two whole texts
 _WITHIN = 0.7  # share of the shorter text found in the longer
 _WITHIN_LONG = 0.55  # enough in a text of this many shingles: one word changed spoils three
-_LONG = 12
+_LONG = 9
 _WHOLE = 0.5  # shorter/longer: below it the shorter is an excerpt
 _MIN_SHINGLES = 5  # below it every word of an excerpt must be found
 _MIN_TELLING = 4  # words of its own an excerpt needs, so that «لا بأس به» never matches
@@ -877,6 +878,8 @@ def load_report_items(
     for start in range(0, len(wanted), 500):
         rows = select(Hadith, Book.source_book_id, Book.title_original).join(Book, Book.id == Hadith.book_id)
         for h, book_id, title in db.execute(rows.where(Hadith.id.in_(wanted[start : start + 500]))):
+            seg = segment_hadith_discourse(book_id, h.matn_raw)
+            clean_matn = seg["transmitted_matn_raw"]
             items.append(
                 ReportItem(
                     uid=h.public_id,
@@ -889,9 +892,13 @@ def load_report_items(
                     report_number=h.printed_number,
                     source_url=h.source_url,
                     isnad_raw=h.isnad_raw,
-                    matn_raw=h.matn_raw,
-                    matn_norm=h.matn_normalised,
+                    matn_raw=clean_matn,
+                    matn_norm=normalise_arabic_persian(clean_matn) if seg["has_inline_compiler_commentary"] else h.matn_normalised,
                     chapter=h.section_title,
+                    extra={
+                        "compiler_commentary": seg["compiler_commentary"],
+                        "printed_matn_with_compiler_raw": h.matn_raw if seg["has_inline_compiler_commentary"] else None,
+                    },
                 )
             )
     wanted = sorted(set(staged_report_ids))
@@ -943,8 +950,28 @@ def _lookups(item: ReportItem) -> list[str]:
     # A remark may follow the text, and an excerpt skip a part of it.
     part = max(2 * _LOOKUP_WORDS, -(-len(words) // _LOOKUPS))
     stretches = [words[at : at + part][: 4 * _LOOKUP_WORDS] for at in range(0, len(words), part)]
-    chosen = [sorted(set(stretch), key=lambda word: (-len(word), word))[:_LOOKUP_WORDS] for stretch in stretches]
-    return [" ".join(few) for few in chosen if len(few) > 1]
+    if len(stretches) >= 2 and len(stretches[-1]) == 1:
+        stretches[-2].extend(stretches.pop())
+    ranked_per_stretch = [
+        sorted(set(stretch), key=lambda word: (-len(word), word)) for stretch in stretches
+    ]
+    out: list[str] = [
+        " ".join(ranked[:_LOOKUP_WORDS]) for ranked in ranked_per_stretch if len(ranked) > 1
+    ]
+    # For single-lookup short reports (4-14 telling words), one inflected word (`تلزمه` vs `يلزمه`)
+    # in the top-3 longest words would block FTS recall unless backup anchor combinations are queried.
+    if len(out) == 1 and ranked_per_stretch and len(ranked_per_stretch[0]) >= 4:
+        r0 = ranked_per_stretch[0]
+        for cand_words in (
+            [r0[0], r0[1], r0[3]],
+            [r0[0], r0[3], *r0[4:5]],
+            r0[3:6],
+        ):
+            if len(cand_words) >= 2:
+                alt = " ".join(cand_words)
+                if alt not in out:
+                    out.append(alt)
+    return out
 
 
 def _find_originals(

@@ -24,6 +24,11 @@ from eshia_research.corpus import (
     QUARANTINED_SOURCE_BOOK_IDS,
     STAGED_AUDIT_SOURCE_BOOK_IDS,
 )
+from eshia_research.discourse_layers import (
+    COMPILER_SPEAKER_BY_BOOK,
+    _norm_with_offsets,
+    segment_hadith_discourse,
+)
 from eshia_research.corpus_ingest import load_manifest_records_by_eshia_id
 from eshia_research.fts import (
     FTS_HADITHS_TABLE,
@@ -821,6 +826,149 @@ def _load_person_metadata(
     return persons, generations, clusters
 
 
+_ASHAB_AL_IJMA_MURSIL_NORMS = frozenset(
+    normalise_arabic_persian(s)
+    for s in (
+        "ابن أبي عمير",
+        "محمد بن أبي عمير",
+        "صفوان",
+        "صفوان بن يحيى",
+        "أحمد بن محمد بن أبي نصر",
+        "أحمد بن محمد بن أبي نصر البزنطي",
+        "البزنطي",
+    )
+)
+_ANON_DOSSIER_NODE_RE = re.compile(
+    normalise_arabic_persian(
+        r"^(?:رجل|امراة|بعض\s+اصحابنا|بعض\s+اصحابه|بعضهم|شيخ\s+من\s+اصحابنا|"
+        r"من\s+اخبره|من\s+حدثه|من\s+ذكره|عمن\s+اخبره|عمن\s+حدثه|عمن\s+ذكره|"
+        r"رفعه|مرسلا|مقطوعا|خاله|عمه)$"
+    )
+)
+
+
+def _canonical_commentary_url(c: HadithCommentary) -> str | None:
+    """Ensure commentary eShia URLs always carry the 5-digit source_book_id."""
+    sbid = None
+    if c.source_key in COMMENTARY_SOURCES:
+        sbid = COMMENTARY_SOURCES[c.source_key].source_book_id
+    elif c.commentary_book is not None:
+        sbid = c.commentary_book.source_book_id
+    if sbid and c.volume_start is not None and c.page_start is not None:
+        return f"https://lib.eshia.ir/{sbid}/{c.volume_start}/{c.page_start}"
+    return c.source_url
+
+
+def _build_hadith_methodology_comparison(
+    chain_payloads: list[dict[str, Any]],
+    gradings: list[HadithGrading],
+) -> dict[str, Any]:
+    """Contrast structural chain connectivity, classical recorded grades, and general rijal premises."""
+    anon_links: list[dict[str, Any]] = []
+    mursil_ashab_ijma: str | None = None
+    ambiguous_nodes: list[str] = []
+
+    for ch in chain_payloads:
+        nodes = ch.get("nodes") or []
+        for idx, nd in enumerate(nodes):
+            tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
+            ntype = nd.get("node_type")
+            if ntype == "imam":
+                continue
+            if idx <= 1 and tnorm in (
+                normalise_arabic_persian("عدة من أصحابنا"),
+                normalise_arabic_persian("عنه"),
+                normalise_arabic_persian("وعنه"),
+            ):
+                continue
+            if _ANON_DOSSIER_NODE_RE.match(tnorm) or ntype == "unknown_person":
+                prev_raw = nodes[idx - 1].get("raw_token") if idx > 0 else None
+                prev_norm = " ".join(normalise_arabic_persian(prev_raw or "").split())
+                if prev_norm in _ASHAB_AL_IJMA_MURSIL_NORMS:
+                    mursil_ashab_ijma = prev_raw
+                anon_links.append(
+                    {
+                        "position": nd.get("position"),
+                        "surface_form": nd.get("raw_token"),
+                        "preceding_transmitter": prev_raw,
+                    }
+                )
+            elif (nd.get("effective_resolution") or {}).get("status") in (
+                "ambiguous",
+                "kept_ambiguous",
+                "unresolved",
+            ):
+                ambiguous_nodes.append(nd.get("raw_token") or "")
+
+    formally_connected = len(anon_links) == 0
+    recorded_judgments = [
+        {
+            "scholar": g.author_name_en,
+            "grader_key": g.grader_key,
+            "recorded_grade_ar": g.grade_ar,
+            "recorded_grade_en": g.grade_en,
+            "reference": g.reference_en,
+            "reasoning_disclosure": (
+                "Recorded per-report grading; the short grading notice does not "
+                "state verbatim which auxiliary premise (e.g. marāsīl exception or "
+                "contextual qarīna) the scholar relied upon."
+            ),
+        }
+        for g in gradings
+    ]
+
+    frameworks: list[dict[str, Any]] = [
+        {
+            "framework": "strict_named_ittisal",
+            "description": "Requires every link to be an identified, individually accredited transmitter.",
+            "result": (
+                "unresolved_anonymous_intermediary"
+                if anon_links
+                else ("ambiguous_or_unidentified_link" if ambiguous_nodes else "formally_connected_named_links")
+            ),
+            "blocking_links": [a["surface_form"] for a in anon_links] or ambiguous_nodes[:5],
+        }
+    ]
+    if mursil_ashab_ijma is not None:
+        frameworks.append(
+            {
+                "framework": "classical_marasil_ibn_abi_umayr_premise",
+                "description": (
+                    f"Accepts disconnected reports below {mursil_ashab_ijma} under the "
+                    "auxiliary premise that he transmitted only from trustworthy narrators "
+                    "(cf. al-Tusi, al-'Udda; note al-Tusi himself rejects such a mursal in "
+                    "Tahdhib 8:257 / Istibsar 4:27 when opposing musnad reports)."
+                ),
+                "result": "potentially_accepted_if_auxiliary_premise_adopted",
+                "required_premise": f"{mursil_ashab_ijma} لا يروي ولا يرسل إلا عن ثقة",
+            }
+        )
+        frameworks.append(
+            {
+                "framework": "khui_general_rijali_rule",
+                "scope": "general_methodological_rule_not_individual_report_grade",
+                "description": (
+                    "Al-Khu'i (Mu'jam Rijal al-Hadith 1:61-64, 15:297) rejects the general "
+                    "authentication of marāsīl Ibn Abī 'Umayr and his peers, citing empirical "
+                    "transmissions from weakened narrators (e.g. al-Husayn b. Ahmad al-Minqari)."
+                ),
+                "result": "no_automatic_mursal_exception",
+                "primary_references": [
+                    "https://lib.eshia.ir/14036/1/61",
+                    "https://lib.eshia.ir/14036/1/64",
+                    "https://lib.eshia.ir/14036/15/297",
+                ],
+            }
+        )
+
+    return {
+        "is_formally_connected": formally_connected,
+        "anonymous_intermediaries": anon_links,
+        "recorded_classical_judgments": recorded_judgments,
+        "methodological_frameworks": frameworks,
+    }
+
+
 def get_hadith_dossier(
     db: Session,
     public_id: str,
@@ -859,9 +1007,69 @@ def get_hadith_dossier(
     effective_isnad = (
         split_review.approved_isnad_raw if use_approved else hadith.isnad_raw
     )
-    effective_matn = (
+    raw_effective_matn = (
         split_review.approved_matn_raw if use_approved else hadith.matn_raw
     )
+    sbid_h = hadith.book.source_book_id if hadith.book else ""
+    disc_seg = segment_hadith_discourse(sbid_h, raw_effective_matn)
+    effective_matn = disc_seg["transmitted_matn_raw"]
+
+    # Check adjacent page paragraphs for following compiler discussion (e.g. al-Saduq after faqih-1031)
+    adjacent_compiler_notes: list[dict[str, Any]] = []
+    if sbid_h in ("11021", "10083", "11002", "11005") and not disc_seg["compiler_commentary"]:
+        adj_pages = list(
+            db.scalars(
+                select(Page)
+                .where(
+                    Page.book_id == hadith.book_id,
+                    Page.volume_number == hadith.volume_start,
+                    Page.page_number.between(hadith.page_start, (hadith.page_end or hadith.page_start) + 1),
+                )
+                .order_by(Page.page_number)
+            )
+        )
+        # Strip page-bottom footnote blocks (`\n\n[1]. ...`) per page so cross-page compiler prose stays contiguous
+        cleaned_pg_chunks = [
+            re.split(r"\r?\n\s*\r?\n\s*\[[0-9٠-٩]+\]\.", pg.text_raw or "", maxsplit=1)[0]
+            for pg in adj_pages
+        ]
+        joined_pg = "\n".join(cleaned_pg_chunks)
+        pg_norm, pg_map = _norm_with_offsets(joined_pg)
+        matn_norm_clean = re.sub(
+            normalise_arabic_persian(
+                r"[\s.،:؛«»\"']*(?:صلي\s+الله\s+عليه\s+و\s*اله(?:\s+و\s*سلم)?|عليه\s+السلام|عليهما\s+السلام|عليهم\s+السلام|ص|ع)[\s.،:؛«»\"']*$"
+            ),
+            "",
+            normalise_arabic_persian(effective_matn or ""),
+        ).strip()
+        matn_words = matn_norm_clean.split()
+        tail_anchor_norm = " ".join(matn_words[-min(len(matn_words), 6) :])
+        anc_pos = pg_norm.find(tail_anchor_norm) if len(tail_anchor_norm) >= 10 else -1
+        if anc_pos >= 0:
+            after_norm = pg_norm[anc_pos + len(tail_anchor_norm) : anc_pos + len(tail_anchor_norm) + 2500]
+            m_comp_norm = re.search(
+                normalise_arabic_persian(
+                    r"قال\s+(?:مصنف\s+هذا\s+الكتاب|مصنف|محمد\s+بن\s+الحسن|الشيخ|الكليني|محمد\s+بن\s+يعقوب|ابو\s+جعفر\s+بن\s+بابويه)\b"
+                ),
+                after_norm,
+            )
+            if m_comp_norm and m_comp_norm.start() <= 160:
+                comp_norm_idx = anc_pos + len(tail_anchor_norm) + m_comp_norm.start()
+                raw_start_idx = pg_map[min(comp_norm_idx, len(pg_map) - 1)]
+                block = joined_pg[raw_start_idx : raw_start_idx + 2800]
+                # Stop before next numbered hadith line
+                m_next_h = re.search(r"\n\s*[0-9٠-٩]+\s*[-ـ–—]", block)
+                if m_next_h:
+                    block = block[: m_next_h.start()]
+                adjacent_compiler_notes.append(
+                    {
+                        "layer_type": "adjacent_page_kalam_al_musannif",
+                        "speaker_ar": COMPILER_SPEAKER_BY_BOOK.get(sbid_h, "مصنف الكتاب"),
+                        "volume": hadith.volume_start,
+                        "page_range": [hadith.page_start, (hadith.page_end or hadith.page_start) + 1],
+                        "text_raw": " ".join(block.split())[:1800],
+                    }
+                )
 
     # Chains & nodes
     chains = list(
@@ -1119,9 +1327,14 @@ def get_hadith_dossier(
         "text": {
             "full_text_raw": hadith.full_text_raw,
             "isnad_raw": hadith.isnad_raw,
-            "matn_raw": hadith.matn_raw,
+            "matn_raw": effective_matn,
+            "printed_matn_with_compiler_raw": (
+                raw_effective_matn if disc_seg["has_inline_compiler_commentary"] else None
+            ),
             "effective_isnad_raw": effective_isnad,
             "effective_matn_raw": effective_matn,
+            "compiler_commentary": disc_seg["compiler_commentary"],
+            "adjacent_page_compiler_commentary": adjacent_compiler_notes,
             "split_review": (
                 {
                     "review_status": split_review.review_status,
@@ -1136,6 +1349,9 @@ def get_hadith_dossier(
             ),
         },
         "chains": chain_payloads,
+        "methodology_comparison": _build_hadith_methodology_comparison(
+            chain_payloads, gradings
+        ),
         "gradings": [
             {
                 "grader_key": g.grader_key,
@@ -1163,7 +1379,7 @@ def get_hadith_dossier(
                 "page_start": c.page_start,
                 "volume_end": c.volume_end,
                 "page_end": c.page_end,
-                "source_url": c.source_url,
+                "source_url": _canonical_commentary_url(c),
                 "match_status": c.match_status,
                 "match_method": c.match_method,
                 "evidence_basis": (
@@ -1413,8 +1629,10 @@ def get_narrator_dossier(
     )
 
     same_person_edges = []
+    tentative_same_person_edges = []
     kinship_relations = []
     seen_same_pairs: set[tuple[int, int]] = set()
+    seen_tent_pairs: set[tuple[int, int]] = set()
     for r in rel_rows:
         if r.relation_kind == "same_person_as":
             if r.related_person_id is None:
@@ -1427,6 +1645,27 @@ def get_narrator_dossier(
                 {
                     "person_id": r.person_id,
                     "related_person_id": r.related_person_id,
+                    "source_note": r.source_note,
+                    "confidence": r.confidence,
+                }
+            )
+        elif r.relation_kind == "tentative_same_person_as":
+            if r.related_person_id is None:
+                continue
+            pair = (min(r.person_id, r.related_person_id), max(r.person_id, r.related_person_id))
+            if pair in seen_tent_pairs:
+                continue
+            seen_tent_pairs.add(pair)
+            other = (
+                cluster_persons.get(r.related_person_id)
+                or rel_other_persons.get(r.related_person_id)
+            )
+            tentative_same_person_edges.append(
+                {
+                    "person_id": r.person_id,
+                    "related_person_id": r.related_person_id,
+                    "related_person_name_ar": other.canonical_name_ar if other else None,
+                    "certainty": "tentative_not_merged",
                     "source_note": r.source_note,
                     "confidence": r.confidence,
                 }
@@ -1554,6 +1793,15 @@ def get_narrator_dossier(
             if link_type in ("is_subject", "primary_entry"):
                 mujam_entry_ids.append(entry.id)
             for st in entry_statements:
+                st_meta = st["metadata_json"] if isinstance(st.get("metadata_json"), dict) else {}
+                st_vol = st_meta.get("statement_volume") or entry.volume_start
+                st_pg = st_meta.get("statement_page") or entry.page_start
+                st_book_title = entry.book.title_original if entry.book else "معجم رجال الحديث"
+                st_cit_parts = [st_book_title]
+                if entry.entry_number is not None:
+                    st_cit_parts.append(f"#{entry.entry_number}")
+                if st_vol is not None and st_pg is not None:
+                    st_cit_parts.append(f"vol.{st_vol} p.{st_pg}")
                 statements_side_by_side.append(
                     {
                         "source_name": st["source_name"],
@@ -1561,7 +1809,18 @@ def get_narrator_dossier(
                         "link_type": link_type,
                         "statement_type": st["statement_type"],
                         "quote_raw": st["quote_raw"],
-                        "citation": citation,
+                        "citation": " · ".join(st_cit_parts),
+                        "entry_start_citation": citation,
+                        "statement_volume": st_vol,
+                        "statement_page": st_pg,
+                        "statement_source_url": st_meta.get("statement_source_url")
+                        or (
+                            f"https://lib.eshia.ir/14036/{st_vol}/{st_pg}"
+                            if st_vol is not None and st_pg is not None
+                            else entry.source_url
+                        ),
+                        "nested_attribution_chain": st_meta.get("nested_attribution_chain", []),
+                        "evaluation_dimensions": st_meta.get("evaluation_dimensions", []),
                         "confidence": st["confidence"],
                     }
                 )
@@ -1776,6 +2035,29 @@ def get_narrator_dossier(
                 if pid in cluster_persons
             ],
             "same_person_relations": same_person_edges,
+            "tentative_identity_links": tentative_same_person_edges,
+        },
+        "evidence_by_dimension": {
+            dim: [
+                {
+                    "source_name": row["source_name"],
+                    "citation": row["citation"],
+                    "quote_raw": row["quote_raw"][:280],
+                }
+                for row in statements_side_by_side
+                if dim in (row.get("evaluation_dimensions") or [])
+            ]
+            for dim in (
+                "transmission_reliability",
+                "memory_or_confusion",
+                "fabrication_accusation",
+                "doctrinal_affiliation",
+                "moral_or_loyalty_praise",
+                "book_or_route_specific",
+                "retraction_or_period_note",
+                "tabaqah_companionship",
+            )
+            if any(dim in (row.get("evaluation_dimensions") or []) for row in statements_side_by_side)
         },
         "tabaqat": [
             {
