@@ -77,7 +77,7 @@ export const TOOLS = {
   list_corpus_books: ["tier", "query", "split_only", "include_quarantined"],
   get_report_detail: ["uid", "find_parallels"],
   get_hadith_dossier: ["public_id", "include_unmatched_commentaries"],
-  compute_witness_ledger: ["witness_ids", "mode"],
+  compute_witness_ledger: ["witness_ids", "mode", "proposition_queries"],
   run_forensic_sweep: ["queries", "topic_preset", "source_book_ids", "tiers", "include_quarantined", "include_supplemental_layers", "include_full_rijal_matrix"],
   audit_claim_cluster: ["query", "public_ids", "source_book_ids", "limit", "include_uncertain", "include_quarantined"],
   lookup_chain_name: ["name", "limit"],

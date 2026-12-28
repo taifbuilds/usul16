@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import itertools
 import re
 
 from sqlalchemy import text
@@ -30,7 +31,69 @@ FTS_STAGED_REPORTS_TABLE = "staged_reports_fts"
 ALL_FTS_TABLES = (FTS_HADITHS_TABLE, FTS_COMMENTARIES_TABLE, FTS_PAGES_TABLE)
 
 _TOKEN_RE = re.compile(r"[\w\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+", re.UNICODE)
+_ARABIC_WORD_RE = re.compile(r"^[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]+$")
 _REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
+_MAX_PHRASE_WAW_BRANCHES = 4  # at most 2^4 = 16 exact FTS5 phrase branches
+_HIGH_PRIORITY_WAW_PREFIXES = (
+    "وال",
+    "ولم",
+    "ولا",
+    "وما",
+    "وقد",
+    "وهو",
+    "وهی",
+    "وهم",
+    "وان",
+    "وقال",
+    "وکان",
+    "وفی",
+    "ومن",
+    "وعن",
+    "وعلی",
+)
+_AL_FUNCTION_WORDS = frozenset(
+    {
+        "الله",
+        "الذی",
+        "التی",
+        "الذین",
+        "اللاتی",
+        "اللائی",
+        "اللذان",
+        "اللتان",
+        "الیوم",
+        "الان",
+    }
+)
+
+
+def _expand_definite_proclitics(tok: str) -> tuple[str, ...]:
+    """Expand an Arabic `الـ` definite noun (`len >= 5`) across attached proclitics `و/ف/ب/ك/ل`.
+
+    SQLite FTS5 `unicode61` indexes `بالبداء`, `والبداء`, `فالبداء`, `كالبداء`,
+    and `للبداء` as distinct tokens from `البداء`. Used only for non-phrase
+    keyword/topic queries (`phrase=False`) so verbatim `phrase=True` remains strict.
+    """
+    if not _ARABIC_WORD_RE.match(tok):
+        return (tok,)
+    base: str | None = None
+    if len(tok) >= 5 and tok.startswith("ال") and tok not in _AL_FUNCTION_WORDS:
+        base = tok
+    elif (
+        len(tok) >= 6
+        and tok[0] in ("و", "ف", "ب", "ک")
+        and tok[1:3] == "ال"
+        and tok[1:] not in _AL_FUNCTION_WORDS
+    ):
+        base = tok[1:]
+    elif len(tok) >= 5 and tok.startswith("لل") and ("ال" + tok[2:]) not in _AL_FUNCTION_WORDS:
+        base = "ال" + tok[2:]
+
+    if base is None:
+        return (tok,)
+    stem = base[2:]
+    candidates = (base, f"و{base}", f"ف{base}", f"ب{base}", f"ک{base}", f"لل{stem}")
+    return tuple(dict.fromkeys((tok, *candidates)))
 
 
 @dataclass
@@ -65,27 +128,120 @@ def tokenize_fts_query(raw_query: str) -> list[str]:
     return [tok for tok in _TOKEN_RE.findall(norm) if tok]
 
 
+def _build_conjunction_units(safe_tokens: list[str]) -> list[tuple[tuple[str, ...], int]]:
+    """Group query tokens into conjunction-invariant units `(variants, priority)`.
+
+    Arabic editions split `و` inconsistently (`وَ ابْنُهُ` -> tokens `"و"`, `"ابنه"`
+    vs `وابنه` -> token `"وابنه"`). Canonicalising both inputs to the exact same
+    unit `("وابنه", "و ابنه")` guarantees identical FTS5 recall whether the caller
+    or the edition wrote a space after `و`.
+    """
+    units: list[tuple[tuple[str, ...], int]] = []
+    i = 0
+    n = len(safe_tokens)
+    while i < n:
+        tok = safe_tokens[i]
+        if (
+            tok == "و"
+            and i + 1 < n
+            and len(safe_tokens[i + 1]) >= 2
+            and safe_tokens[i + 1] != "و"
+            and _ARABIC_WORD_RE.match(safe_tokens[i + 1])
+        ):
+            nxt = safe_tokens[i + 1]
+            units.append(((f"و{nxt}", f"و {nxt}"), 0))
+            i += 2
+            continue
+        if len(tok) >= 3 and tok.startswith("و") and _ARABIC_WORD_RE.match(tok):
+            rest = tok[1:]
+            prio = 1 if tok.startswith(_HIGH_PRIORITY_WAW_PREFIXES) else 2
+            units.append(((tok, f"و {rest}"), prio))
+            i += 1
+            continue
+        units.append(((tok,), 9))
+        i += 1
+    return units
+
+
 def build_fts_match_expression(
     raw_query: str,
     *,
     phrase: bool = False,
     column: str | None = None,
 ) -> str:
-    """Turn raw Arabic/mixed text into a safe SQLite FTS5 MATCH expression."""
+    """Turn raw Arabic/mixed text into a safe, conjunction-invariant FTS5 MATCH expression."""
     tokens = tokenize_fts_query(raw_query)
     if not tokens:
         return ""
     safe_tokens = [tok.replace('"', "") for tok in tokens if tok.replace('"', "")]
     if not safe_tokens:
         return ""
-    if phrase or len(safe_tokens) == 1:
-        expr = f'"{" ".join(safe_tokens)}"'
+
+    units_with_prio = _build_conjunction_units(safe_tokens)
+    if not units_with_prio:
+        return ""
+
+    if not phrase:
+        units_with_prio = [
+            (_expand_definite_proclitics(variants[0]), prio)
+            if len(variants) == 1
+            else (variants, prio)
+            for variants, prio in units_with_prio
+        ]
+
+    if len(units_with_prio) == 1:
+        variants = units_with_prio[0][0]
+        expr = (
+            f'"{variants[0]}"'
+            if len(variants) == 1
+            else "(" + " OR ".join(f'"{v}"' for v in variants) + ")"
+        )
+    elif phrase:
+        multi_indices = [
+            idx for idx, (variants, _) in enumerate(units_with_prio) if len(variants) > 1
+        ]
+        if len(multi_indices) > _MAX_PHRASE_WAW_BRANCHES:
+            # Keep the highest-priority conjunction positions bounded to 2^4 = 16 branches
+            ranked = sorted(multi_indices, key=lambda idx: (units_with_prio[idx][1], idx))
+            keep = set(ranked[:_MAX_PHRASE_WAW_BRANCHES])
+            unit_variants = [
+                variants if (idx in keep or len(variants) == 1) else (variants[0],)
+                for idx, (variants, _) in enumerate(units_with_prio)
+            ]
+        else:
+            unit_variants = [variants for variants, _ in units_with_prio]
+        branches = [
+            f'"{" ".join(combo)}"' for combo in itertools.product(*unit_variants)
+        ]
+        expr = branches[0] if len(branches) == 1 else " OR ".join(branches)
     else:
-        expr = " AND ".join(f'"{tok}"' for tok in safe_tokens)
+        parts = [
+            f'"{variants[0]}"'
+            if len(variants) == 1
+            else "(" + " OR ".join(f'"{v}"' for v in variants) + ")"
+            for variants, _ in units_with_prio
+        ]
+        expr = " AND ".join(parts)
     return f"{column} : ({expr})" if column else expr
 
 
+def _register_sqlite_norm_udf(db: Session) -> bool:
+    """Register `norm_ar` on the underlying SQLite connection so FTS rebuilds normalise raw columns."""
+    try:
+        raw_conn = db.connection().connection.dbapi_connection
+        if raw_conn is not None and hasattr(raw_conn, "create_function"):
+            raw_conn.create_function(
+                "norm_ar", 1, lambda s: normalise_arabic_persian(s or "")
+            )
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
+    has_udf = _register_sqlite_norm_udf(db)
+    sec_expr = "norm_ar(COALESCE(h.section_title, ''))" if has_udf else "COALESCE(h.section_title, '')"
     db.execute(text(f"DROP TABLE IF EXISTS {FTS_HADITHS_TABLE}"))
     db.execute(
         text(
@@ -114,7 +270,7 @@ def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
                 b.source_book_id,
                 COALESCE(h.isnad_normalised, ''),
                 COALESCE(h.matn_normalised, h.full_text_normalised, ''),
-                COALESCE(h.section_title, '')
+                {sec_expr}
             FROM hadiths h
             JOIN books b ON b.id = h.book_id
             WHERE COALESCE(h.review_status, '') != :rejected
@@ -395,6 +551,8 @@ def search_commentaries_fts(
 
 
 def _recreate_staged_reports_fts(db: Session) -> int:
+    has_udf = _register_sqlite_norm_udf(db)
+    isnad_expr = "norm_ar(COALESCE(r.isnad_raw, ''))" if has_udf else "COALESCE(r.isnad_raw, '')"
     db.execute(text(f"DROP TABLE IF EXISTS {FTS_STAGED_REPORTS_TABLE}"))
     db.execute(
         text(
@@ -420,7 +578,7 @@ def _recreate_staged_reports_fts(db: Session) -> int:
                 r.id,
                 r.source_book_id,
                 r.layer,
-                COALESCE(r.isnad_raw, ''),
+                {isnad_expr},
                 COALESCE(r.matn_norm, '')
             FROM staged_reports r
             WHERE r.matn_norm IS NOT NULL AND length(trim(r.matn_norm)) > 0

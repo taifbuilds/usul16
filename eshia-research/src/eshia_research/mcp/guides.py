@@ -14,7 +14,7 @@ _PROTOCOL_PATH = Path(__file__).resolve().parents[4] / "docs" / "audits" / "AUDI
 
 # Some clients cut instructions at about 2,000 characters.
 INSTRUCTIONS = """\
-Usul16: read-only research over 107 Shia hadith books (351,903 reports), their chains, 36,713 chain names and the classical rijal books, in Arabic with printed citations.
+Usul16: read-only research over 107 Shia hadith books (351,596 reports), their chains, 36,565 chain names and the classical rijal books, in Arabic with printed citations.
 
 Workflow: (1) query_topic_hadiths with several Arabic phrases plus chapter_cues; (2) search the counter-position too; (3) get_report_detail on every report you rely on; (4) compute_witness_ledger for numbers; (5) run_forensic_sweep, lookup_chain_name and get_narrator_dossier for chains and narrators; (6) search_reference_texts for what scholars wrote. If a tool answers `running`, repeat the identical call.
 

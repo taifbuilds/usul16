@@ -483,14 +483,16 @@ def compute_witness_ledger(
     witness_ids: list[str],
     *,
     mode: str = "most_probable",
+    proposition_queries: list[str] | None = None,
     db: Session | None = None,
 ) -> dict[str, Any]:
-    """Deterministically compute witness counts, distinct endpoints, shared lower links, and snippet hashes."""
+    """Deterministically compute witness counts, source/compiler dependencies, distinct endpoints, shared lower links, and proposition sub-span verification."""
     with readonly_session(db) as session:
         return _compute_witness_ledger(
             session,
             witness_ids=witness_ids,
             mode=mode,
+            proposition_queries=proposition_queries,
         )
 
 
@@ -506,7 +508,7 @@ def query_topic_hadiths(
     max_groups_returned: int = 120,
     db: Session | None = None,
 ) -> dict[str, Any]:
-    """Search all 107 split Shia hadith books (351,903 reports) for a belief or fiqh topic, group cross-compendium repeats under their earliest primary witness, surface late-only orphan reports with their cited sources, identify attributed Imams, score primary chains, and report full corpus coverage."""
+    """Search all 107 split Shia hadith books (351,596 reports) for a belief or fiqh topic, group cross-compendium repeats under their earliest primary witness, surface late-only orphan reports with their cited sources, identify attributed Imams, score primary chains, and report full corpus coverage."""
     with readonly_session(db) as session:
         return _query_topic_hadiths(
             session,

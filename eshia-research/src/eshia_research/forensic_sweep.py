@@ -40,6 +40,7 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from eshia_research.compiler_dependency import detect_compilers_in_chain
 from eshia_research.corpus import (
     BIHAR_DAR_IHYA_SOURCE_BOOK_ID,
     CANONICAL_FOUR_BOOK_SOURCE_IDS,
@@ -82,7 +83,12 @@ from eshia_research.models import (
     StagedChainNode,
     StagedReport,
 )
-from eshia_research.normalise import normalise_arabic_persian, strip_diacritics
+from eshia_research.normalise import (
+    expand_conjunction_variants,
+    fold_conjunction_spacing,
+    normalise_arabic_persian,
+    strip_diacritics,
+)
 from eshia_research.rijal.effective_resolution import (
     ADMIN_REVIEWER,
     apply_admin_decision,
@@ -458,18 +464,10 @@ _T2_VARIANT_CUE_RE = re.compile(
         r"(?:هكذا|نزلت|انزلت|انزلها|نقر[ءؤ]ها|في\s+قراء|اخطات|حرف|سقط|مصحف\s+علي|تبديل|تنزيلها)"
     )
 )
-_SPACED_WAW_ALLAH_RE = re.compile(normalise_arabic_persian(r"(?:^|\s)و\s+الله(?=\s|$)"))
-_SPACED_WAW_AL_RE = re.compile(normalise_arabic_persian(r"(?:^|\s)و\s+(?:ال|آل)([\u0600-\u06ff]*)"))
-
-
 def _normalise_spaced_conjunctions(text_norm: str) -> str:
-    """Normalise spaced Arabic conjunctions (`و الله` -> `والله`, `و ال...` -> `وال...`)
-    purely on search/filter text without altering verbatim stored Arabic."""
-    if not text_norm:
-        return ""
-    out = _SPACED_WAW_ALLAH_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + normalise_arabic_persian("والله"), text_norm)
-    out = _SPACED_WAW_AL_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + normalise_arabic_persian("وال") + m.group(1), out)
-    return out
+    """Normalise all spaced Arabic `و <word>` conjunctions (`و الله` -> `والله`,
+    `و ابنه` -> `وابنه`, `و لم` -> `ولم`, etc.) purely on search/filter text."""
+    return fold_conjunction_spacing(text_norm)
 
 
 _TAHRIF_OMISSION_VERB_RE = re.compile(
@@ -629,6 +627,8 @@ class SweepChain:
     inherits_upper_chain_from_uid: str | None = None
     chain_inheritance_rule: str | None = None
     inherited_upper_nodes: list[SweepNode] = field(default_factory=list)
+    via_extant_compilers: list[dict[str, Any]] = field(default_factory=list)
+    compiler_dep_vertices: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -655,6 +655,8 @@ class SweepReport:
     shingles2: frozenset[tuple[str, ...]] = field(default_factory=frozenset)
     inherits_matn_from_uid: str | None = None
     effective_matn_norm: str | None = None
+    is_compiler_derivative: bool = False
+    compiler_derivative_of_uids: list[str] = field(default_factory=list)
 
 
 def _stratum_bucket(death_ah: int | None) -> str:
@@ -1222,6 +1224,8 @@ def _compute_sensitivity_mode(
 
         if ch.family_id in coupled_family_ids:
             vset.add(f"doc_family:{ch.family_id}")
+        for dep_v in ch.compiler_dep_vertices:
+            vset.add(dep_v)
 
         for nd in non_masum_nodes:
             token_vertex: str | None = None
@@ -1318,7 +1322,7 @@ def _compute_sensitivity_mode(
         vertex_reports.items(),
         key=lambda kv: (-len(kv[1]), -len(vertex_chains[kv[0]]), kv[0]),
     ):
-        if len(rep_set) < 2 or vkey.startswith(("doc_family:", "fam1:", "fam2:")):
+        if len(rep_set) < 2 or vkey.startswith(("doc_family:", "fam1:", "fam2:", "compiler_dep:")):
             continue
         label = vkey
         if vkey.startswith("p:") or vkey.startswith("cand:"):
@@ -2297,6 +2301,15 @@ def run_forensic_sweep(
                     db, q, source_book_ids=four_book_filter, limit=100000
                 )
             else:
+                q_variants = expand_conjunction_variants(norm_q)
+                like_clauses = [
+                    clause
+                    for qv in q_variants
+                    for clause in (
+                        Hadith.matn_normalised.ilike(f"%{qv}%"),
+                        Hadith.full_text_normalised.ilike(f"%{qv}%"),
+                    )
+                ]
                 hids = list(
                     db.scalars(
                         select(Hadith.id)
@@ -2304,10 +2317,7 @@ def run_forensic_sweep(
                         .where(
                             Book.source_book_id.in_(four_book_filter),
                             Hadith.review_status != _REJECTED_HADITH_STATUS,
-                            or_(
-                                Hadith.matn_normalised.ilike(f"%{norm_q}%"),
-                                Hadith.full_text_normalised.ilike(f"%{norm_q}%"),
-                            ),
+                            or_(*like_clauses),
                         )
                     )
                 )
@@ -2321,11 +2331,12 @@ def run_forensic_sweep(
                     db, q, source_book_ids=stage2_filter, limit=100000
                 )
             else:
+                q_variants = expand_conjunction_variants(norm_q)
                 sids = list(
                     db.scalars(
                         select(StagedReport.id).where(
                             StagedReport.source_book_id.in_(stage2_filter),
-                            StagedReport.matn_norm.ilike(f"%{norm_q}%"),
+                            or_(*(StagedReport.matn_norm.ilike(f"%{qv}%") for qv in q_variants)),
                         )
                     )
                 )
@@ -2921,11 +2932,35 @@ def run_forensic_sweep(
             )
 
         st_pids: set[int] = set()
+        st_backref_prev_ids: set[int] = set()
+        loaded_st_by_id = {sr.id: sr for sr in loaded_staged}
         for sr in loaded_staged:
             for sc in sr.chains:
+                if sc.opening_type == "back_reference":
+                    for back in (1, 2):
+                        if sr.id - back > 0:
+                            st_backref_prev_ids.add(sr.id - back)
                 for sn in sc.nodes:
                     if sn.resolved_person_id:
                         st_pids.add(sn.resolved_person_id)
+
+        prev_staged_by_id: dict[int, StagedReport] = {}
+        if st_backref_prev_ids:
+            missing_st_prev = [pid for pid in sorted(st_backref_prev_ids) if pid not in loaded_st_by_id]
+            for i in range(0, len(missing_st_prev), 500):
+                for psr in db.scalars(
+                    select(StagedReport)
+                    .options(selectinload(StagedReport.chains).selectinload(StagedChain.nodes))
+                    .where(StagedReport.id.in_(missing_st_prev[i : i + 500]))
+                ):
+                    prev_staged_by_id[psr.id] = psr
+                    for psc in psr.chains:
+                        for psn in psc.nodes:
+                            if psn.resolved_person_id:
+                                st_pids.add(psn.resolved_person_id)
+            for pid in st_backref_prev_ids:
+                if pid in loaded_st_by_id:
+                    prev_staged_by_id[pid] = loaded_st_by_id[pid]
         st_person_kind: dict[int, str] = {}
         st_pid_list = list(st_pids)
         for i in range(0, len(st_pid_list), 500):
@@ -2999,6 +3034,68 @@ def run_forensic_sweep(
                             resolution_rule=sn.resolution_rule,
                         )
                     )
+                inh_st_uid: str | None = None
+                inh_st_rule: str | None = None
+                inh_st_nodes: list[SweepNode] = []
+                if sc.opening_type == "back_reference" and s_nodes:
+                    first_named_norm = next(
+                        (nd.surface_norm for nd in s_nodes if not nd.is_gap and not nd.is_masum),
+                        "",
+                    )
+                    for back in (1, 2):
+                        psr = prev_staged_by_id.get(sr.id - back)
+                        if (
+                            psr is None
+                            or psr.source_book_id != sr.source_book_id
+                            or psr.volume != sr.volume
+                            or not psr.chains
+                        ):
+                            continue
+                        psc0 = sorted(psr.chains, key=lambda x: x.chain_index)[0]
+                        if psc0.opening_type == "back_reference" or not psc0.nodes:
+                            continue
+                        p_sorted = sorted(psc0.nodes, key=lambda x: x.position)
+                        graft_idx = -1
+                        for idx_p, psn in enumerate(p_sorted):
+                            if first_named_norm and psn.surface_norm == first_named_norm and idx_p > 0:
+                                graft_idx = idx_p
+                                break
+                        upper_slice = p_sorted[:graft_idx] if graft_idx > 0 else p_sorted[:1]
+                        inh_st_uid = f"staged:{psr.source_book_id}:{psr.volume}:{psr.start_page}:{psr.id}"
+                        inh_st_rule = "back_reference_upper_chain"
+                        for psn in upper_slice:
+                            proot = (
+                                min(all_clusters.get(psn.resolved_person_id, {psn.resolved_person_id}))
+                                if psn.resolved_person_id is not None
+                                else None
+                            )
+                            if proot is not None:
+                                referenced_person_roots.add(proot)
+                            p_masum = (
+                                psn.resolution_rule in ("explicit_masum", "masum_kunya_endpoint")
+                                or (
+                                    psn.resolved_person_id is not None
+                                    and st_person_kind.get(psn.resolved_person_id) == "masum"
+                                )
+                            )
+                            inh_st_nodes.append(
+                                SweepNode(
+                                    position=psn.position,
+                                    surface_form=psn.surface_form,
+                                    surface_norm=psn.surface_norm,
+                                    node_type="imam" if p_masum else ("gap" if psn.is_gap else "named_narrator"),
+                                    is_gap=psn.is_gap,
+                                    gap_kind=psn.gap_kind,
+                                    resolved_person_id=psn.resolved_person_id,
+                                    cluster_root_id=proot,
+                                    resolution_status=psn.resolution_status,
+                                    is_masum=p_masum,
+                                    resolution_rule=psn.resolution_rule,
+                                    is_inherited_upper=True,
+                                )
+                            )
+                        break
+
                 rep.chains.append(
                     SweepChain(
                         chain_uid=f"{ruid}:c{sc.chain_index}",
@@ -3011,6 +3108,9 @@ def run_forensic_sweep(
                         has_explicit_gap=sc.has_explicit_gap,
                         gap_markers=list(sc.gap_markers_json or []),
                         nodes=s_nodes,
+                        inherits_upper_chain_from_uid=inh_st_uid,
+                        chain_inheritance_rule=inh_st_rule,
+                        inherited_upper_nodes=inh_st_nodes,
                     )
                 )
             reports.append(rep)
@@ -3040,10 +3140,48 @@ def run_forensic_sweep(
             persons_by_id[p.id] = p
     person_labels = {pid: p.canonical_name_ar for pid, p in persons_by_id.items()}
 
-    # --- 3. Two-tier matn clustering & documentary-dependence detection ---
+    # --- 3. Two-tier matn clustering & documentary/compiler-dependence detection ---
     families, paraphrase_clusters = _cluster_matns(reports)
     coupled_family_ids = {f["family_id"] for f in families if f["high_textual_coupling"]}
     all_chains = [ch for rep in reports for ch in rep.chains]
+
+    # Link later books whose chains explicitly transmit through the compiler of an
+    # earlier surviving witness in the same narrative family (e.g. al-Tusi 15084 via
+    # Muhammad b. Ya'qub al-Kulayni -> 11005 al-Kafi) so derivative copies never inflate
+    # independent witness or vertex-disjoint path counts in ANY mode.
+    reports_by_fam: dict[int, list[SweepReport]] = defaultdict(list)
+    for rep in reports:
+        if rep.family_id >= 0:
+            reports_by_fam[rep.family_id].append(rep)
+    for rep in reports:
+        fam_peers = reports_by_fam.get(rep.family_id, []) if rep.family_id >= 0 else []
+        for ch in rep.chains:
+            scan_dicts = [
+                {
+                    "position": nd.position,
+                    "surface_form": nd.surface_form,
+                    "surface_norm": nd.surface_norm,
+                    "cluster_root_id": nd.cluster_root_id or nd.prior_inferred_person_id,
+                }
+                for nd in [*ch.inherited_upper_nodes, *ch.nodes]
+                if not nd.is_masum
+            ]
+            ch.via_extant_compilers = detect_compilers_in_chain(
+                ch.source_book_id, scan_dicts
+            )
+            for comp in ch.via_extant_compilers:
+                comp_books = set(comp["compiled_book_ids"])
+                for up_rep in fam_peers:
+                    if up_rep.report_uid != rep.report_uid and up_rep.source_book_id in comp_books:
+                        rep.is_compiler_derivative = True
+                        if up_rep.report_uid not in rep.compiler_derivative_of_uids:
+                            rep.compiler_derivative_of_uids.append(up_rep.report_uid)
+                        dep_v = f"compiler_dep:{up_rep.report_uid}"
+                        if dep_v not in ch.compiler_dep_vertices:
+                            ch.compiler_dep_vertices.append(dep_v)
+                        for up_ch in up_rep.chains:
+                            if dep_v not in up_ch.compiler_dep_vertices:
+                                up_ch.compiler_dep_vertices.append(dep_v)
 
     # --- 4. Split gap taxonomy ---
     textual_irsal_chains: set[str] = set()
@@ -3217,6 +3355,12 @@ def run_forensic_sweep(
         "include_supplemental_layers": include_supplemental_layers,
         "summary": {
             "total_reports": len(reports),
+            "independent_primary_reports": sum(
+                1 for r in reports if not r.is_compiler_derivative
+            ),
+            "compiler_dependent_reports": sum(
+                1 for r in reports if r.is_compiler_derivative
+            ),
             "four_books_reports": sum(1 for r in reports if r.origin == "four_books"),
             "stage2_reports": sum(1 for r in reports if r.origin == "stage2"),
             "off_topic_filtered_out": precision_filtered_out,

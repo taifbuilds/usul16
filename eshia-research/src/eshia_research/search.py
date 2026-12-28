@@ -34,7 +34,10 @@ from eshia_research.models import (
     Page,
     Topic,
 )
-from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.normalise import (
+    expand_conjunction_variants,
+    normalise_arabic_persian,
+)
 from eshia_research.translation.publication import (
     PUBLIC_TRANSLATION_VERSIONS,
     is_public_english_translation,
@@ -120,10 +123,16 @@ def _make_snippet(text: str, query: str, *, case_sensitive: bool = True) -> str:
     source = text if case_sensitive else text.casefold()
     needle = query if case_sensitive else query.casefold()
     idx = source.find(needle)
+    if idx == -1 and _ARABIC_RE.search(query):
+        for alt in expand_conjunction_variants(normalise_arabic_persian(query)):
+            idx = source.find(alt)
+            if idx != -1:
+                needle = alt
+                break
     if idx == -1:
         return text[: SNIPPET_RADIUS * 2].strip()
     start = max(0, idx - SNIPPET_RADIUS)
-    end = min(len(text), idx + len(query) + SNIPPET_RADIUS)
+    end = min(len(text), idx + len(needle) + SNIPPET_RADIUS)
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(text) else ""
     return f"{prefix}{text[start:end].strip()}{suffix}"
@@ -171,16 +180,20 @@ def _arabic_rows(
     exclude_source_book_ids: set[str] | None = None,
 ):
     use_fts = fts_table_exists(db, FTS_PAGES_TABLE)
+    q_variants = expand_conjunction_variants(normalised_query)
     like = f"%{normalised_query}%"
     excluded = set(exclude_source_book_ids or ())
 
     def matching(query):
-        return query.filter(
-            or_(
-                Page.text_normalised.ilike(like),
-                Book.title_normalised.ilike(like),
+        clauses = [
+            clause
+            for qv in q_variants
+            for clause in (
+                Page.text_normalised.ilike(f"%{qv}%"),
+                Book.title_normalised.ilike(f"%{qv}%"),
             )
-        )
+        ]
+        return query.filter(or_(*clauses))
 
     base = (
         db.query(Page, Book)

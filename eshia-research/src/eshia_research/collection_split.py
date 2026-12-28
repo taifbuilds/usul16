@@ -52,13 +52,31 @@ _VERSE = re.compile(rf"^\W*{_any('قوله تعالى')}\W*$")  # a tafsir moves
 _BACK_MATTER = re.compile(rf"^\W*{_any('فهرس|فهرست|الفهرس|الفهرست|الفهارس|المصادر|مصادر|فهارس')}.{{0,60}}$")
 _NOT_HEADING = rf"(?!\s*\W?\s*{_any('باب|أبواب|فصل')})"
 _OPENING = _any(
-    "حدثنا|حدثني|أخبرنا|أخبرني|أنبأنا|روي|روى|روينا|رووا|عن|عنه|بإسناده|بالإسناد|بهذا الإسناد|بحذف الإسناد|بإسناد|بإسنادي|بهذا|به|ما روي|ما رواه|"
+    "حدثنا|حدثني|حدثونا|أخبرنا|أخبرني|أنبأنا|أنبأني|روي|روى|روينا|رووا|عن|عنه|بإسناده|بالإسناد|بهذا الإسناد|بحذف الإسناد|بإسناد|بإسنادي|بهذا عن|به عن|ما روي|ما رواه|"
+    "فحدثنا|فحدثني|فأخبرنا|فأخبرني|فأنبأنا|فروى|فروي|وقد روى|وقد روي|نا|"
     "قال رسول الله|قال النبي|قال أمير المؤمنين|قال أبو عبد الله|قال أبو جعفر|قال الصادق|قال الباقر|قال الرضا|"
     "قال العالم|قال علي|قال الحسن|قال الحسين|قال الإمام|سئل|من خطبة|من كلام|من كتاب|من وصية"
 )
+# Dialogue, vocative, embedded past-perfect citations (`وقد أخبرنا/أخبرني`),
+# imperative `أخبرنا/أخبرني` ("inform us!"), and quoted al-Kulayni tail notes
+# that appear mid-hadith and must NEVER split an unnumbered report in half.
+_EMBEDDED_OR_DIALOGUE_GUARD = (
+    rf"(?!\s*(?:"
+    rf"(?:{_word('و')}\s*)?{_word('قد')}\s+{_any('أخبرنا|أخبرني|حدثنا|حدثني|وردت')}|"
+    rf"{_word('فقد')}\s+{_word('وردت')}|"
+    rf"{_word('قال')}\s+(?:{_any('الكليني|أبو جعفر الكليني|محمد بن يعقوب الكليني')})\s*(?:{_word('رحمه')}\s+{_word('الله')}\s*)?(?:{_word('و')}\s*)?{_any('حدثني|حدثنا|روى')}|"
+    rf"{_any('يا|فقال|فقالت|فقلت|قلت|قلنا|ثم|فيا|ألا ترى|ما جئت|وهذا من|عليه وآله|عليه و آله|صلى الله|أما رواة')}\b"
+    rf"))"
+    rf"(?!.{{0,55}}?(?:{_any('قلت|فقال|فقالت|نقول|سل')})\s*(?:{_any('له|لها|لهم')}\s*)?[:،!]?\s*{_any('أخبرنا|أخبرني')})"
+)
+_NARRATOR_CHAIN_CUE = _any("بن|ابن|أبي|أبو|أبا|عبد|حدثنا|حدثني|حدثونا|أخبرنا|أخبرني|روى|روي|عنه|جماعة|عدة|بعض")
 # Names handing the report on: «محمد بن الحسن عن أحمد عن أبيه».
-_CHAIN = rf"(?=.{{0,90}}?\s{_any('حدثنا|حدثني|أخبرنا|أخبرني')}|.{{3,70}}?\s{_word('عن')}\s.{{3,70}}?\s{_word('عن')}\s)"
-_REPORT = rf"(?:{_word('و')}\s*)?(?:{_OPENING}|{_CHAIN})"
+_CHAIN = (
+    rf"{_EMBEDDED_OR_DIALOGUE_GUARD}"
+    rf"(?=.{{0,90}}?\s{_any('حدثنا|حدثني|حدثونا|أخبرنا|أخبرني|أنبأنا')}"
+    rf"|(?=.{{0,140}}?\b{_NARRATOR_CHAIN_CUE}\b).{{3,70}}?\s{_word('عن')}\s.{{3,70}}?\s{_word('عن')}\s)"
+)
+_REPORT = rf"{_EMBEDDED_OR_DIALOGUE_GUARD}(?:{_word('و')}\s*)?(?:{_OPENING}|{_CHAIN})"
 _SAYING = rf"{_word('و')}(?:{_any('قال|سئل|قيل|سأله|سألته|كتب|روي|كان|عزى|دخل|أوصى')})"
 # How each edition prints the number; group 1 is the one that is followed.
 MARKERS = {
@@ -85,7 +103,22 @@ _REPORT_START = re.compile(rf"^\W*{_REPORT}")
 _COMPILER = re.compile(rf"^\W*{_any('أقول|ورواه|ورواها|ورواهما|وتقدم|ويأتي|قال مصنف هذا الكتاب|قال محمد بن علي مؤلف هذا الكتاب')}|^\W*{_any('بيان')}\W*$")
 _PERSIAN = re.compile(r"(?:[پچژگ][^پچژگ]{0,80}){3}")  # a translation or a modern note
 _BLANK_PAGE = re.compile(r"این\s+صفحه|به\s+صفحه|هذه\s+الصفحة\s+فارغة")
-_UNFINISHED = re.compile(rf"\s{_any('قال|عن|أن|بن|يقول')}\W*$")  # the report goes on in the next paragraph
+_UNFINISHED = re.compile(
+    rf"\s{_any('قال|قالت|فقال|فقال له|عن|أن|بن|ابن|أبي|أبو|عبد|يقول|صلى الله')}\W*$"
+)  # the report goes on in the next paragraph
+_EMBEDDED_PAST_CITATION = re.compile(
+    rf"^\W*(?:{_word('و')}\s*)?{_word('قد')}\s+{_any('أخبرنا|أخبرني|حدثنا|حدثني')}\b"
+)
+_EMBEDDED_FOLLOWUP = re.compile(
+    rf"^\W*{_word('و')}\s*{_any('أخبرني|أخبرنا|حدثني|حدثنا')}\s+.{{2,55}}?\s{_any('أنه سأل|أنها سألت|عن مثل ذلك')}"
+)
+_ISNAD_STUB_SIGNAL = re.compile(
+    rf"\b{_any('حدثنا|حدثني|حدثونا|أخبرنا|أخبرني|أنبأنا|روى|روي|عن|في رواية')}\b"
+)
+_EXPLICIT_NEW_REPORT_RESET = re.compile(
+    rf"^\W*(?:{_any('وروى|و روى|وأخبرنا|و أخبرنا|وأخبرني|و أخبرني|وحدثنا|و حدثنا|وحدثني|و حدثني|فروى|فأخبرنا|فأخبرني|فحدثنا|فحدثني|وقد روى|و قد روى|فرات قال')}\b|\[\s*\(?\s*\d+|\d+\s*[-.)])"
+)
+_TERMINAL_PUNCT_RE = re.compile(r"[.؟!»*]\W*$")
 _NEXT_NUMBER = re.compile(r"\n\W*\d+\s*[]/-]\W*$")  # «475-» or «[12]» on its own line above «12- أخبرنا»
 _MAX_STEP = 20  # numbers a count may pass over; where chapters restart it,
 _MAX_STEP_IN_CHAPTER = 5  # a long jump is more likely a stray number
@@ -178,13 +211,45 @@ def split_volume(pages: Iterable[tuple[int, list[str]]], rule: Rule) -> list[Pie
     text = "\n".join(paragraphs)
     starts: dict[int, int | None] = {}
     if rule.opening:
+        from eshia_research.stage2_extract import _split_isnad_and_matn
+
         opening = re.compile(rf"^\W*{rule.opening}")
-        before = ["", *paragraphs]
-        starts = {
-            at: None
-            for at, p, last in zip(offsets, paragraphs, before, strict=False)
-            if opening.match(p) and not _UNFINISHED.search(last)
-        }
+        last_start_idx: int | None = None
+        in_embedded_citation = False
+        for idx, (at, p) in enumerate(zip(offsets, paragraphs, strict=True)):
+            last = paragraphs[idx - 1] if idx > 0 else ""
+            if _HEADING.match(p):
+                last_start_idx = None
+                in_embedded_citation = False
+                continue
+            if _EMBEDDED_PAST_CITATION.match(p):
+                in_embedded_citation = True
+                continue
+            if in_embedded_citation and _EMBEDDED_FOLLOWUP.match(p):
+                continue
+            if not opening.match(p) or _UNFINISHED.search(last):
+                in_embedded_citation = False
+                continue
+            # Preserve cross-page isnads broken across a page turn before any matn begins
+            if (
+                rule.marker is None
+                and not rule.sentences
+                and idx > 0
+                and page_of[idx] > page_of[idx - 1]
+                and last_start_idx is not None
+                and not _EXPLICIT_NEW_REPORT_RESET.match(p)
+            ):
+                prev_chunk = "\n".join(paragraphs[last_start_idx:idx]).strip()
+                if (
+                    0 < len(prev_chunk) < 520
+                    and not _TERMINAL_PUNCT_RE.search(prev_chunk)
+                    and _ISNAD_STUB_SIGNAL.search(prev_chunk)
+                    and _split_isnad_and_matn(prev_chunk)[0] is None
+                ):
+                    continue
+            starts[at] = None
+            last_start_idx = idx
+            in_embedded_citation = False
     cuts: set[int] = {at for at, p in zip(offsets, paragraphs, strict=True) if _VERSE.match(p)}
     if rule.prose:
         length = _PASSAGE

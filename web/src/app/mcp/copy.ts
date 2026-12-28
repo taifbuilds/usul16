@@ -158,7 +158,7 @@ const en: Copy = {
       ],
     },
   ],
-  corpusLead: "351,903 reports, split and searchable one by one, from 107 books.",
+  corpusLead: "351,596 reports, split and searchable one by one, from 107 books.",
   shelf: [
     { count: 4, label: "The Four Books", detail: "al-Kāfī, al-Faqīh, Tahdhīb al-Aḥkām and al-Istibṣār" },
     { count: 45, label: "Early primary works", detail: "Books that carry their own chains, such as Baṣāʾir al-Darajāt, al-Maḥāsin and the works of al-Ṣadūq" },
@@ -171,7 +171,7 @@ const en: Copy = {
       body: "When a later compendium quotes an earlier book, the quotation is grouped under its earliest source. A report repeated in ten collections still counts once.",
     },
     {
-      title: "36,713 names from the chains",
+      title: "36,565 names from the chains",
       body: "Each name as it is written in a chain, with the narrator it was matched to, or the candidates where the name is shared.",
     },
     {
@@ -348,7 +348,7 @@ const ar: Copy = {
       ],
     },
   ],
-  corpusLead: "٣٥١٬٩٠٣ روايات مفصولة، يمكن البحث في كل واحدة منها، من ١٠٧ كتب.",
+  corpusLead: "٣٥١٬٥٩٦ رواية مفصولة، يمكن البحث في كل واحدة منها، من ١٠٧ كتب.",
   shelf: [
     { count: 4, label: "الكتب الأربعة", detail: "الكافي، ومن لا يحضره الفقيه، وتهذيب الأحكام، والاستبصار" },
     { count: 45, label: "المصادر الأولى", detail: "كتب تروي بأسانيدها، مثل بصائر الدرجات والمحاسن ومؤلَّفات الشيخ الصدوق" },
@@ -361,7 +361,7 @@ const ar: Copy = {
       body: "إذا نقل كتاب متأخر عن كتاب متقدم أُدرج النقل تحت أقدم مصادره. فالرواية المكرَّرة في عشرة مجاميع تُعدُّ مرة واحدة.",
     },
     {
-      title: "٣٦٬٧١٣ اسمًا من الأسانيد",
+      title: "٣٦٬٥٦٥ اسمًا من الأسانيد",
       body: "كل اسم كما ورد في السند، مع الراوي الذي عُيِّن له، أو المحتملين إن كان الاسم مشتركًا.",
     },
     {

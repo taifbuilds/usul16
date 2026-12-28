@@ -5,6 +5,7 @@ Normalisation is intentionally lossy and is only used to build a search-friendly
 alongside it (e.g. Page.text_raw vs Page.text_normalised).
 """
 
+import itertools
 import re
 import unicodedata
 
@@ -25,6 +26,9 @@ _YEH_VARIANTS_RE = re.compile("[يىۍێ]")  # Arabic yeh + lookalikes -> Persia
 _ALIF_VARIANTS_RE = re.compile("[أإآٱ]")  # hamza/madda alif variants -> bare alif (ا)
 _WHITESPACE_RE = re.compile(r"\s+")
 _ZWNJ_RE = re.compile("[‌‍‎‏]")  # zero-width joiners/marks
+# Spaced Arabic prefix conjunction `و <word>` (e.g. `وَ ابْنُهُ` -> `و ابنه` vs `وابنه`).
+# Requires >=2 Arabic letters after `و` so single-letter spellings (`م ح م د`) stay intact.
+_SPACED_WAW_CONJ_RE = re.compile(r"(?:(?<=^)|(?<=\s))و\s+(?=(?!و(?:\s|$))[\u0600-\u06ff]{2,})")
 
 
 def strip_diacritics(text: str) -> str:
@@ -65,3 +69,52 @@ def normalise_arabic_persian(text: str) -> str:
     text = normalise_alif(text)
     text = normalise_whitespace(text)
     return text
+
+
+def fold_conjunction_spacing(text: str) -> str:
+    """Fold spaced Arabic conjunction `و <word>` into attached `و<word>`.
+
+    Different Arabic editions print `وَ ابْنُهُ`, `وَ اللَّهِ`, `وَ لَمْ` with a space
+    after `و`, while standard keyboard input and other editions print `وابنه`,
+    `والله`, `ولم`. Folding after `normalise_arabic_persian` makes phrase and
+    regex comparisons invariant to conjunction spacing without altering stored
+    verbatim text.
+    """
+    if not text:
+        return ""
+    return _SPACED_WAW_CONJ_RE.sub("و", text)
+
+
+def expand_conjunction_variants(norm_query: str, *, max_branches: int = 8) -> list[str]:
+    """Return attached/spaced `و` variants of an already-normalised Arabic query.
+
+    Used by SQL `LIKE`/`ILIKE` fallbacks and snippet locators so non-FTS paths
+    behave identically to FTS5 conjunction-invariant matching.
+    """
+    if not norm_query:
+        return []
+    folded = fold_conjunction_spacing(norm_query)
+    words = folded.split()
+    if not words:
+        return []
+    waw_positions = [
+        idx
+        for idx, w in enumerate(words)
+        if len(w) >= 3 and w.startswith("و") and re.match(r"^[\u0600-\u06ff]+$", w)
+    ]
+    if not waw_positions:
+        return list(dict.fromkeys([norm_query, folded]))
+    cap = 3 if max_branches >= 8 else 2
+    keep = set(waw_positions[:cap])
+    slots = [
+        (w, f"و {w[1:]}") if idx in keep else (w,)
+        for idx, w in enumerate(words)
+    ]
+    out: list[str] = [norm_query]
+    for combo in itertools.product(*slots):
+        s = " ".join(combo)
+        if s not in out:
+            out.append(s)
+        if len(out) >= max_branches:
+            break
+    return out

@@ -58,7 +58,11 @@ from eshia_research.models import (
     RijalStatement,
     Topic,
 )
-from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.normalise import (
+    expand_conjunction_variants,
+    fold_conjunction_spacing,
+    normalise_arabic_persian,
+)
 from eshia_research.rijal.effective_resolution import (
     ADMIN_REVIEWER,
     apply_admin_decision,
@@ -255,8 +259,9 @@ def _extract_verbatim_window(
             best_idx = idx
             break
     if best_idx == -1:
-        # Approximate position via normalised text ratio
+        # Approximate position via normalised text ratio (including conjunction spacing variants)
         norm_full = normalise_arabic_persian(text_raw)
+        folded_full = fold_conjunction_spacing(norm_full)
         for term in query_terms:
             nt = normalise_arabic_persian(term)
             if not nt:
@@ -264,6 +269,11 @@ def _extract_verbatim_window(
             nidx = norm_full.find(nt)
             if nidx != -1 and len(norm_full) > 0:
                 best_idx = int((nidx / len(norm_full)) * len(text_raw))
+                break
+            ft = fold_conjunction_spacing(nt)
+            fidx = folded_full.find(ft)
+            if fidx != -1 and len(folded_full) > 0:
+                best_idx = int((fidx / len(folded_full)) * len(text_raw))
                 break
         if best_idx == -1:
             # Try individual words from first query term
@@ -595,6 +605,7 @@ def search_reference_texts(
         retrieval_mode = "pages_fts5_phrase" if phrase else "pages_fts5"
     else:
         norm_q = normalise_arabic_persian(q)
+        q_variants = expand_conjunction_variants(norm_q)
         page_ids = [
             int(pid)
             for (pid,) in db.execute(
@@ -602,7 +613,7 @@ def search_reference_texts(
                 .join(Book, Book.id == Page.book_id)
                 .where(
                     Book.source_book_id.in_(target_sids),
-                    Page.text_normalised.ilike(f"%{norm_q}%"),
+                    or_(*(Page.text_normalised.ilike(f"%{qv}%") for qv in q_variants)),
                 )
                 .order_by(Book.id, Page.volume_number, Page.page_number)
                 .limit(limit)
@@ -1914,16 +1925,22 @@ def _find_hadiths_for_cluster(
                                 break
                 else:
                     mode_parts.append("arabic_hadith_match")
+                    q_variants = expand_conjunction_variants(norm_q)
+                    like_clauses = [
+                        clause
+                        for qv in q_variants
+                        for clause in (
+                            Hadith.matn_normalised.ilike(f"%{qv}%"),
+                            Hadith.full_text_normalised.ilike(f"%{qv}%"),
+                        )
+                    ]
                     stmt = (
                         select(Hadith)
                         .join(Book, Book.id == Hadith.book_id)
                         .options(base_opts)
                         .where(
                             Hadith.review_status != _REJECTED_HADITH_STATUS,
-                            or_(
-                                Hadith.matn_normalised.ilike(f"%{norm_q}%"),
-                                Hadith.full_text_normalised.ilike(f"%{norm_q}%"),
-                            ),
+                            or_(*like_clauses),
                         )
                     )
                     if effective_source_ids:

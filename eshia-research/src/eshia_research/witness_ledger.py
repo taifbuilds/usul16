@@ -18,7 +18,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from eshia_research.compiler_dependency import (
+    detect_compilers_in_chain,
+    segment_matn_spans,
+    texts_share_report_matn,
+    verify_proposition_in_witness,
+)
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
+from eshia_research.fts import search_hadiths_fts, search_staged_reports_fts
 from eshia_research.forensic_sweep import (
     _load_compiler_priors,
     _load_teacher_student_priors,
@@ -39,6 +46,7 @@ from eshia_research.models import (
     StagedReport,
 )
 from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.report_groups import ReportItem, _lookups, load_report_items
 from eshia_research.rijal.effective_resolution import (
     ADMIN_REVIEWER,
     apply_admin_decision,
@@ -95,6 +103,7 @@ def compute_witness_ledger(
     *,
     witness_ids: list[str],
     mode: str = "most_probable",
+    proposition_queries: list[str] | None = None,
     resolver_version: str = PERSON_RESOLVER_VERSION,
 ) -> dict[str, Any]:
     """Compute a deterministic witness ledger for any verified list of witness UIDs.
@@ -110,12 +119,21 @@ def compute_witness_ledger(
         `"most_probable"` (applies reversible compiler/teacher-student priors on
         ambiguous homonyms without altering stored DB data) or `"conservative"`
         (strict DB-resolved person IDs only).
+    proposition_queries:
+        Optional Arabic word(s) or phrase(s) stating the specific proposition
+        under audit. When supplied, verifies which structural span of each
+        witness (`main_matn`, `embedded_sub_narration`, `appended_tail_note`,
+        or `unmatched`) contains the proposition and counts verified independent
+        witnesses separately.
     """
     if mode not in ("most_probable", "conservative"):
         return {
             "status": "error",
             "error": f"Invalid mode {mode!r}. Use 'most_probable' or 'conservative'.",
         }
+    clean_prop_queries = [
+        str(q).strip() for q in (proposition_queries or []) if q and str(q).strip()
+    ]
 
     # Deduplicate preserving caller order
     ordered_uids: list[str] = []
@@ -127,21 +145,39 @@ def compute_witness_ledger(
             ordered_uids.append(u)
 
     if not ordered_uids:
-        return {
+        empty_out: dict[str, Any] = {
             "status": "ok",
             "mode": mode,
             "total_witnesses": 0,
+            "independent_witness_count": 0,
+            "derivative_or_duplicate_witness_count": 0,
+            "independent_book_count": 0,
             "four_books_count": 0,
             "stage2_count": 0,
             "per_book_counts": {},
             "not_found_uids": [],
             "distinct_endpoint_count": 0,
             "distinct_endpoints": [],
+            "independent_endpoint_count": 0,
+            "independent_endpoints": [],
+            "source_dependencies": [],
             "shared_lower_link_count": 0,
             "shared_lower_links": [],
             "narrator_profiles": [],
             "witnesses": [],
         }
+        if clean_prop_queries:
+            empty_out["proposition_verification"] = {
+                "proposition_queries": clean_prop_queries,
+                "verified_matching_witness_count": 0,
+                "verified_independent_witness_count": 0,
+                "verified_independent_endpoint_count": 0,
+                "by_governing_span": {},
+                "unmatched_witness_uids": [],
+                "embedded_narration_witness_uids": [],
+                "tail_note_only_witness_uids": [],
+            }
+        return empty_out
 
     fb_requested: list[str] = []
     st_requested: dict[str, int] = {}
@@ -250,10 +286,12 @@ def compute_witness_ledger(
                         referenced_pids.add(root)
                         referenced_pids.add(dec.selected_person_id)
 
-    # 2. Fetch Stage 2 reports
+    # 2. Fetch Stage 2 reports (plus preceding 1-2 reports for `back_reference` openings)
     st_by_id: dict[int, StagedReport] = {}
     st_chains_by_rid: dict[int, list[StagedChain]] = defaultdict(list)
     st_books_by_sbid: dict[str, Book] = {}
+    prev_st_by_id: dict[int, StagedReport] = {}
+    prev_st_chains_by_rid: dict[int, list[StagedChain]] = defaultdict(list)
     if st_requested:
         sr_ids = sorted(set(st_requested.values()))
         for sr in db.scalars(select(StagedReport).where(StagedReport.id.in_(sr_ids))):
@@ -262,6 +300,7 @@ def compute_witness_ledger(
             sbids = sorted({sr.source_book_id for sr in st_by_id.values()})
             for b in db.scalars(select(Book).where(Book.source_book_id.in_(sbids))):
                 st_books_by_sbid[b.source_book_id] = b
+            backref_prev_ids: set[int] = set()
             for sc in db.scalars(
                 select(StagedChain)
                 .options(selectinload(StagedChain.nodes))
@@ -269,6 +308,10 @@ def compute_witness_ledger(
                 .order_by(StagedChain.staged_report_id, StagedChain.chain_index)
             ):
                 st_chains_by_rid[sc.staged_report_id].append(sc)
+                if sc.opening_type == "back_reference":
+                    for back in (1, 2):
+                        if sc.staged_report_id - back > 0:
+                            backref_prev_ids.add(sc.staged_report_id - back)
                 for sn in sc.nodes:
                     if sn.resolved_person_id is not None:
                         root = min(
@@ -281,6 +324,26 @@ def compute_witness_ledger(
                     for cp in sn.candidate_person_ids_json or []:
                         root = min(all_clusters.get(int(cp), {int(cp)}))
                         referenced_pids.add(root)
+            if backref_prev_ids:
+                missing_prev_st = [pid for pid in sorted(backref_prev_ids) if pid not in st_by_id]
+                for psr in db.scalars(select(StagedReport).where(StagedReport.id.in_(missing_prev_st))):
+                    prev_st_by_id[psr.id] = psr
+                for pid in backref_prev_ids:
+                    if pid in st_by_id:
+                        prev_st_by_id[pid] = st_by_id[pid]
+                if prev_st_by_id:
+                    for psc in db.scalars(
+                        select(StagedChain)
+                        .options(selectinload(StagedChain.nodes))
+                        .where(StagedChain.staged_report_id.in_(list(prev_st_by_id.keys())))
+                        .order_by(StagedChain.staged_report_id, StagedChain.chain_index)
+                    ):
+                        prev_st_chains_by_rid[psc.staged_report_id].append(psc)
+                        for psn in psc.nodes:
+                            if psn.resolved_person_id is not None:
+                                root = min(all_clusters.get(psn.resolved_person_id, {psn.resolved_person_id}))
+                                referenced_pids.add(root)
+                                referenced_pids.add(psn.resolved_person_id)
 
     # Pre-include compiler/ts prior target person IDs so names resolve cleanly
     for pid, _ in compiler_priors.values():
@@ -446,6 +509,7 @@ def compute_witness_ledger(
 
     # 3. Assemble per-witness deterministic records
     witness_records: list[dict[str, Any]] = []
+    witness_internals: list[dict[str, Any]] = []
     not_found_uids: list[str] = []
     per_book: dict[str, dict[str, Any]] = {}
     four_books_count = 0
@@ -545,6 +609,7 @@ def compute_witness_ledger(
 
             sc_list = st_chains_by_rid.get(sr.id, [])
             primary_nodes: list[dict[str, Any]] = []
+            backref_upper_nodes: list[dict[str, Any]] = []
             applied_priors: list[str] = []
             if sc_list:
                 sc0 = sc_list[0]
@@ -573,43 +638,152 @@ def compute_witness_ledger(
                             "prior_rule": None,
                         }
                     )
-                applied_priors = _apply_priors_to_nodes(sbid, primary_nodes)
+                # Inspect preceding 1-2 Stage 2 reports for `وبهذا الإسناد` / `عنه` upper chain
+                if sc0.opening_type == "back_reference" and primary_nodes:
+                    for back in (1, 2):
+                        psr = prev_st_by_id.get(sr.id - back)
+                        if (
+                            psr is None
+                            or psr.source_book_id != sr.source_book_id
+                            or psr.volume != sr.volume
+                        ):
+                            continue
+                        psc_list = prev_st_chains_by_rid.get(psr.id) or st_chains_by_rid.get(psr.id, [])
+                        if not psc_list or psc_list[0].opening_type == "back_reference":
+                            continue
+                        p_nodes_sorted = sorted(psc_list[0].nodes, key=lambda x: x.position)
+                        if not p_nodes_sorted:
+                            continue
+                        first_named_norm = next(
+                            (n["surface_norm"] for n in primary_nodes if not n["is_gap"] and not n["is_masum"]),
+                            "",
+                        )
+                        graft_idx = -1
+                        for idx_p, psn in enumerate(p_nodes_sorted):
+                            psn_norm = psn.surface_norm or normalise_arabic_persian(psn.surface_form)
+                            if first_named_norm and psn_norm == first_named_norm and idx_p > 0:
+                                graft_idx = idx_p
+                                break
+                        # For `عنه عن X` where X diverges after pos 0 shaykh (e.g. `وروى محمد بن يعقوب...` -> `عنه عن الأسدي`),
+                        # `عنه` refers to pos 0 of the preceding report.
+                        upper_slice = (
+                            p_nodes_sorted[:graft_idx]
+                            if graft_idx > 0
+                            else p_nodes_sorted[:1]
+                        )
+                        for psn in upper_slice:
+                            prpid = psn.resolved_person_id
+                            proot = min(all_clusters.get(prpid, {prpid})) if prpid is not None else None
+                            ppobj = persons_by_id.get(proot) if proot is not None else None
+                            p_raw, p_norm, _ = strip_cross_ref_suffix(
+                                psn.surface_form,
+                                psn.surface_norm or normalise_arabic_persian(psn.surface_form),
+                            )
+                            backref_upper_nodes.append(
+                                {
+                                    "position": psn.position,
+                                    "surface_form": p_raw,
+                                    "surface_norm": p_norm,
+                                    "cluster_root_id": proot,
+                                    "canonical_name_ar": ppobj.canonical_name_ar if ppobj else None,
+                                    "resolution_status": psn.resolution_status,
+                                    "is_masum": bool(
+                                        (ppobj is not None and ppobj.kind == "masum")
+                                        or _is_masum_surface(p_norm)
+                                    ),
+                                    "is_gap": bool(psn.is_gap),
+                                    "prior_rule": f"back_reference_upper_chain:staged:{psr.source_book_id}:{psr.volume}:{psr.start_page}:{psr.id}",
+                                }
+                            )
+                        if mode == "most_probable" and backref_upper_nodes:
+                            # Strip leading unresolved pronoun/compressed back-ref token (`عنه` / `وبهذا الإسناد`)
+                            tail_primary = (
+                                primary_nodes[1:]
+                                if primary_nodes[0]["is_gap"]
+                                else primary_nodes
+                            )
+                            primary_nodes = [*backref_upper_nodes, *tail_primary]
+                            applied_priors.append(
+                                f"back_reference_upper_chain:staged:{psr.source_book_id}:{psr.volume}:{psr.start_page}:{psr.id}"
+                            )
+                        break
+                applied_priors.extend(_apply_priors_to_nodes(sbid, primary_nodes))
 
             non_masum = [n for n in primary_nodes if not n["is_masum"]]
             ep_summary = _register_witness_links(uid, non_masum)
             matn_raw = sr.matn_raw or ""
-            witness_records.append(
-                {
-                    "witness_uid": uid,
-                    "origin": "stage2",
-                    "source_book_id": sbid,
-                    "book_title_ar": btitle,
-                    "volume": sr.volume,
-                    "page_start": sr.start_page,
-                    "source_url": sr.source_url,
-                    "layer": sr.layer,
-                    "isnad_raw": sr.isnad_raw or "",
-                    "matn_snippet": " ".join(matn_raw.split())[:280],
-                    "matn_sha256_short": _short_hash(matn_raw),
-                    "endpoint": ep_summary,
-                    "non_masum_links": [
-                        {
-                            "position": n["position"],
-                            "surface_form": n["surface_form"],
-                            "cluster_root_person_id": n["cluster_root_id"],
-                            "canonical_name_ar": n["canonical_name_ar"],
-                            "resolution_status": n["resolution_status"],
-                            "prior_rule": n["prior_rule"],
-                        }
-                        for n in non_masum
-                    ],
-                    "applied_priors": applied_priors,
-                    "gradings": [],
-                    "mashyakha_proposal_count": 0,
-                    "digital_warning": manifest_meta.get("digital_warning"),
-                    "action": manifest_meta.get("action"),
-                    "trap": manifest_meta.get("trap"),
-                }
+            isnad_val = sr.isnad_raw or ""
+            seg = segment_matn_spans(matn_raw)
+            compiler_scan_nodes = (
+                non_masum
+                if mode == "most_probable" or not backref_upper_nodes
+                else [*(n for n in backref_upper_nodes if not n["is_masum"]), *non_masum]
+            )
+            via_compilers = detect_compilers_in_chain(sbid, compiler_scan_nodes)
+            rec_obj: dict[str, Any] = {
+                "witness_uid": uid,
+                "origin": "stage2",
+                "source_book_id": sbid,
+                "book_title_ar": btitle,
+                "volume": sr.volume,
+                "page_start": sr.start_page,
+                "source_url": sr.source_url,
+                "layer": sr.layer,
+                "isnad_raw": isnad_val,
+                "matn_snippet": " ".join(matn_raw.split())[:280],
+                "matn_sha256_short": _short_hash(matn_raw),
+                "is_independent_witness": True,
+                "source_dependency": None,
+                "via_extant_compilers": via_compilers,
+                "endpoint": ep_summary,
+                "non_masum_links": [
+                    {
+                        "position": n["position"],
+                        "surface_form": n["surface_form"],
+                        "cluster_root_person_id": n["cluster_root_id"],
+                        "canonical_name_ar": n["canonical_name_ar"],
+                        "resolution_status": n["resolution_status"],
+                        "prior_rule": n["prior_rule"],
+                    }
+                    for n in non_masum
+                ],
+                "embedded_sub_narrations": [
+                    {
+                        "span_index": e["span_index"],
+                        "embedded_transmitter": e["embedded_transmitter_norm"],
+                        "attributed_authority": e["attributed_authority_norm"],
+                        "excerpt_raw": e["excerpt_raw"],
+                    }
+                    for e in seg["embedded_sub_narrations"]
+                ],
+                "appended_tail_note": (
+                    {
+                        "note_raw": seg["appended_tail_note"]["note_raw"],
+                        "has_anonymous_or_mursal_link": seg["appended_tail_note"][
+                            "has_anonymous_or_mursal_link"
+                        ],
+                    }
+                    if seg["appended_tail_note"]
+                    else None
+                ),
+                "applied_priors": applied_priors,
+                "gradings": [],
+                "mashyakha_proposal_count": 0,
+                "digital_warning": manifest_meta.get("digital_warning"),
+                "action": manifest_meta.get("action"),
+                "trap": manifest_meta.get("trap"),
+            }
+            if clean_prop_queries:
+                rec_obj["proposition_match"] = verify_proposition_in_witness(
+                    isnad_raw=isnad_val,
+                    matn_raw=matn_raw,
+                    outer_endpoint_label=(ep_summary or {}).get("canonical_name_ar"),
+                    segmentation=seg,
+                    proposition_queries=clean_prop_queries,
+                )
+            witness_records.append(rec_obj)
+            witness_internals.append(
+                {"isnad_raw": isnad_val, "matn_raw": matn_raw, "segmentation": seg}
             )
         else:
             h = fb_by_uid.get(uid)
@@ -693,41 +867,271 @@ def compute_witness_ledger(
             non_masum = [n for n in primary_nodes if not n["is_masum"]]
             ep_summary = _register_witness_links(uid, non_masum)
             matn_raw = h.matn_raw or h.full_text_raw or ""
-            witness_records.append(
-                {
-                    "witness_uid": uid,
-                    "origin": "four_books",
-                    "source_book_id": sbid,
-                    "book_title_ar": btitle,
-                    "volume": h.volume_start,
-                    "page_start": h.page_start,
-                    "source_url": h.source_url,
-                    "layer": "primary_text",
-                    "isnad_raw": h.isnad_raw or (c_list[0].raw_isnad if c_list else ""),
-                    "matn_snippet": " ".join(matn_raw.split())[:280],
-                    "matn_sha256_short": _short_hash(matn_raw),
-                    "endpoint": ep_summary,
-                    "non_masum_links": [
-                        {
-                            "position": n["position"],
-                            "surface_form": n["surface_form"],
-                            "cluster_root_person_id": n["cluster_root_id"],
-                            "canonical_name_ar": n["canonical_name_ar"],
-                            "resolution_status": n["resolution_status"],
-                            "prior_rule": n["prior_rule"],
-                        }
-                        for n in non_masum
-                    ],
-                    "applied_priors": applied_priors,
-                    "gradings": gradings_by_hid.get(h.id, []),
-                    "mashyakha_proposal_count": mash_cnt,
-                    "digital_warning": manifest_meta.get("digital_warning"),
-                    "action": manifest_meta.get("action"),
-                    "trap": manifest_meta.get("trap"),
-                }
+            isnad_val = h.isnad_raw or (c_list[0].raw_isnad if c_list else "")
+            seg = segment_matn_spans(matn_raw)
+            via_compilers = detect_compilers_in_chain(sbid, non_masum)
+            rec_obj = {
+                "witness_uid": uid,
+                "origin": "four_books",
+                "source_book_id": sbid,
+                "book_title_ar": btitle,
+                "volume": h.volume_start,
+                "page_start": h.page_start,
+                "source_url": h.source_url,
+                "layer": "primary_text",
+                "isnad_raw": isnad_val,
+                "matn_snippet": " ".join(matn_raw.split())[:280],
+                "matn_sha256_short": _short_hash(matn_raw),
+                "is_independent_witness": True,
+                "source_dependency": None,
+                "via_extant_compilers": via_compilers,
+                "endpoint": ep_summary,
+                "non_masum_links": [
+                    {
+                        "position": n["position"],
+                        "surface_form": n["surface_form"],
+                        "cluster_root_person_id": n["cluster_root_id"],
+                        "canonical_name_ar": n["canonical_name_ar"],
+                        "resolution_status": n["resolution_status"],
+                        "prior_rule": n["prior_rule"],
+                    }
+                    for n in non_masum
+                ],
+                "embedded_sub_narrations": [
+                    {
+                        "span_index": e["span_index"],
+                        "embedded_transmitter": e["embedded_transmitter_norm"],
+                        "attributed_authority": e["attributed_authority_norm"],
+                        "excerpt_raw": e["excerpt_raw"],
+                    }
+                    for e in seg["embedded_sub_narrations"]
+                ],
+                "appended_tail_note": (
+                    {
+                        "note_raw": seg["appended_tail_note"]["note_raw"],
+                        "has_anonymous_or_mursal_link": seg["appended_tail_note"][
+                            "has_anonymous_or_mursal_link"
+                        ],
+                    }
+                    if seg["appended_tail_note"]
+                    else None
+                ),
+                "applied_priors": applied_priors,
+                "gradings": gradings_by_hid.get(h.id, []),
+                "mashyakha_proposal_count": mash_cnt,
+                "digital_warning": manifest_meta.get("digital_warning"),
+                "action": manifest_meta.get("action"),
+                "trap": manifest_meta.get("trap"),
+            }
+            if clean_prop_queries:
+                rec_obj["proposition_match"] = verify_proposition_in_witness(
+                    isnad_raw=isnad_val,
+                    matn_raw=matn_raw,
+                    outer_endpoint_label=(ep_summary or {}).get("canonical_name_ar"),
+                    segmentation=seg,
+                    proposition_queries=clean_prop_queries,
+                )
+            witness_records.append(rec_obj)
+            witness_internals.append(
+                {"isnad_raw": isnad_val, "matn_raw": matn_raw, "segmentation": seg}
             )
 
-    # 4. Build sorted distinct_endpoints, shared_lower_links, and narrator_profiles
+    # 3b. Source / compiler dependency, embedded sub-chain, and intra-book duplicate resolution
+    source_dependencies: list[dict[str, Any]] = []
+    for i, w_i in enumerate(witness_records):
+        wi_int = witness_internals[i]
+        # Tier A: Witness transmits explicitly through an extant compiler in our corpus
+        for comp in w_i["via_extant_compilers"]:
+            comp_books = set(comp["compiled_book_ids"])
+            matched_up_uids: list[str] = []
+            matched_method: str | None = None
+            for j, w_j in enumerate(witness_records):
+                if i == j or w_j["source_book_id"] not in comp_books:
+                    continue
+                wj_int = witness_internals[j]
+                m = texts_share_report_matn(
+                    wi_int["isnad_raw"],
+                    wi_int["matn_raw"],
+                    w_i["source_book_id"],
+                    wj_int["isnad_raw"],
+                    wj_int["matn_raw"],
+                    w_j["source_book_id"],
+                )
+                if m is not None:
+                    matched_up_uids.append(w_j["witness_uid"])
+                    matched_method = matched_method or m
+            if matched_up_uids:
+                dep = {
+                    "dependent_witness_uid": w_i["witness_uid"],
+                    "dependent_source_book_id": w_i["source_book_id"],
+                    "type": "transmits_via_extant_compiler",
+                    "via_compiler_key": comp["compiler_key"],
+                    "via_compiler_name_ar": comp["compiler_name_ar"],
+                    "upstream_witness_uids": matched_up_uids,
+                    "match_method": matched_method,
+                    "explanation": (
+                        f"{w_i['witness_uid']} ({w_i['source_book_id']}) transmits explicitly through "
+                        f"{comp['compiler_name_ar']}, duplicating extant witness(es) {', '.join(matched_up_uids)}."
+                    ),
+                }
+                w_i["is_independent_witness"] = False
+                w_i["source_dependency"] = dep
+                source_dependencies.append(dep)
+                break
+            else:
+                # Probe DB for unlisted upstream parallel in the compiler's own extant book(s)
+                probe_item = ReportItem(
+                    uid=w_i["witness_uid"],
+                    source_book_id=w_i["source_book_id"],
+                    isnad_raw=wi_int["isnad_raw"],
+                    matn_raw=wi_int["matn_raw"],
+                )
+                fb_targets = [b for b in comp_books if b in CANONICAL_FOUR_BOOK_SOURCE_IDS]
+                st_targets = [b for b in comp_books if b not in CANONICAL_FOUR_BOOK_SOURCE_IDS]
+                cand_hids: set[int] = set()
+                cand_sids: set[int] = set()
+                for tq in _lookups(probe_item)[:3]:
+                    if fb_targets:
+                        cand_hids.update(
+                            search_hadiths_fts(db, tq, source_book_ids=fb_targets, limit=10)
+                        )
+                    if st_targets:
+                        cand_sids.update(
+                            search_staged_reports_fts(
+                                db, tq, source_book_ids=st_targets, limit=10
+                            )
+                        )
+                unlisted_uids: list[str] = []
+                for cand in load_report_items(
+                    db, hadith_ids=cand_hids, staged_report_ids=cand_sids
+                ):
+                    if texts_share_report_matn(
+                        wi_int["isnad_raw"],
+                        wi_int["matn_raw"],
+                        w_i["source_book_id"],
+                        cand.isnad_raw,
+                        cand.matn_raw,
+                        cand.source_book_id,
+                    ):
+                        unlisted_uids.append(cand.uid)
+                if unlisted_uids:
+                    w_i["unlisted_upstream_compiler_parallels"] = sorted(set(unlisted_uids))[:5]
+
+        # Tier B: Defense-in-depth — excerpt whose outer endpoint is an embedded sub-transmitter inside a fuller witness
+        if w_i["is_independent_witness"] and w_i["endpoint"]:
+            ep_words = {
+                w
+                for w in normalise_arabic_persian(
+                    f"{w_i['endpoint'].get('canonical_name_ar') or ''} {w_i['endpoint'].get('surface_form') or ''}"
+                ).split()
+                if len(w) >= 3 and w != "بن"
+            }
+            if len(ep_words) >= 2:
+                for j, w_j in enumerate(witness_records):
+                    if i == j or not w_j["embedded_sub_narrations"]:
+                        continue
+                    wj_int = witness_internals[j]
+                    if len(wj_int["matn_raw"]) <= len(wi_int["matn_raw"]):
+                        continue
+                    for emb in w_j["embedded_sub_narrations"]:
+                        emb_words = {
+                            w
+                            for w in (emb.get("embedded_transmitter") or "").split()
+                            if len(w) >= 3 and w != "بن"
+                        }
+                        if len(ep_words & emb_words) >= 2:
+                            m = texts_share_report_matn(
+                                wi_int["isnad_raw"],
+                                wi_int["matn_raw"],
+                                w_i["source_book_id"],
+                                wj_int["isnad_raw"],
+                                wj_int["matn_raw"],
+                                w_j["source_book_id"],
+                            )
+                            if m is not None:
+                                dep = {
+                                    "dependent_witness_uid": w_i["witness_uid"],
+                                    "dependent_source_book_id": w_i["source_book_id"],
+                                    "type": "embedded_subchain_excerpt",
+                                    "upstream_witness_uids": [w_j["witness_uid"]],
+                                    "embedded_transmitter": emb["embedded_transmitter"],
+                                    "match_method": m,
+                                    "explanation": (
+                                        f"{w_i['witness_uid']} excerpts an embedded sub-narration "
+                                        f"({emb['embedded_transmitter']}) inside {w_j['witness_uid']}."
+                                    ),
+                                }
+                                w_i["is_independent_witness"] = False
+                                w_i["source_dependency"] = dep
+                                source_dependencies.append(dep)
+                                break
+                    if not w_i["is_independent_witness"]:
+                        break
+
+        # Tier C: Intra-book duplicate transmission (same book repeating same report via same endpoint or compiler)
+        if w_i["is_independent_witness"]:
+            ep_i = (w_i["endpoint"] or {}).get("endpoint_key")
+            comp_keys_i = {c["compiler_key"] for c in w_i["via_extant_compilers"]}
+            for j in range(i):
+                w_j = witness_records[j]
+                if not w_j["is_independent_witness"] or w_j["source_book_id"] != w_i["source_book_id"]:
+                    continue
+                ep_j = (w_j["endpoint"] or {}).get("endpoint_key")
+                comp_keys_j = {c["compiler_key"] for c in w_j["via_extant_compilers"]}
+                if (ep_i and ep_i == ep_j) or (comp_keys_i and (comp_keys_i & comp_keys_j)):
+                    wj_int = witness_internals[j]
+                    m = texts_share_report_matn(
+                        wi_int["isnad_raw"],
+                        wi_int["matn_raw"],
+                        w_i["source_book_id"],
+                        wj_int["isnad_raw"],
+                        wj_int["matn_raw"],
+                        w_j["source_book_id"],
+                    )
+                    if m is not None:
+                        dep = {
+                            "dependent_witness_uid": w_i["witness_uid"],
+                            "dependent_source_book_id": w_i["source_book_id"],
+                            "type": "intra_book_duplicate_transmission",
+                            "upstream_witness_uids": [w_j["witness_uid"]],
+                            "match_method": m,
+                            "explanation": (
+                                f"{w_i['witness_uid']} repeats the same transmission as "
+                                f"{w_j['witness_uid']} within book {w_i['source_book_id']}."
+                            ),
+                        }
+                        w_i["is_independent_witness"] = False
+                        w_i["source_dependency"] = dep
+                        source_dependencies.append(dep)
+                        break
+
+    # 4. Build sorted distinct_endpoints, independent_endpoints, shared_lower_links, and narrator_profiles
+    indep_endpoint_map: dict[str, dict[str, Any]] = {}
+    for w in witness_records:
+        if not w["is_independent_witness"] or not w["endpoint"]:
+            continue
+        ep = w["endpoint"]
+        ep_k = ep["endpoint_key"]
+        entry = indep_endpoint_map.setdefault(
+            ep_k,
+            {
+                "endpoint_key": ep_k,
+                "cluster_root_person_id": ep["cluster_root_person_id"],
+                "canonical_name_ar": ep["canonical_name_ar"],
+                "resolution_status": ep["resolution_status"],
+                "witness_uids": [],
+            },
+        )
+        if w["witness_uid"] not in entry["witness_uids"]:
+            entry["witness_uids"].append(w["witness_uid"])
+
+    independent_endpoints = sorted(
+        (
+            {**ep, "witness_count": len(ep["witness_uids"])}
+            for ep in indep_endpoint_map.values()
+        ),
+        key=lambda x: (-x["witness_count"], x["endpoint_key"]),
+    )
     distinct_endpoints = sorted(
         (
             {
@@ -792,18 +1196,62 @@ def compute_witness_ledger(
             }
         )
 
-    return {
+    independent_witnesses = [w for w in witness_records if w["is_independent_witness"]]
+    result_payload: dict[str, Any] = {
         "status": "ok",
         "mode": mode,
         "total_witnesses": len(witness_records),
+        "independent_witness_count": len(independent_witnesses),
+        "derivative_or_duplicate_witness_count": len(witness_records) - len(independent_witnesses),
+        "independent_book_count": len({w["source_book_id"] for w in independent_witnesses}),
         "four_books_count": four_books_count,
         "stage2_count": stage2_count,
         "per_book_counts": per_book,
         "not_found_uids": not_found_uids,
         "distinct_endpoint_count": len(distinct_endpoints),
         "distinct_endpoints": distinct_endpoints,
+        "independent_endpoint_count": len(independent_endpoints),
+        "independent_endpoints": independent_endpoints,
+        "source_dependencies": source_dependencies,
         "shared_lower_link_count": len(shared_lower_links),
         "shared_lower_links": shared_lower_links,
         "narrator_profiles": narrator_profiles,
         "witnesses": witness_records,
     }
+    if clean_prop_queries:
+        span_counts: dict[str, int] = defaultdict(int)
+        verified_matching: list[dict[str, Any]] = []
+        verified_indep: list[dict[str, Any]] = []
+        unmatched_uids: list[str] = []
+        embedded_uids: list[str] = []
+        tail_only_uids: list[str] = []
+        for w in witness_records:
+            pm = w.get("proposition_match") or {}
+            gspan = pm.get("governing_span", "unmatched")
+            span_counts[gspan] += 1
+            if gspan in ("main_matn", "embedded_sub_narration"):
+                verified_matching.append(w)
+                if w["is_independent_witness"]:
+                    verified_indep.append(w)
+                if gspan == "embedded_sub_narration":
+                    embedded_uids.append(w["witness_uid"])
+            elif gspan == "appended_tail_note":
+                tail_only_uids.append(w["witness_uid"])
+            elif not pm.get("matched"):
+                unmatched_uids.append(w["witness_uid"])
+        verified_indep_eps = {
+            (w["endpoint"] or {}).get("endpoint_key")
+            for w in verified_indep
+            if w.get("endpoint")
+        }
+        result_payload["proposition_verification"] = {
+            "proposition_queries": clean_prop_queries,
+            "verified_matching_witness_count": len(verified_matching),
+            "verified_independent_witness_count": len(verified_indep),
+            "verified_independent_endpoint_count": len(verified_indep_eps),
+            "by_governing_span": dict(span_counts),
+            "unmatched_witness_uids": unmatched_uids,
+            "embedded_narration_witness_uids": embedded_uids,
+            "tail_note_only_witness_uids": tail_only_uids,
+        }
+    return result_payload

@@ -140,7 +140,7 @@ def query_topic_hadiths(
         ),
     ] = 20,
 ) -> dict[str, Any]:
-    """START HERE for any belief (aqida) or ruling (fiqh) question. Searches all 107 split Shia hadith books (351,903 reports: the Four Books, 45 early primary books, Bihar, and 57 compendia and monographs) and groups repeats of one report under its earliest surviving witness, so a hadith quoted in ten books counts once.
+    """START HERE for any belief (aqida) or ruling (fiqh) question. Searches all 107 split Shia hadith books (351,596 reports: the Four Books, 45 early primary books, Bihar, and 57 compendia and monographs) and groups repeats of one report under its earliest surviving witness, so a hadith quoted in ten books counts once.
 
     Reading the answer:
     - `coverage_ledger`: exactly how many books and reports were searched, raw matches, unique groups, and re-quotes collapsed. Quote it when you say something was not found.
@@ -209,7 +209,7 @@ def get_report_detail(
         Field(description="Also find the same report in the other 106 books: early witnesses apart from later re-quotes."),
     ] = True,
 ) -> dict[str, Any]:
-    """Open any one of the 351,903 reports by id. Use it to read a report in full before quoting it, and to trace where else it stands. Returns the verbatim isnad and matn with volume, page and source_url, the book's warnings, every parsed chain with each narrator's identification, and `parallels`. Four Books and Bihar reports come as a full `dossier` (gradings, translation, Mir'at al-'Uqul commentary, topics). `attributed_speaker` is guessed from the wording: confirm it from the isnad."""
+    """Open any one of the 351,596 reports by id. Use it to read a report in full before quoting it, and to trace where else it stands. Returns the verbatim isnad and matn with volume, page and source_url, the book's warnings, every parsed chain with each narrator's identification, and `parallels`. Four Books and Bihar reports come as a full `dossier` (gradings, translation, Mir'at al-'Uqul commentary, topics). `attributed_speaker` is guessed from the wording: confirm it from the isnad."""
     return server.get_report_detail(uid, find_parallels)
 
 
@@ -245,9 +245,22 @@ def compute_witness_ledger(
         Literal["most_probable", "conservative"],
         Field(description="`most_probable` settles ambiguous names by compiler and teacher-student habit, and says where; `conservative` uses only certain identifications."),
     ] = "most_probable",
+    proposition_queries: Annotated[
+        list[_Phrase] | None,
+        Field(
+            max_length=20,
+            description=(
+                "Optional Arabic phrase(s) stating the specific claim you are counting witnesses for, e.g. "
+                '["العمري وابنه ثقتان"]. Verifies which part of each report (`main_matn`, `embedded_sub_narration`, '
+                "or `appended_tail_note`) actually carries the claim and counts verified independent witnesses."
+            ),
+        ),
+    ] = None,
 ) -> dict[str, Any]:
-    """Count witnesses exactly. Returns the total, the count per book, distinct companion endpoints (who heard the Imam), narrators shared between chains (so overlapping routes are not taken for independent ones), narrator profiles, and a verbatim snippet with hash for each witness. Copy every number you state from here or from `run_forensic_sweep`; never count by hand."""
-    return server.compute_witness_ledger(witness_ids, mode=mode)
+    """Count witnesses and detect transmission dependencies exactly. Returns raw and independent witness totals (collapsing later books that explicitly transmit through an earlier held compiler such as al-Kulayni or al-Saduq, embedded sub-chains, and same-book repeats), per-book counts, distinct and independent companion endpoints, narrators shared between chains, narrator profiles, embedded sub-narrations, optional `proposition_verification`, and a verbatim snippet with hash for each witness. Copy every number you state from here or from `run_forensic_sweep`; never count by hand."""
+    return server.compute_witness_ledger(
+        witness_ids, mode=mode, proposition_queries=proposition_queries
+    )
 
 
 def run_forensic_sweep(
@@ -319,7 +332,7 @@ def lookup_chain_name(
     ],
     limit: Annotated[int, Field(ge=1, le=50, description="Most names to return; exact matches come first, then the most frequent.")] = 15,
 ) -> dict[str, Any]:
-    """Find out who a name in a chain is. Searches the register of all 36,713 names that stand in the chains of the Four Books, Bihar and the 45 early books, matched against al-Khu'i's Mu'jam, al-Namazi (12156) and six Sunni biographical dictionaries. Returns `status` (`identified`, `shared` = several men bear it, `imam`, `possible_match`, `unlisted`, `sunni_books`...), the person or the candidates, how often the name occurs, and `profile`: whom he narrates from, who narrates from him, and where. Pass the `person_id` to `get_narrator_dossier`."""
+    """Find out who a name in a chain is. Searches the register of all 36,565 names that stand in the chains of the Four Books, Bihar and the 45 early books, matched against al-Khu'i's Mu'jam, al-Namazi (12156) and six Sunni biographical dictionaries. Returns `status` (`identified`, `shared` = several men bear it, `imam`, `possible_match`, `unlisted`, `sunni_books`...), the person or the candidates, how often the name occurs, and `profile`: whom he narrates from, who narrates from him, and where. Pass the `person_id` to `get_narrator_dossier`."""
     return server.lookup_chain_name(name, limit)
 
 
@@ -420,7 +433,7 @@ def get_book_metadata(source_book_id: SourceBookId = None, book_id: InternalBook
 
 
 def measure_topic_recall() -> dict[str, Any]:
-    """How complete is the topic search? Hides the chapter headings of known chapters and measures how many of their reports `query_topic_hadiths` still finds by wording alone, by wording plus grouping, and with headings. Takes no parameters and about a minute the first time. For judging the engine, not for answering religious questions."""
+    """How complete is the topic search? Runs two benchmarks: (1) known topical chapters with their headings hidden (wording alone vs wording + cross-book grouping vs headings enabled), and (2) `scattered_cross_chapter_benchmark` over theological and legal reports buried inside unrelated chapters (inheritance, marriage, divorce, usury, slaughter, fasting, zakat, Nawadir and al-Rawda) where chapter titles give no clue. Takes no parameters and about a minute the first time. For judging the engine, not for answering religious questions."""
     return server.measure_topic_recall()
 
 
@@ -503,7 +516,7 @@ TOOLS: tuple[Tool, ...] = (
         lookup_chain_name,
         "Identify a name in a chain",
         "GET",
-        "Who is this name in a chain? Searches 36,713 registered chain names and returns status, person or candidates, and whom he narrates from and to.",
+        "Who is this name in a chain? Searches 36,565 registered chain names and returns status, person or candidates, and whom he narrates from and to.",
     ),
     Tool(
         get_narrator_dossier,

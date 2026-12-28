@@ -355,7 +355,12 @@ def _identify(
     biographies: dict[int, list[str]],
 ):
     """(status, person_id, candidate ids)"""
-    masum = _explicit_masum_person(_NUMBERED_IMAMS.get(name, name), lookup)
+    mapped_imam = _NUMBERED_IMAMS.get(name)
+    masum = _explicit_masum_person(
+        mapped_imam or name,
+        lookup,
+        strict_whole_name=(mapped_imam is None),
+    )
     if masum is not None:
         return IMAM, masum, None
     ranked, form, shared = lookup.isnad_candidates(name)

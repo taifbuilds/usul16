@@ -65,7 +65,12 @@ from eshia_research.models import (
     ThaqalaynStructureMap,
     Topic,
 )
-from eshia_research.normalise import normalise_arabic_persian, strip_diacritics
+from eshia_research.normalise import (
+    expand_conjunction_variants,
+    fold_conjunction_spacing,
+    normalise_arabic_persian,
+    strip_diacritics,
+)
 from eshia_research.stage2_extract import COMPILER_DEATH_AH
 
 _REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
@@ -402,15 +407,21 @@ def _match_hadiths_sql_fallback(
     source_book_ids: Sequence[str] | None,
     limit: int,
 ) -> list[int]:
+    q_variants = expand_conjunction_variants(norm_q)
+    like_clauses = [
+        clause
+        for qv in q_variants
+        for clause in (
+            Hadith.matn_normalised.like(f"%{qv}%"),
+            Hadith.full_text_normalised.like(f"%{qv}%"),
+        )
+    ]
     stmt = (
         select(Hadith.id)
         .join(Book, Book.id == Hadith.book_id)
         .where(
             func.coalesce(Hadith.review_status, "") != _REJECTED_HADITH_STATUS,
-            or_(
-                Hadith.matn_normalised.like(f"%{norm_q}%"),
-                Hadith.full_text_normalised.like(f"%{norm_q}%"),
-            ),
+            or_(*like_clauses),
         )
         .limit(limit)
     )
@@ -426,9 +437,10 @@ def _match_staged_sql_fallback(
     source_book_ids: Sequence[str] | None,
     limit: int,
 ) -> list[int]:
+    q_variants = expand_conjunction_variants(norm_q)
     stmt = (
         select(StagedReport.id)
-        .where(StagedReport.matn_norm.like(f"%{norm_q}%"))
+        .where(or_(*(StagedReport.matn_norm.like(f"%{qv}%") for qv in q_variants)))
         .limit(limit)
     )
     if source_book_ids:
@@ -440,7 +452,7 @@ def _norm_chapter_text(text_val: str | None) -> str:
     if not text_val:
         return ""
     norm = normalise_arabic_persian(strip_diacritics(text_val)).replace("\u200c", "")
-    return " ".join(norm.split()).lower()
+    return fold_conjunction_spacing(" ".join(norm.split())).lower()
 
 
 def _matching_hadith_section_titles(
@@ -568,6 +580,7 @@ def retrieve_topic_items(
         norm_q = normalise_arabic_persian(strip_diacritics(q))
         if not norm_q:
             continue
+        is_multi_word = len(fold_conjunction_spacing(norm_q).split()) >= 2
         if has_h_fts:
             if not use_chapter_channel or blind_exclude_chapter_patterns:
                 h_ids = _match_hadiths_fts_matn_isnad_only(
@@ -576,7 +589,7 @@ def retrieve_topic_items(
                     source_book_ids=allowed_sbids,
                     exclude_source_book_ids=excluded_sbids or None,
                     limit=per_query_fts_limit,
-                    phrase=len(norm_q.split()) >= 2,
+                    phrase=is_multi_word,
                 )
             else:
                 h_ids = search_hadiths_fts(
@@ -585,7 +598,7 @@ def retrieve_topic_items(
                     source_book_ids=allowed_sbids,
                     exclude_source_book_ids=excluded_sbids or None,
                     limit=per_query_fts_limit,
-                    phrase=len(norm_q.split()) >= 2,
+                    phrase=is_multi_word,
                 )
         else:
             h_ids = _match_hadiths_sql_fallback(
@@ -601,7 +614,7 @@ def retrieve_topic_items(
                 source_book_ids=allowed_sbids,
                 exclude_source_book_ids=excluded_sbids or None,
                 limit=per_query_fts_limit,
-                phrase=len(norm_q.split()) >= 2,
+                phrase=is_multi_word,
             )
         else:
             sr_ids = _match_staged_sql_fallback(
@@ -1010,8 +1023,16 @@ def query_topic_hadiths(
         if ledger_mp.get("status") == "ok":
             ledger_summary = {
                 "evaluated_primary_witnesses": ledger_mp["total_witnesses"],
+                "independent_primary_witnesses": ledger_mp["independent_witness_count"],
+                "derivative_or_duplicate_witnesses_collapsed": ledger_mp[
+                    "derivative_or_duplicate_witness_count"
+                ],
+                "independent_primary_books": ledger_mp["independent_book_count"],
                 "distinct_companion_endpoints": ledger_mp["distinct_endpoint_count"],
-                "top_endpoints": ledger_mp["distinct_endpoints"][:15],
+                "independent_companion_endpoints": ledger_mp["independent_endpoint_count"],
+                "top_endpoints": ledger_mp["independent_endpoints"][:15]
+                or ledger_mp["distinct_endpoints"][:15],
+                "source_dependencies": ledger_mp.get("source_dependencies", [])[:20],
                 "dual_role_lower_links": [
                     lnk for lnk in ledger_mp["shared_lower_links"] if lnk.get("dual_role")
                 ],
@@ -1019,7 +1040,11 @@ def query_topic_hadiths(
             }
             for w in ledger_mp.get("witnesses", []):
                 chain_by_uid[w["witness_uid"]] = {
+                    "is_independent_witness": w.get("is_independent_witness", True),
+                    "source_dependency": w.get("source_dependency"),
+                    "via_extant_compilers": w.get("via_extant_compilers", []),
                     "endpoint": w.get("endpoint"),
+                    "embedded_sub_narrations": w.get("embedded_sub_narrations", []),
                     "applied_priors": w.get("applied_priors", []),
                     "mashyakha_proposal_count": w.get("mashyakha_proposal_count", 0),
                     "matn_sha256_short": w.get("matn_sha256_short"),
@@ -1041,6 +1066,12 @@ def query_topic_hadiths(
             strat = sw.get("stratified_sensitivity", {})
             sweep_summary = {
                 "chained_primary_reports_evaluated": s["total_reports"],
+                "independent_chained_primary_reports": s.get(
+                    "independent_primary_reports", s["total_reports"]
+                ),
+                "compiler_dependent_reports_collapsed": s.get(
+                    "compiler_dependent_reports", 0
+                ),
                 "total_parsed_chains": s["total_chains"],
                 "chain_survival_counts_conservative": cc,
                 "most_probable_unbroken_chains": s.get("most_probable_unbroken_count", 0),
@@ -1356,12 +1387,236 @@ def _load_ground_truth_chapter_uids(
     return []
 
 
+@dataclass(frozen=True)
+class ScatteredRecallBenchmarkCase:
+    """Independent cross-chapter recall test case for evidence buried outside topical chapters."""
+
+    slug: str
+    description: str
+    ground_truth_uids: tuple[str, ...]
+    standard_queries: tuple[str, ...]
+    standard_chapter_cues: tuple[str, ...]
+
+
+DEFAULT_SCATTERED_RECALL_CASES: tuple[ScatteredRecallBenchmarkCase, ...] = (
+    ScatteredRecallBenchmarkCase(
+        slug="scattered_ghayba_qaim_in_fiqh_and_rawda",
+        description=(
+            "Occultation & Qāʾim reports buried in Zakāt, Fasting, Ḥajj Nawādir, "
+            "Bequests (Waṣāyā), Jihād Nawādir, and al-Rawḍa (incl. oblique phrasing)"
+        ),
+        ground_truth_uids=(
+            "alkafi-5901",
+            "tahdhib-4325",
+            "tahdhib-4590",
+            "tahdhib-4688",
+            "tahdhib-4861",
+            "tahdhib-5222",
+            "tahdhib-7321",
+            "faqih-3110",
+            "faqih-5551",
+            "alkafi-14758",
+            "alkafi-15039",
+            "alkafi-15042",
+            "alkafi-15186",
+        ),
+        standard_queries=(
+            "القائم",
+            "غيبة",
+            "الغيبة",
+            "صاحب هذا الامر",
+            "صاحب الزمان",
+            "لا تخلو الارض من حجة",
+        ),
+        standard_chapter_cues=("الغيبة", "القائم"),
+    ),
+    ScatteredRecallBenchmarkCase(
+        slug="scattered_bada_in_prophethood_fasting_food_inheritance",
+        description=(
+            "Badāʾ & divine-decree reports buried in Prophetic Birth, Laylat al-Qadr "
+            "(Fasting), Slaughter/Food (Dhabāʾiḥ), and Inheritance (Mīrāth)"
+        ),
+        ground_truth_uids=(
+            "alkafi-656",
+            "alkafi-853",
+            "alkafi-1209",
+            "alkafi-1210",
+            "alkafi-6602",
+            "tahdhib-11799",
+            "tahdhib-12512",
+        ),
+        standard_queries=("البداء", "بدا لله", "ما بدا لله", "يمحو الله ما يشاء"),
+        standard_chapter_cues=("البداء",),
+    ),
+    ScatteredRecallBenchmarkCase(
+        slug="scattered_quran_preservation_and_variants_outside_quran_chapters",
+        description=(
+            "Qurʾānic preservation & variant-reading reports buried in Marriage (Nikāḥ), "
+            "Divorce (Ṭalāq), Ḥajj Nawādir, Uṣūl Nawādir, and Sunna methodology"
+        ),
+        ground_truth_uids=(
+            "tahdhib-9346",
+            "faqih-4745",
+            "alkafi-200",
+            "alkafi-1089",
+            "alkafi-1142",
+            "alkafi-3586",
+            "alkafi-3591",
+            "alkafi-7441",
+            "alkafi-7443",
+        ),
+        standard_queries=(
+            "هكذا نزلت",
+            "سبعة عشر الف",
+            "اقرا كما يقرا الناس",
+            "وافق كتاب الله",
+            "خالف كتاب الله",
+            "تحريف",
+        ),
+        standard_chapter_cues=("فضل القران", "القران"),
+    ),
+    ScatteredRecallBenchmarkCase(
+        slug="scattered_taqiyya_in_prayer_hajj_usury_inheritance",
+        description=(
+            "Taqiyya reports buried in ʿĪd Prayer, Funeral Prayer, Ḥajj, Martyrs, "
+            "Usury (Ribā), Slaughter, and Spousal/Interfaith Inheritance"
+        ),
+        ground_truth_uids=(
+            "tahdhib-3418",
+            "tahdhib-4113",
+            "tahdhib-6706",
+            "tahdhib-7189",
+            "tahdhib-7308",
+            "tahdhib-11652",
+            "tahdhib-12381",
+            "tahdhib-12637",
+            "faqih-4004",
+        ),
+        standard_queries=("التقية", "تقية", "للتقية", "اتقوا عليهم"),
+        standard_chapter_cues=("التقية", "الكتمان"),
+    ),
+)
+
+
+def measure_scattered_evidence_recall(
+    db: Session,
+    *,
+    cases: Sequence[ScatteredRecallBenchmarkCase] | None = None,
+) -> dict[str, Any]:
+    """Measure retrieval recall on theological/legal evidence scattered across unrelated chapters.
+
+    Unlike `measure_blind_chapter_recall` (which masks topical chapters whose headings
+    would otherwise recover 100%), none of the ground-truth reports here sit under
+    chapters named after the doctrine under investigation, testing true unassisted
+    cross-chapter recall.
+    """
+    selected = list(cases or DEFAULT_SCATTERED_RECALL_CASES)
+    rg = _get_report_groups_api()
+
+    all_requested_uids = sorted({u for c in selected for u in c.ground_truth_uids})
+    present_uids: set[str] = set()
+    if all_requested_uids:
+        for (pub_id,) in db.execute(
+            select(Hadith.public_id).where(
+                Hadith.public_id.in_(all_requested_uids),
+                func.coalesce(Hadith.review_status, "") != _REJECTED_HADITH_STATUS,
+            )
+        ):
+            present_uids.add(str(pub_id))
+
+    case_results: list[dict[str, Any]] = []
+    tot_gt = 0
+    tot_text = 0
+    tot_grouped = 0
+    tot_hybrid = 0
+
+    for case in selected:
+        gt_uids = [u for u in case.ground_truth_uids if u in present_uids]
+        if not gt_uids:
+            case_results.append(
+                {
+                    "slug": case.slug,
+                    "description": case.description,
+                    "ground_truth_count": 0,
+                    "skipped": True,
+                }
+            )
+            continue
+        gt_set = set(gt_uids)
+
+        text_items, _ = retrieve_topic_items(
+            db,
+            queries=case.standard_queries,
+            use_chapter_channel=False,
+            include_collections=True,
+        )
+        direct_found = gt_set & {it.uid for it in text_items}
+
+        grouped_uids = {it.uid for it in text_items}
+        if rg is not None and text_items:
+            probe_db = db if len(text_items) <= 1200 else None
+            for g in rg.group_reports(text_items, verify_orphans_in_db=probe_db):
+                for pw in g.primary_witnesses:
+                    grouped_uids.add(pw.uid)
+                for sc in g.secondary_citations:
+                    grouped_uids.add(sc.uid)
+        grouped_found = gt_set & grouped_uids
+
+        hybrid_items, _ = retrieve_topic_items(
+            db,
+            queries=case.standard_queries,
+            chapter_cues=case.standard_chapter_cues,
+            use_chapter_channel=True,
+            include_collections=True,
+        )
+        hybrid_uids = grouped_uids | {it.uid for it in hybrid_items}
+        hybrid_found = gt_set & hybrid_uids
+
+        n_gt = len(gt_uids)
+        tot_gt += n_gt
+        tot_text += len(direct_found)
+        tot_grouped += len(grouped_found)
+        tot_hybrid += len(hybrid_found)
+        missed = [u for u in gt_uids if u not in hybrid_found]
+        case_results.append(
+            {
+                "slug": case.slug,
+                "description": case.description,
+                "ground_truth_count": n_gt,
+                "text_only_found": len(direct_found),
+                "text_plus_grouping_found": len(grouped_found),
+                "hybrid_with_chapter_cues_found": len(hybrid_found),
+                "scattered_recall_rate": round(len(hybrid_found) / n_gt, 4),
+                "missed_uids": missed,
+            }
+        )
+
+    return {
+        "methodology_note": (
+            "Manually curated theological and legal reports buried inside unrelated "
+            "chapters (inheritance, marriage, divorce, usury, slaughter, fasting, zakat, "
+            "prayer, and miscellaneous Nawadir/Rawda sections) where chapter headings do "
+            "NOT name the doctrine under investigation."
+        ),
+        "cases_evaluated": sum(1 for c in case_results if not c.get("skipped")),
+        "total_scattered_ground_truth_reports": tot_gt,
+        "text_only_recovered": tot_text,
+        "text_plus_grouping_recovered": tot_grouped,
+        "hybrid_with_chapter_cues_recovered": tot_hybrid,
+        "scattered_text_only_recall_rate": round(tot_text / tot_gt, 4) if tot_gt else 0.0,
+        "scattered_with_grouping_recall_rate": round(tot_grouped / tot_gt, 4) if tot_gt else 0.0,
+        "scattered_hybrid_recall_rate": round(tot_hybrid / tot_gt, 4) if tot_gt else 0.0,
+        "cases": case_results,
+    }
+
+
 def measure_blind_chapter_recall(
     db: Session,
     *,
     cases: Sequence[RecallBenchmarkCase] | None = None,
+    scattered_cases: Sequence[ScatteredRecallBenchmarkCase] | None = None,
 ) -> dict[str, Any]:
-    """Measure how much of known chapters text-only + cross-book repeat grouping finds when chapter headings are hidden."""
+    """Measure both blind topical-chapter recall and independent scattered cross-chapter recall."""
     selected = list(cases or DEFAULT_RECALL_BENCHMARK_CASES)
     rg = _get_report_groups_api()
 
@@ -1445,6 +1700,10 @@ def measure_blind_chapter_recall(
             }
         )
 
+    scattered_benchmark = measure_scattered_evidence_recall(
+        db, cases=scattered_cases
+    )
+
     return {
         "status": "ok",
         "cases_evaluated": sum(1 for c in case_results if not c.get("skipped")),
@@ -1456,4 +1715,5 @@ def measure_blind_chapter_recall(
         if total_gt
         else 0.0,
         "cases": case_results,
+        "scattered_cross_chapter_benchmark": scattered_benchmark,
     }

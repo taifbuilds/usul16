@@ -3130,7 +3130,7 @@ def topic_census_cmd(
     max_groups: int = typer.Option(120, "--max-groups", help="Maximum grouped hadiths returned."),
     output_json: str | None = typer.Option(None, "--output-json", help="Optional JSON output file path."),
 ) -> None:
-    """Search all 107 split Shia hadith books (351,903 reports) for a belief or fiqh topic, grouping repeats and scoring chains."""
+    """Search all 107 split Shia hadith books (351,596 reports) for a belief or fiqh topic, grouping repeats and scoring chains."""
     import json as _json
     from pathlib import Path
     from eshia_research.topic_census import query_topic_hadiths

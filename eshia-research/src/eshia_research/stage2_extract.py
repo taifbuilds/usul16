@@ -173,7 +173,7 @@ _DIVIDERLESS_FOOTNOTE_LINE_RE = re.compile(
 )
 _EDITORIAL_ISNAD_JUNK_RE = re.compile(
     normalise_arabic_persian(
-        r"(?:عن الفقيه|عن الكمال|عن البحار|عن الكافي|في حلية الابرار|تبصرة الولي|في بعض النسخ|هذه الصفحة فارغة|اين صفحه در كتاب اصلي|كتابنا هذا)"
+        r"(?:عن الفقيه|عن الكمال|عن البحار|عن الكافي|في حلية الابرار|تبصرة الولي|في بعض النسخ|هذه الصفحة فارغة|اين صفحه در كتاب اصلي|كتابنا هذا|مجمع الزوائد|الدر المنثور|شواهد التنزيل|تخريج الحديث|الحسين بن الحكم[-\s]+المولف)"
     )
 )
 _ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
@@ -653,6 +653,72 @@ def _build_stage2_pillar_context(
         (("صفوان بن يحيي",), "صفوان بن يحيى"),
         (("محمد بن الحسن بن احمد بن الوليد", "ابن الوليد"), "محمد بن الحسن بن أحمد بن الوليد"),
         (("زرارة بن اعين", "زرارة"), "زرارة بن أعين"),
+        # Canonical extant primary book compilers transmitted through by later books (e.g. 15084, 27035, 16054)
+        (
+            (
+                "محمد بن يعقوب الكليني",
+                "محمد بن يعقوب الكليني تعالي",
+                "ابو جعفر محمد بن يعقوب الكليني",
+                "ابي جعفر محمد بن يعقوب الكليني",
+                "الكليني",
+            ),
+            "محمد بن یعقوب الکلینی",
+        ),
+        (
+            (
+                "محمد بن علي بن الحسين بن موسي بن بابويه",
+                "محمد بن علي بن الحسين بن موسي بن بابويه القمي",
+                "ابو جعفر محمد بن علي بن الحسين بن موسي بن بابويه",
+                "ابي جعفر محمد بن علي بن الحسين بن موسي بن بابويه",
+                "ابو جعفر محمد بن علي بن الحسين بن بابويه",
+                "ابي جعفر محمد بن علي بن الحسين بن بابويه",
+                "محمد بن علي بن بابويه",
+                "الشيخ الصدوق",
+            ),
+            "محمد بن علي بن بابويه أبو جعفر",
+        ),
+        (
+            (
+                "علي بن الحسين بن موسي بن بابويه",
+                "علي بن الحسين بن بابويه",
+                "علي بن بابويه",
+            ),
+            "علي بن الحسين بن موسى بن بابويه",
+        ),
+        (
+            (
+                "جعفر بن محمد بن قولويه",
+                "ابو القاسم جعفر بن محمد بن قولويه",
+                "ابي القاسم جعفر بن محمد بن قولويه",
+                "جعفر بن محمد بن قولويه القمي",
+            ),
+            "جعفر بن محمد بن قولويه",
+        ),
+        (
+            (
+                "محمد بن ابراهيم النعماني",
+                "ابو عبد الله محمد بن ابراهيم النعماني",
+                "ابي عبد الله محمد بن ابراهيم النعماني",
+            ),
+            "محمد بن إبراهيم النعماني",
+        ),
+        (
+            (
+                "محمد بن محمد بن النعمان",
+                "ابو عبد الله محمد بن محمد بن النعمان",
+                "المفيد ابو عبد الله محمد بن محمد بن النعمان",
+                "الشيخ المفيد",
+            ),
+            "محمد بن محمد بن النعمان",
+        ),
+        (
+            (
+                "احمد بن محمد بن خالد",
+                "احمد بن محمد بن خالد البرقي",
+                "احمد بن ابي عبد الله البرقي",
+            ),
+            "أحمد بن محمد بن خالد البرقي",
+        ),
     ]
     for forms, canon_like in pillar_specs:
         root = _find_person_root(canon_like)
@@ -784,8 +850,18 @@ def _resolve_node_against_persons(
     if norm in pillar_ctx.unanimous_pillars:
         root = pillar_ctx.unanimous_pillars[norm]
         return root, "resolved", [root], "unanimous_pillar", False, None
+    # Post-329 AH compilations opening with bare `محمد بن يعقوب` at upper link (pos <= 2)
+    # are transmitting from al-Kulayni (compiler of al-Kafi, d. 329 AH).
+    if (
+        norm == _n("محمد بن يعقوب")
+        and position <= 2
+        and (COMPILER_DEATH_AH.get(source_book_id) or 0) > 329
+        and _n("محمد بن يعقوب الكليني") in pillar_ctx.unanimous_pillars
+    ):
+        root = pillar_ctx.unanimous_pillars[_n("محمد بن يعقوب الكليني")]
+        return root, "resolved", [root], "post_329_kulayni_compiler", False, None
     if norm in pillar_ctx.qummi_pillars and source_book_id in _QUMMI_COMPILATION_BOOK_IDS:
-        root = pillar_ctx.qummi_pillars[norm]
+        root = pillar_ctx.unanimous_pillars.get(norm) or pillar_ctx.qummi_pillars[norm]
         return root, "resolved", [root], "compiler_qummi_pillar", False, None
 
     ranked, matched_form = lookup.candidates_for(norm)
@@ -947,11 +1023,13 @@ def _extract_book_stage2(
             if base_layer == "primary_text" and not piece.marked:
                 base_layer = "unmarked_text"
 
-            # Report-level layer overrides (author commentary, embedded letters)
+            # Report-level layer overrides (author commentary, embedded letters, modern takhrij)
             layer = base_layer
             if layer in ("primary_text", "unmarked_text"):
                 if sid in _SADUQ_COMMENTARY_BOOK_IDS and _AUTHOR_COMMENTARY_RE.search(chunk_head_sv):
                     layer = "author_commentary"
+                elif sid == "86698" and _EDITORIAL_ISNAD_JUNK_RE.search(_n(chunk_text[:320])):
+                    layer = "editorial_supplement"
                 elif sid in ("27045", "15084", "15220") and _EMBEDDED_LETTER_RE.search(chunk_head_sv) and not _ISNAD_SIGNAL_RE.search(chunk_head_sv[:180]):
                     layer = "embedded_letter"
 
