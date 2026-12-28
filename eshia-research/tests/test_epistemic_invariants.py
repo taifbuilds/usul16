@@ -176,6 +176,57 @@ def test_eight_category_discourse_classification_and_negative_controls() -> None
         assert seg["transmitted_matn_raw"] == pure_matn
 
 
+def test_nested_transmitter_commentary_kalam_al_rawi_and_parallel_boundary_consistency() -> None:
+    # 1. Istibsar 4:172 #652 (istibsar-5079): THREE speakers (Imam -> Abu 'Ali Ibn Sama'a -> Shaykh al-Tusi)
+    s_ist = segment_hadith_discourse(
+        "11002",
+        "مات مولى لحمزة بن عبد المطلب عليه‌السلام فدفع رسول الله صلى‌الله‌عليه‌وآله ميراثه إلى بنت حمزة ، "
+        "قال أبو علي الحسن بن محمد بن سماعة هذه الرواية تدل على أنه لم يكن للمولى بنت كما تروي العامة وأن المرأة أيضا ترث الولاء ليس كما يروون العامة. "
+        "قال محمد بن الحسن : هذا الخبر يدل على أن البنت ترث من ميراث المولى كما يرث الابن وهو الأظهر من مذهب أصحابنا.",
+    )
+    assert s_ist["has_inline_compiler_commentary"] is True
+    assert s_ist["transmitted_matn_raw"].endswith("إلى بنت حمزة")
+    assert "قال أبو علي" not in s_ist["transmitted_matn_raw"]
+    assert len(s_ist["compiler_commentary"]) == 2
+    assert s_ist["compiler_commentary"][0]["layer_type"] == "kalam_al_rawi"
+    assert "أبو علي الحسن بن محمد بن سماعة" in s_ist["compiler_commentary"][0]["speaker_ar"]
+    assert s_ist["compiler_commentary"][1]["layer_type"] == "kalam_al_musannif"
+    assert "الطوسي" in s_ist["compiler_commentary"][1]["speaker_ar"]
+
+    # 2. Tahdhib 9:331 #1191 (tahdhib-12518): MUST NOT leave `قال أبو علي :` stranded on matn!
+    s_tah = segment_hadith_discourse(
+        "10083",
+        "مات مولى لحمزة بن عبد المطلب رضي‌الله‌عنه فدفع رسول الله صلى‌الله‌عليه‌وآله ميراثه إلى بنت حمزة رضي‌الله‌عنه. "
+        "قال أبو علي : هذه الرواية تدل على انه لم يكن للمولى بنت كما تروي العامة وإن المرأة أيضا ترث الولاء ليس كما يرون العامة.",
+    )
+    assert s_tah["has_inline_compiler_commentary"] is True
+    assert s_tah["transmitted_matn_raw"].endswith("بنت حمزة رضي\u200cالله\u200cعنه.")
+    assert "قال أبو علي" not in s_tah["transmitted_matn_raw"]
+    assert s_tah["compiler_commentary"][0]["layer_type"] == "kalam_al_rawi"
+    assert "أبو علي" in s_tah["compiler_commentary"][0]["speaker_ar"]
+
+    # 3. al-Kafi 7:135 (alkafi-13581): Same Ibn Sama'a gloss inside al-Kafi (`قال الحسن فهذه الرواية تدل...`)
+    s_kafi = segment_hadith_discourse(
+        "11005",
+        "مات مولى لحمزة بن عبد المطلب فدفع رسول الله ص ميراثه إلى ابنة حمزة. "
+        "قال الحسن فهذه الرواية تدل على أنه لم يكن للمولى ابنة كما تروي العامة وأن المرأة أيضا ترث الولاء.",
+    )
+    assert s_kafi["has_inline_compiler_commentary"] is True
+    assert s_kafi["transmitted_matn_raw"] == "مات مولى لحمزة بن عبد المطلب فدفع رسول الله ص ميراثه إلى ابنة حمزة."
+    assert s_kafi["compiler_commentary"][0]["layer_type"] == "kalam_al_rawi"
+
+    # 4. al-Fadl b. Shadhan's chronological rijal critique (tahdhib-12519 / istibsar-5081)
+    s_fadl = segment_hadith_discourse(
+        "10083",
+        "أخبرك فيها بقضاء علي بن أبي طالب عليه‌السلام جعل للبنت النصف وللمرأة الثمن وما بقي رد على البنت ولم يعط الموالي شيئا. "
+        "قال الفضل : وهذا الخبر أصح مما رواه سلمة بن كهيل لان سلمة لم يدرك عليا عليه‌السلام وسويدا قد أدرك عليا عليه‌السلام.",
+    )
+    assert s_fadl["has_inline_compiler_commentary"] is True
+    assert "قال الفضل" not in s_fadl["transmitted_matn_raw"]
+    assert s_fadl["compiler_commentary"][0]["layer_type"] == "kalam_al_rawi"
+    assert "الفضل" in s_fadl["compiler_commentary"][0]["speaker_ar"]
+
+
 # --- 2. Six Automated Epistemological Invariants --------------------------------------
 
 
@@ -505,3 +556,201 @@ def test_invariant_6_compiler_commentary_cannot_increase_hadith_evidence() -> No
         proposition_queries=["محمول على التقية"],
     )
     assert ledger["proposition_verification"]["verified_matching_witness_count"] == 0
+
+
+# --- 3. Permanent Regression Suite from the 300-Case Dev Split Repairs -----------------
+
+
+def test_dev300_regression_commentary_nested_jurists_and_fadl_ibn_rabi_negative() -> None:
+    # 1. Footnote marker + proclitic `ب` before `هذا الحديث` (`tahdhib-10446` pattern)
+    s_10446 = segment_hadith_discourse(
+        "10083",
+        "سألته عن رجل خير امرأته فاختارت نفسها بانت منه؟ قال : لا انما هذا شئ كان لرسول الله خاصة "
+        "[١]قال الحسن بن سماعة وبهذا الحديث نأخذ في الخيار.",
+    )
+    assert s_10446["has_inline_compiler_commentary"] is True
+    assert "قال الحسن بن سماعة" not in s_10446["transmitted_matn_raw"]
+    assert s_10446["compiler_commentary"][0]["layer_type"] == "kalam_al_rawi"
+
+    # 2. Nested jurist citations inside al-Tusi's `kalam_al_musannif` (`tahdhib-10268` & `tahdhib-12622` patterns)
+    s_12622 = segment_hadith_discourse(
+        "10083",
+        "انه كان يورث المجوسي إذا تزوج بامه وابنته من وجهين. "
+        "قال محمد بن الحسن : قد اختلفت اصحابنا في ميراث المجوسي. "
+        "فقال يونس بن عبد الرحمان وكثير ممن تبعه من المتأخرين : انه لا يورث الا من جهة النسب والسبب "
+        "وقال الفضل بن شاذان وقوم من المتأخرين ممن تبعوه على : انه يورث من جهة النسب على كل حال.",
+    )
+    assert s_12622["has_inline_compiler_commentary"] is True
+    assert s_12622["transmitted_matn_raw"] == "انه كان يورث المجوسي إذا تزوج بامه وابنته من وجهين."
+    layer_types = [l["layer_type"] for l in s_12622["compiler_commentary"]]
+    assert "kalam_al_musannif" in layer_types
+    assert "kalam_al_rawi" in layer_types
+
+    # 3. Hard negative control (`tahdhib-5521`): Abbasid vizier al-Fadl b. al-Rabi' speaking to Imam al-Kazim
+    s_5521 = segment_hadith_discourse(
+        "10083",
+        "وآخر عهدي بابي انه دخل على الفضل بن الربيع وعليه ثوبان وساج فقال الفضل بن الربيع : "
+        "يا ابا الحسن ان لنا بك اسوة انت مفرد للحج وانا مفرد فقال له ابي : لا ما انا مفرد انا متمتع.",
+    )
+    assert s_5521["has_inline_compiler_commentary"] is False
+
+
+def test_dev300_regression_align_isnads_matn_variants_marfu_chrono_and_stage2_tier_a() -> None:
+    from eshia_research.mcp.audit import (
+        _build_hadith_methodology_comparison,
+        detect_chain_chronological_anomalies,
+    )
+    from eshia_research.models import HadithGrading, PersonGeneration, StagedChain, StagedChainNode, StagedReport
+    from eshia_research.scholarly_reasoning import align_parallel_isnads, compare_parallel_matns
+
+    # A. Parallel isnad alignment on `وبهذا الإسناد` vs mashyakha abbreviation & pronominal `أبيه`
+    al_backref = align_parallel_isnads(
+        [
+            {
+                "witness_uid": "tahdhib-234",
+                "non_masum_links": [
+                    {"position": 0, "surface_form": "وبهذا الاسناد", "cluster_root_person_id": None, "canonical_name_ar": None},
+                    {"position": 1, "surface_form": "الحسين بن سعيد", "cluster_root_person_id": 3406, "canonical_name_ar": "الحسين بن سعيد"},
+                    {"position": 2, "surface_form": "زرارة", "cluster_root_person_id": 4945, "canonical_name_ar": "زرارة"},
+                ],
+            },
+            {
+                "witness_uid": "istibsar-228",
+                "non_masum_links": [
+                    {"position": 0, "surface_form": "الحسين", "cluster_root_person_id": 3406, "canonical_name_ar": "الحسين بن سعيد"},
+                    {"position": 1, "surface_form": "زرارة", "cluster_root_person_id": 4945, "canonical_name_ar": "زرارة"},
+                ],
+            },
+        ]
+    )
+    assert any(d["discrepancy_type"] == "upper_tariq_referenced_vs_abbreviated" for d in al_backref["discrepancies"])
+
+    # B. Structured matn_variants including polarity shifts (`لا` omitted/added) and verb inflections
+    mv = compare_parallel_matns(
+        [
+            ("tahdhib-34", "سألت الرضا عليه السلام عن القيء والرعاف والمدة أتنقض الوضوء أم لا؟ قال : لا تنقض شيئا."),
+            ("istibsar-265", "سألت الرضا عليه السلام عن القيء والرعاف والمدة أينقض الوضوء أم لا؟ قال : ينقض شيئا."),
+        ]
+    )
+    assert mv["has_matn_variants"] is True
+    assert len(mv["polarity_or_negation_differences"]) >= 1
+
+    # C. Marfu' in `transmission_phrase` (even on an Imam node) & compound `raw_token` (`عمن ذكره`)
+    mc = _build_hadith_methodology_comparison(
+        [
+            {
+                "chain_number": 1,
+                "nodes": [
+                    {"position": 0, "raw_token": "الحسين بن محمد", "transmission_phrase": None, "node_type": "named_narrator", "effective_resolution": {"status": "resolved"}},
+                    {"position": 1, "raw_token": "محمد بن علي", "transmission_phrase": "عن", "node_type": "named_narrator", "effective_resolution": {"status": "resolved"}},
+                    {"position": 2, "raw_token": "عن أبي عبد الله ع", "transmission_phrase": "رفعه", "node_type": "imam", "effective_resolution": {"status": "resolved"}},
+                ],
+            }
+        ],
+        [HadithGrading(grader_key="majlisi", author_name_en="al-Majlisi", grade_ar="مرفوع", grade_en="Marfu'")],
+    )
+    assert mc["is_formally_connected"] is False
+    assert len(mc["anonymous_intermediaries"]) >= 1
+
+    # D. Boroujerdi tabaqat chronological chasm (>=3 generations) & terminal Ma'sum surface inference (`رأيت أمير المؤمنين ع`)
+    anoms = detect_chain_chronological_anomalies(
+        [
+            {
+                "chain_number": 1,
+                "nodes": [
+                    {
+                        "position": 0,
+                        "raw_token": "حبابة الوالبية",
+                        "transmission_phrase": "عن",
+                        "node_type": "named_narrator",
+                        "effective_resolution": {
+                            "status": "resolved",
+                            "person": {
+                                "person_id": 15536,
+                                "canonical_name_ar": "حبابة الوالبية",
+                                "generation": {"gen_lo": 5, "gen_hi": 5, "method": "propagated"},
+                            },
+                        },
+                        "ranked_resolutions": [],
+                    },
+                    {
+                        "position": 1,
+                        "raw_token": "رأيت أمير المؤمنين ع",
+                        "transmission_phrase": None,
+                        "node_type": "named_narrator",
+                        "effective_resolution": {"status": "text_or_chain_issue", "person": None},
+                        "ranked_resolutions": [],
+                    },
+                ],
+            }
+        ]
+    )
+    assert len(anoms) == 1
+    assert anoms[0]["anomaly_type"] == "generational_chasm_inqaṭa"
+    assert anoms[0]["generation_gap"] == 4
+
+    # E. Stage 2 -> al-Kulayni Tier A dependency with unresolved/abbreviated terminal surface + possessive topic fallback
+    db = _build_invariant_fixture_db()
+    db.add_all(
+        [
+            PersonGeneration(person_id=3500, resolver_version="tabaqat_c1", gen_lo=9, gen_hi=9, method="propagated"),
+            PersonGeneration(person_id=8546, resolver_version="tabaqat_c1", gen_lo=5, gen_hi=5, method="ashab_anchor"),
+        ]
+    )
+    b_irshad = Book(source_book_id="27035", title_original="الإرشاد", title_normalised=norm("الإرشاد"), source_url="https://lib.eshia.ir/27035")
+    db.add(b_irshad)
+    db.flush()
+    sr = StagedReport(
+        id=999001,
+        source_book_id="27035",
+        tier="1B",
+        layer="primary_text",
+        compiler_death_ah=413,
+        volume=2,
+        start_page=300,
+        end_page=300,
+        isnad_raw="أخبرني أبو القاسم عن محمد بن يعقوب عن أحمد بن محمد بن عيسى عن علي بن يقطين",
+        matn_raw="سألت أبا الحسن ع عن المال الذي لا يعمل به ولا يقلب قال يلزمه الزكاة في كل سنة إلا أن يسبك.",
+        matn_norm=norm("سألت أبا الحسن ع عن المال الذي لا يعمل به ولا يقلب قال يلزمه الزكاة في كل سنة إلا أن يسبك."),
+        source_url="https://lib.eshia.ir/27035/2/300",
+    )
+    db.add(sr)
+    db.flush()
+    sc = StagedChain(staged_report_id=sr.id, chain_index=0, opening_type="full", isnad_raw=sr.isnad_raw or "")
+    db.add(sc)
+    db.flush()
+    db.add_all(
+        [
+            StagedChainNode(staged_chain_id=sc.id, position=0, surface_form="أبو القاسم", surface_norm=norm("أبو القاسم"), resolution_status="unresolved", is_gap=False),
+            StagedChainNode(staged_chain_id=sc.id, position=1, surface_form="محمد بن يعقوب", surface_norm=norm("محمد بن يعقوب"), resolved_person_id=16355, resolution_status="resolved", is_gap=False),
+            StagedChainNode(staged_chain_id=sc.id, position=2, surface_form="أحمد بن محمد", surface_norm=norm("أحمد بن محمد"), resolution_status="unresolved", is_gap=False),
+            StagedChainNode(staged_chain_id=sc.id, position=3, surface_form="علي ابن يقطين", surface_norm=norm("علي ابن يقطين"), resolution_status="unresolved", is_gap=False),
+        ]
+    )
+    h_shaf = Hadith(
+        public_id="alkafi-9991",
+        book_id=1,
+        sequence_in_book=99,
+        sequence_in_page=1,
+        volume_start=8,
+        page_start=1,
+        volume_end=8,
+        page_end=1,
+        isnad_raw="محمد بن يحيى عن أبي عبد الله ع",
+        isnad_normalised=norm("محمد بن يحيى عن أبي عبد الله ع"),
+        matn_raw="إنما شفاعتي لأهل الكبائر من أمتي.",
+        matn_normalised=norm("إنما شفاعتي لأهل الكبائر من أمتي."),
+        full_text_raw="إنما شفاعتي لأهل الكبائر من أمتي.",
+        full_text_normalised=norm("إنما شفاعتي لأهل الكبائر من أمتي."),
+        source_url="https://lib.eshia.ir/11005/8/1",
+    )
+    db.add(h_shaf)
+    db.flush()
+    rebuild_fts_indexes(db, tables=[FTS_HADITHS_TABLE])
+    db.commit()
+
+    wl_st = compute_witness_ledger(db, witness_ids=["staged:27035:2:300:999001", "alkafi-5780"], mode="conservative")
+    assert wl_st["independent_witness_count"] == 1
+
+    tc_shaf = query_topic_hadiths(db, queries=["شفاعتنا لأهل الكبائر من أمتي"])
+    assert tc_shaf["coverage_ledger"]["deduplication"]["raw_matched_reports"] == 1

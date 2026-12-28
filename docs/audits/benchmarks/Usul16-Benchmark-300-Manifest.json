@@ -1,0 +1,57 @@
+{
+  "benchmark_version": "Usul16-300-v1",
+  "total_cases": 300,
+  "dev_cases": 150,
+  "held_out_cases": 150,
+  "engine_freeze_sha256": "dc93a20f68ea0160a4162a662c823c6f081f158d992cbd787a13f4ab3da9170f",
+  "engine_python_file_count": 90,
+  "dev_split_sha256": "8c14aefafa2d974318cd3f4ed17fbe5e1c46228381134275bb1bbc136f940dbf",
+  "held_out_split_sha256": "ec508b0e6574d54a7977d55346284811ee243f83a428b91d81d3b42854d6359d",
+  "categories": {
+    "narrator_identity_and_homonyms": {
+      "total": 40,
+      "dev": 20,
+      "held_out": 20
+    },
+    "chain_reconstruction_and_omitted_links": {
+      "total": 40,
+      "dev": 20,
+      "held_out": 20
+    },
+    "transmission_independence": {
+      "total": 40,
+      "dev": 20,
+      "held_out": 20
+    },
+    "compiler_and_transmitter_commentary": {
+      "total": 40,
+      "dev": 20,
+      "held_out": 20
+    },
+    "rijal_attribution_and_conflicting_evaluations": {
+      "total": 35,
+      "dev": 18,
+      "held_out": 17
+    },
+    "textual_variants_and_interpolation": {
+      "total": 35,
+      "dev": 17,
+      "held_out": 18
+    },
+    "methodological_disagreements": {
+      "total": 30,
+      "dev": 15,
+      "held_out": 15
+    },
+    "semantic_retrieval_and_counterevidence": {
+      "total": 25,
+      "dev": 13,
+      "held_out": 12
+    },
+    "historical_and_chronological_impossibilities": {
+      "total": 15,
+      "dev": 7,
+      "held_out": 8
+    }
+  }
+}

@@ -90,7 +90,7 @@ _META_COMPILER_DISCOURSE_RE = re.compile(
         r"(?:ايضا\s+|كلها\s+|كله\s+|و\s*ان\s+كان\s+|و\s*الذي\s+تقدم\s+|و\s*ما\s+يجري\s+مجراهما\s+)?"
         r"(?:مرسل|مرسلة|مرسلان|مرسلتان|شاذ|شاذة|مقطوع|موقوف|ضعيف|ضعيفة|متروك|متروكة|منسوخ|منسوخة|"
         r"محمول|محمولة|محمولان|محمولتان|نحمله|نحملها|لا\s+ينافي|لا\s+تنافي|لا\s+يعارض|لا\s+يعارضان|لا\s+تعارض|"
-        r"لا\s+يعمل\s+ب|لا\s+حجة\s+في|ليس\s+فيه|مخالف|مخالفة|موافق|موافقة|يحتمل|تحتمل|مختص|مختصة|"
+        r"لا\s+يعمل\s+ب|لا\s+حجة\s+في|ليس\s+فيه|لا\s+شبهة\s+في|اصح\s+مما|يقضي\s+علي|مخالف|مخالفة|موافق|موافقة|يحتمل|تحتمل|مختص|مختصة|مخصوص|مخصوصة|"
         r"يدل|يدلان|تدل|دال|دالة|صريح|نظير|وهم\s+من|ظاهره|ورد|وردت|انما\s+ورد)\b|"
         # B. Haml (`فمحمول على...`, `وهذا محمول على...`, `وهذا نحمله على...`, `ثم لو صح ذلك كان محمولا...`)
         r"(?:و|ف)?\s*(?:هذا\s+|ذلك\s+|كل\s+ذلك\s+|فانه\s+|انه\s+|فهو\s+|وهو\s+)?(?:محمول|محمولة|محمولان|محمولتان)\s+علي\b|"
@@ -101,17 +101,17 @@ _META_COMPILER_DISCOURSE_RE = re.compile(
         r"(?:و|ف)?\s*(?:اذا|متي)\s+ثبت(?:ت)?\s+هذه\s+الاخبار\s+حملنا\b|"
         # C. Jam' 'urfi / non-contradiction (`فلا ينافي...`, `ولا ينافي...`, `فلا تنافي بين...`, `فليس بمناف/ينافي...`)
         r"(?:و|ف)?\s*لا\s+(?:ينافي|تنافي)(?:\s+بين|\s+ذلك|\s+هذا|\s+هذه|\s+هذين|\s+هاتين|\s+الخبر|\s+الخبرين|\s+الاخبار|\s+ما\b)|"
-        r"(?:و|ف)?\s*ليس\s+(?:بمناف\b|ينافي\b|تنافي\b|بين\s+هذ(?:ا|ه|ين|اتين)\b|في\s+هذ(?:ا|ه)\s+(?:الخبر|الاخبار|الرواية)|هذا\s+الخبر\s+منافيا|بينهما\s+تناف)|"
+        r"(?:قيل\s+له\s*:?\s*)?(?:و|ف)?\s*ليس\s+(?:بمناف\b|ينافي\b|تنافي\b|بين\s+(?:هذا|هذه|هذين|هاتين)\b|في\s+(?:هذا|هذه|هذين|هذان|هاتين)\s+(?:الخبر|الخبرين|الخبران|الاخبار|الرواية|الروايتين|الروايات)|هذا\s+الخبر\s+منافيا|بينهما\s+تناف)|"
         r"(?:و|ف)?\s*كذلك\s+(?:سائر|ساير)\s+(?:الاخبار|الروايات)\s+التي\s+وردت\b|"
         # D. Ta'wil / wajh / murad (`والوجه في...`, `فالوجه فيه...`, `فما تتضمن هذه الأخبار...`, `قلنا معنى هذا الخبر...`)
-        r"(?:و|ف|لان|و\s*لان)?\s*(?:الوجه|المعني|التاويل)\s+في(?:\s+هذ(?:ا|ه|ين|اتين)|\s+ذلك|\s+تلك|\s+الجمع|\s+الرواية|\s+الخبر|ه|ها)\b|"
+        r"(?:و|ف|لان|و\s*لان)?\s*(?:الوجه|المعني|التاويل)(?:\s+(?:الاخر|الثاني|الاول))?\s+في(?:\s+(?:هذا|هذه|هذين|هاتين)|\s+ذلك|\s+تلك|\s+الجمع|\s+الرواية|\s+الروايتين|\s+الخبر|\s+الخبرين|\s+الاخبار|ه|ها)\b|"
         r"(?:و|ف|لان|و\s*لان)?\s*(?:المراد|معني)\s+(?:بقوله|بهذا\s+الخبر|بهذه\s+الاخبار|بهذه\s+الرواية|هذا\s+الخبر|هذه\s+الاخبار|بهذه\s+الروايات)\b|"
         r"(?:و|ف|لان)?\s*(?:ما|اما\s+ما)\s+(?:تضمن|يتضمن|تتضمن|يتمضن|تضمنه|يتضمنه)(?:\s+صدر)?\s+هذ(?:ا|ه|ين|ان)\s+(?:الخبر|الخبران|الخبرين|الاخبار|الحديث|الرواية|الروايات)\b|"
-        r"(?:لان|و\s*لان|اذ)\s+هذ(?:ا|ه)\s+(?:الخبر|الرواية|الاخبار)\s+(?:محمول|محمولة|مرسل|مرسلة|ورد|وردت|موافق|موافقة|شاذ|مخالف|يدل|تدل)\b|"
-        r"لانه\s+ليس\s+في\s+هذ(?:ا|ه)\s+(?:الخبر|الاخبار|الرواية)\b|"
+        r"(?:لان|و\s*لان|اذ)\s+هذ(?:ا|ه)\s+(?:الخبر|الرواية|الاخبار)\s+(?:محمول|محمولة|مرسل|مرسلة|ورد|وردت|موافق|موافقة|شاذ|مخالف|مختص|مختصة|مخصوص|مخصوصة|يدل|تدل)\b|"
+        r"لانه\s+ليس\s+في\s+(?:هذا|هذه|هذين|هاتين)\s+(?:الخبر|الخبرين|الاخبار|الرواية|الروايتين)\b|"
         r"(?:و|ف)?\s*يحتمل\s+(?:ايضا\s+)?(?:هذ(?:ا|ه)\s+(?:الخبر|الاخبار|الرواية)|ان\s+يكون\s+(?:المراد|هذا\s+الخبر|اراد\s+بقوله|وهم\s+الراوي))\b|"
         r"(?:و|ف)?\s*لولا\s+ان\s+المراد\s+ب(?:قوله|الاول|هذا\s+الخبر|الخبر)\b|"
-        r"قوله(?:\s+عليه\s+السلام|\s+ع)?\s*:\s*[^\n]{2,120}\s+(?:محمول\s+علي|المراد\s+به|فالمراد\s+به|فالوجه\s+فيه|فانما\s+اراد\s+به|انما\s+اراد\s+به)\b|"
+        r"قوله(?:\s+عليه\s+السلام|\s+ع)?\s*:\s*[^\n]{2,120}?\s+(?:محمول\s+علي|المراد\s+به|فالمراد\s+به|فالوجه\s+فيه|فانما\s+اراد\s+به|انما\s+اراد\s+به)\b|"
         r"قلنا\s*:?\s*(?:ما\s+(?:تضمن|يتضمن|تتضمن|يتمضن)|معني\s+هذا\s+الخبر|الوجه\s+في|المراد\s+ب|هذا\s+الخبر|هذه\s+الاخبار)\b|"
         r"فان\s+قيل\s*:?\s*(?:كيف|فما\s+الوجه|فان\s+رويتم|ما\s+معني|قد\s+روي)\b|"
         r"(?:و|ف)?\s*ليس\s+لاحد\s+ان\s+(?:يقول|يعترض|يحتج|يتعلق)\b|"
@@ -137,6 +137,54 @@ _UNPUNCTUATED_USULI_FORMULA_RE = re.compile(
         r"(?:ف|و)\s*هذا\s+الخبر\s+مخالف\s+لاجماع\s+(?:الفرقة|الطائفة)\b|"
         r"(?:ف|و)\s*الوجه\s+في\s+هذ(?:ا|ه|ين)\s+(?:الخبر|الاخبار|الخبرين|الرواية)\b"
         r")"
+    )
+)
+
+# 5. Inline transmitter / sub-compiler commentary (`kalam_al_rawi`, e.g. Ibn Sama'a,
+#    al-Fadl b. Shadhan, Safwan, Abu Ahmad, al-Saduq quoted in Tahdhib) across ALL books.
+_WORD_AR = r"[\u0621-\u064a\u06a9\u06cc]+"
+_PATRONYM_UNIT = rf"(?:(?:عبد|ابي|ابو)\s+)?{_WORD_AR}"
+_ANTHROPONYM_SPEAKER_PAT = (
+    r"(?:"
+    rf"ابو\s+{_WORD_AR}(?:\s+{_WORD_AR}(?:\s+(?:بن|ابن)\s+{_PATRONYM_UNIT}){{1,3}})?|"
+    rf"ابن\s+(?:ابي\s+)?{_WORD_AR}|"
+    rf"{_WORD_AR}\s+(?:بن|ابن)\s+{_PATRONYM_UNIT}(?:\s+(?:بن|ابن)\s+{_PATRONYM_UNIT}){{0,3}}(?:\s+ابو\s+{_WORD_AR})?|"
+    r"الحسن|الفضل|صفوان|يونس|الجزري"
+    r")"
+)
+_TRANSMITTER_COMMENTARY_RE = re.compile(
+    _n(
+        rf"(?<=[.؟!»)\]\n،؛:-])\s*(?:\[[0-9]+\]\s*)?(?=(?:و|ف)?\s*قال\s+(?P<speaker>{_ANTHROPONYM_SPEAKER_PAT})\s*"
+        r"(?::\s*|\s+)"
+        r"(?:"
+        r"(?:[وفب]\s*)*(?:هذا|هذه|هذان|هاتان)\s+(?:الخبر|الاخبار|الرواية|الروايات|الحديث|الكلام\s+سقط|عندي\b)|"
+        r"(?:و|ف)?\s*(?:به|بها)\s+(?:ناخذ|ياخذ|نعمل|يعمل)\b|"
+        r"(?:و|ف)?\s*(?:ان\s+العمل\s+علي|العمل\s+علي\s+الخبر|ليس\s+ناخذ\s+بقول|لا\s+ناخذ\s+بقول|قد\s+روي\s+هذه\s+الرواية|"
+        r"اخذت\s+هذا\s+الحديث\s+من\s+كتاب|التجديد\s+علي\s+المعني|يعني\s+ابن\s+ابي\s+عمير|قال\s+جميل\s*:\s*و\s*تفسير\s+ذلك)"
+        r"))"
+    )
+)
+_NESTED_RAWI_INSIDE_COMMENTARY_RE = re.compile(
+    _n(
+        rf"(?:^|[.؟!»)\]\n،؛-]|\s+(?=(?:و|ف)\s*قال\s+))\s*(?P<quote>(?:و|ف)?\s*قال\s+(?P<speaker>{_ANTHROPONYM_SPEAKER_PAT})"
+        rf"(?:\s+و\s*(?:كثير|قوم|جماعة)[^:.\n]{{0,65}})?\s*(?::\s*|\s+(?:(?:[وفب]\s*)*(?:هذا|هذه)\s+(?:الخبر|الحديث|الرواية)|ان\s+العمل\s+علي|انه\s+))[^\n.]{{6,260}})"
+    )
+)
+_STRANDED_SPEAKER_PREFIX_RE = re.compile(
+    _n(
+        rf"(?:^|[.؟!»)\]\n،؛-])\s*(?P<prefix>(?:و|ف)?\s*قال\s+(?P<speaker>{_ANTHROPONYM_SPEAKER_PAT})\s*:\s*)$"
+    )
+)
+_EXCLUDED_RAWI_SPEAKER_RE = re.compile(
+    _n(
+        r"^(?:ابو\s+عبد\s+الله|ابو\s+جعفر(?:\s+بن\s+بابويه)?|ابو\s+الحسن|ابو\s+ابراهيم|ابو\s+محمد|"
+        r"رسول\s+الله|امير\s+المومنين|النبي|الله|الشيخ|الكليني|محمد\s+بن\s+الحسن|محمد\s+بن\s+يعقوب|مصنف)|"
+        r"\b(?:قلت|فقلت|فقال|وقال|قال|سالت|وسالت|الشاعر|الصحابة|الرجل|عليه|صلي)\b"
+    )
+)
+_LATER_MASUM_REPLY_RE = re.compile(
+    _n(
+        r"\b(?:فقال|قال)\s+(?:ابو\s+عبد\s+الله|ابو\s+جعفر|ابو\s+الحسن|ابو\s+ابراهيم|رسول\s+الله|امير\s+المومنين|عليه\s+السلام|له\s+ع\b)"
     )
 )
 
@@ -273,6 +321,35 @@ def segment_hadith_discourse(
     best_norm_cut: int | None = None
     best_norm_comment_start: int | None = None
     best_layer_type = "kalam_al_musannif"
+    best_rawi_speaker_norm: str | None = None
+
+    # Check anthroponymic transmitter commentary (`kalam_al_rawi`) across ALL books (including al-Kafi)
+    _chained_qala_re = re.compile(
+        _n(rf"(?:^|\s)(?P<outer>قال\s+{_ANTHROPONYM_SPEAKER_PAT})\s*[.،:؛-]?\s*$")
+    )
+    for m_rawi in _TRANSMITTER_COMMENTARY_RE.finditer(norm_text):
+        if m_rawi.start() < 8:
+            continue
+        sp_norm = (m_rawi.group("speaker") or "").strip()
+        if not sp_norm or _EXCLUDED_RAWI_SPEAKER_RE.search(sp_norm):
+            continue
+        if _LATER_MASUM_REPLY_RE.search(norm_text[m_rawi.end() + 10 :]):
+            continue
+        cut_pos = m_rawi.start()
+        start_pos = m_rawi.end()
+        # If immediately preceded by an unpunctuated outer `قال محمد بن أحمد بن يحيى` chain lead, include it
+        m_outer = _chained_qala_re.search(norm_text[:cut_pos])
+        if m_outer and m_outer.start("outer") >= 8:
+            outer_sp = m_outer.group("outer")[4:].strip()
+            if not _EXCLUDED_RAWI_SPEAKER_RE.search(outer_sp):
+                cut_pos = m_outer.start("outer")
+                start_pos = m_outer.start("outer")
+                sp_norm = f"{outer_sp} -> {sp_norm}"
+        best_norm_cut = cut_pos
+        best_norm_comment_start = start_pos
+        best_layer_type = "kalam_al_rawi"
+        best_rawi_speaker_norm = sp_norm
+        break
 
     patterns: list[tuple[re.Pattern[str], int, str]] = [
         (_EXPLICIT_COMPILER_HEADER_RE, 2, "kalam_al_musannif"),
@@ -286,10 +363,27 @@ def segment_hadith_discourse(
         for m in rx.finditer(norm_text):
             if m.start() < min_prefix:
                 continue
-            if best_norm_cut is None or m.start() < best_norm_cut:
-                best_norm_cut = m.start()
-                best_norm_comment_start = m.end()
-                best_layer_type = ltype
+            cand_cut = m.start()
+            cand_start = m.end()
+            cand_ltype = ltype
+            cand_sp: str | None = None
+            # Guard against stranding `قال أبو علي :` or `قال الفضل :` at the end of transmitted_matn_raw!
+            if ltype == "kalam_al_musannif" and rx is _META_COMPILER_DISCOURSE_RE:
+                m_pref = _STRANDED_SPEAKER_PREFIX_RE.search(norm_text[:cand_start])
+                if m_pref:
+                    sp_cand = (m_pref.group("speaker") or "").strip()
+                    if sp_cand and not _EXCLUDED_RAWI_SPEAKER_RE.search(sp_cand):
+                        pref_start = m_pref.start("prefix")
+                        if pref_start >= 6:
+                            cand_cut = pref_start
+                            cand_start = pref_start
+                            cand_ltype = "kalam_al_rawi"
+                            cand_sp = sp_cand
+            if best_norm_cut is None or cand_cut < best_norm_cut:
+                best_norm_cut = cand_cut
+                best_norm_comment_start = cand_start
+                best_layer_type = cand_ltype
+                best_rawi_speaker_norm = cand_sp
             break
 
     if best_norm_cut is None or best_norm_comment_start is None:
@@ -303,12 +397,12 @@ def segment_hadith_discourse(
     raw_cut = pos_map[min(best_norm_cut, len(pos_map) - 1)]
     raw_comment_start = pos_map[min(best_norm_comment_start, len(pos_map) - 1)]
 
-    # Keep closing punctuation on `transmitted_matn_raw` if present
+    # Keep sentence-ending punctuation (`.؟!»)]`) on `transmitted_matn_raw`, but strip trailing `,;:-` separators
     while raw_cut < raw_comment_start and raw[raw_cut] in ".؟!»)]":
         raw_cut += 1
 
-    transmitted_raw = raw[:raw_cut].strip()
-    comment_raw = raw[raw_comment_start:].strip()
+    transmitted_raw = raw[:raw_cut].rstrip(" \t\r\n،؛:-")
+    comment_raw = raw[raw_comment_start:].lstrip(" \t\r\n،؛:-")
     if not transmitted_raw or not comment_raw:
         return {
             "has_inline_compiler_commentary": False,
@@ -317,29 +411,113 @@ def segment_hadith_discourse(
             "compiler_commentary": [],
         }
 
-    comment_norm = _n(strip_diacritics(comment_raw))
+    layers: list[dict[str, Any]] = []
     if best_layer_type == "editorial_colophon":
-        subkinds = ["editorial_colophon"]
-        speaker = "ناسخ / تقسيم أجزاء الكتاب"
+        layers.append(
+            {
+                "layer_type": "editorial_colophon",
+                "subkinds": ["editorial_colophon"],
+                "primary_subkind": "editorial_colophon",
+                "speaker_ar": "ناسخ / تقسيم أجزاء الكتاب",
+                "trigger_phrase": " ".join(comment_raw.split()[:6]),
+                "text_raw": comment_raw,
+            }
+        )
+    elif best_layer_type == "kalam_al_rawi":
+        # Check whether the book's own compiler (`قال محمد بن الحسن`, `قال الشيخ`, etc.) speaks after the transmitter gloss
+        c_norm, c_map = _norm_with_offsets(comment_raw)
+        m_next_comp = next(
+            (mc for mc in _EXPLICIT_COMPILER_HEADER_RE.finditer(c_norm) if mc.start() >= 8),
+            None,
+        )
+        if m_next_comp is not None:
+            r_split = c_map[min(m_next_comp.start(), len(c_map) - 1)]
+            r_comp_s = c_map[min(m_next_comp.end(), len(c_map) - 1)]
+            while r_split < r_comp_s and comment_raw[r_split] in ".؟!»)]":
+                r_split += 1
+            rawi_part = comment_raw[:r_split].strip()
+            comp_part = comment_raw[r_comp_s:].strip()
+        else:
+            rawi_part = comment_raw
+            comp_part = ""
+
+        # Extract verbatim diacritized speaker name from `قال <Speaker>` if available
+        rawi_speaker = f"الراوي ({best_rawi_speaker_norm})" if best_rawi_speaker_norm else "الراوي"
+        m_raw_sp = re.match(
+            r"^(?:[وف]\s*)?قَالَ\s+([^:：.،\n]{2,65})|^(?:[وف]?\s*)?قال\s+([^:：.،\n]{2,65})",
+            rawi_part,
+        )
+        if m_raw_sp:
+            cand_raw_sp = (m_raw_sp.group(1) or m_raw_sp.group(2) or "").strip()
+            if best_rawi_speaker_norm and len(cand_raw_sp.split()) >= len(best_rawi_speaker_norm.split()):
+                sp_tokens = cand_raw_sp.split()[: len(best_rawi_speaker_norm.split())]
+                rawi_speaker = f"الراوي: {' '.join(sp_tokens)}"
+
+        rawi_subkinds = ["transmitter_commentary_idraj", *classify_compiler_subkind(_n(strip_diacritics(rawi_part)))]
+        layers.append(
+            {
+                "layer_type": "kalam_al_rawi",
+                "subkinds": rawi_subkinds,
+                "primary_subkind": "transmitter_commentary_idraj",
+                "speaker_ar": rawi_speaker,
+                "trigger_phrase": " ".join(rawi_part.split()[:6]),
+                "text_raw": rawi_part,
+            }
+        )
+        if comp_part:
+            comp_subkinds = classify_compiler_subkind(_n(strip_diacritics(comp_part)))
+            layers.append(
+                {
+                    "layer_type": "kalam_al_musannif",
+                    "subkinds": comp_subkinds,
+                    "primary_subkind": comp_subkinds[0],
+                    "speaker_ar": COMPILER_SPEAKER_BY_BOOK.get(source_book_id, "مصنف الكتاب"),
+                    "trigger_phrase": " ".join(comp_part.split()[:6]),
+                    "text_raw": comp_part,
+                }
+            )
     else:
+        comment_norm = _n(strip_diacritics(comment_raw))
         subkinds = classify_compiler_subkind(comment_norm)
-        speaker = COMPILER_SPEAKER_BY_BOOK.get(source_book_id, "مصنف الكتاب")
-    trigger_words = " ".join(comment_raw.split()[:6])
+        layers.append(
+            {
+                "layer_type": "kalam_al_musannif",
+                "subkinds": subkinds,
+                "primary_subkind": subkinds[0],
+                "speaker_ar": COMPILER_SPEAKER_BY_BOOK.get(source_book_id, "مصنف الكتاب"),
+                "trigger_phrase": " ".join(comment_raw.split()[:6]),
+                "text_raw": comment_raw,
+            }
+        )
+        # Surface any named early transmitter/jurist opinions quoted inside the compiler's discussion
+        c_norm_inner, c_map_inner = _norm_with_offsets(comment_raw)
+        seen_nested_speakers: set[str] = set()
+        for m_nr in _NESTED_RAWI_INSIDE_COMMENTARY_RE.finditer(c_norm_inner):
+            nsp = (m_nr.group("speaker") or "").strip()
+            if not nsp or nsp in seen_nested_speakers or _EXCLUDED_RAWI_SPEAKER_RE.search(nsp):
+                continue
+            seen_nested_speakers.add(nsp)
+            q_s = c_map_inner[min(m_nr.start("quote"), len(c_map_inner) - 1)]
+            q_e = c_map_inner[min(m_nr.end("quote"), len(c_map_inner) - 1)]
+            q_raw = comment_raw[q_s:q_e].strip(" \t\r\n،؛:-")
+            if q_raw:
+                nr_subkinds = ["transmitter_commentary_idraj", *classify_compiler_subkind(_n(strip_diacritics(q_raw)))]
+                layers.append(
+                    {
+                        "layer_type": "kalam_al_rawi",
+                        "subkinds": nr_subkinds,
+                        "primary_subkind": "transmitter_commentary_idraj",
+                        "speaker_ar": f"الراوي (مقتبس في كلام المصنف): {nsp}",
+                        "trigger_phrase": " ".join(q_raw.split()[:6]),
+                        "text_raw": q_raw,
+                    }
+                )
 
     return {
         "has_inline_compiler_commentary": True,
         "transmitted_matn_raw": transmitted_raw,
         "compiler_commentary_raw": comment_raw,
-        "compiler_commentary": [
-            {
-                "layer_type": best_layer_type,
-                "subkinds": subkinds,
-                "primary_subkind": subkinds[0],
-                "speaker_ar": speaker,
-                "trigger_phrase": trigger_words,
-                "text_raw": comment_raw,
-            }
-        ],
+        "compiler_commentary": layers,
     }
 
 

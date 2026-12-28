@@ -33,7 +33,12 @@ from eshia_research.forensic_sweep import (
     _load_teacher_student_priors,
     _programmatic_rijal_join,
 )
-from eshia_research.mcp.audit import _cached_same_person_clusters, _manifest_for_book
+from eshia_research.mcp.audit import (
+    _RAF_OR_IRSAL_PHRASE_RE,
+    _cached_same_person_clusters,
+    _manifest_for_book,
+    infer_fixed_masum_tabaqa,
+)
 from eshia_research.models import (
     Book,
     Chain,
@@ -42,6 +47,7 @@ from eshia_research.models import (
     MashyakhaExpansion,
     MentionResolution,
     Person,
+    PersonGeneration,
     PersonRelation,
     RijalEntry,
     RijalStatement,
@@ -495,10 +501,86 @@ def compute_witness_ledger(
         referenced_pids.add(pid)
 
     persons_by_id: dict[int, Person] = {}
+    gens_by_pid: dict[int, PersonGeneration] = {}
     pid_list = sorted(referenced_pids)
     for i in range(0, len(pid_list), 500):
-        for p in db.scalars(select(Person).where(Person.id.in_(pid_list[i : i + 500]))):
+        chunk_pids = pid_list[i : i + 500]
+        for p in db.scalars(select(Person).where(Person.id.in_(chunk_pids))):
             persons_by_id[p.id] = p
+        for pg_row in db.scalars(select(PersonGeneration).where(PersonGeneration.person_id.in_(chunk_pids))):
+            gens_by_pid[pg_row.person_id] = pg_row
+
+    def _compute_primary_node_chrono_anomalies(p_nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(p_nodes) < 2:
+            return []
+        extracted: list[tuple[int | None, str | None, int, int, str] | None] = []
+        for idx_n, nd in enumerate(p_nodes):
+            pid_c = nd.get("cluster_root_id") or nd.get("rank1_masum_pid")
+            pg_obj = gens_by_pid.get(pid_c) if pid_c is not None else None
+            if pg_obj is not None and pg_obj.gen_lo is not None and pg_obj.gen_hi is not None:
+                p_lbl = nd.get("canonical_name_ar") or (
+                    persons_by_id[pid_c].canonical_name_ar if pid_c in persons_by_id else nd.get("surface_form")
+                )
+                extracted.append((pid_c, p_lbl, int(pg_obj.gen_lo), int(pg_obj.gen_hi), str(pg_obj.method or "")))
+                continue
+            if idx_n == len(p_nodes) - 1 or nd.get("is_masum"):
+                m_inf = infer_fixed_masum_tabaqa(nd.get("surface_form"))
+                if m_inf is not None:
+                    mpid, mcname, mtab = m_inf
+                    extracted.append((mpid, mcname, mtab, mtab, "imam_fixed"))
+                    continue
+            extracted.append(None)
+
+        anoms: list[dict[str, Any]] = []
+        for idx_n in range(len(p_nodes) - 1):
+            s_inf = extracted[idx_n]
+            t_inf = extracted[idx_n + 1]
+            if s_inf is None or t_inf is None:
+                continue
+            s_pid, s_name, s_lo, s_hi, s_m = s_inf
+            t_pid, t_name, t_lo, t_hi, t_m = t_inf
+            if s_m == "conflict" or t_m == "conflict":
+                continue
+            if s_m == "imam_fixed" and t_m == "imam_fixed":
+                continue
+            tp_n = normalise_arabic_persian(p_nodes[idx_n + 1].get("transmission_phrase") or "")
+            if _RAF_OR_IRSAL_PHRASE_RE.search(tp_n):
+                continue
+            if s_lo - t_hi >= 3:
+                anoms.append(
+                    {
+                        "anomaly_type": "generational_chasm_inqaṭa",
+                        "student_position": p_nodes[idx_n].get("position", idx_n),
+                        "student_surface": p_nodes[idx_n].get("surface_form"),
+                        "student_person_id": s_pid,
+                        "student_name_ar": s_name,
+                        "student_tabaqa_interval": [s_lo, s_hi],
+                        "teacher_position": p_nodes[idx_n + 1].get("position", idx_n + 1),
+                        "teacher_surface": p_nodes[idx_n + 1].get("surface_form"),
+                        "teacher_person_id": t_pid,
+                        "teacher_name_ar": t_name,
+                        "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "generation_gap": s_lo - t_hi,
+                    }
+                )
+            elif t_lo - s_hi >= 2:
+                anoms.append(
+                    {
+                        "anomaly_type": "chronological_inversion",
+                        "student_position": p_nodes[idx_n].get("position", idx_n),
+                        "student_surface": p_nodes[idx_n].get("surface_form"),
+                        "student_person_id": s_pid,
+                        "student_name_ar": s_name,
+                        "student_tabaqa_interval": [s_lo, s_hi],
+                        "teacher_position": p_nodes[idx_n + 1].get("position", idx_n + 1),
+                        "teacher_surface": p_nodes[idx_n + 1].get("surface_form"),
+                        "teacher_person_id": t_pid,
+                        "teacher_name_ar": t_name,
+                        "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "inversion_generations": t_lo - s_hi,
+                    }
+                )
+        return anoms
 
     # Pre-compute normalised surface cues for reversible most_probable route priors
     _n_attar = normalise_arabic_persian("محمد بن يحيى")
@@ -521,6 +603,10 @@ def compute_witness_ledger(
     )
     _bn_tok = normalise_arabic_persian("بن")
     _ibn_tok = normalise_arabic_persian("ابن")
+    _n_abd_allah_joined = normalise_arabic_persian("عبدالله")
+    _n_abd_allah_split = normalise_arabic_persian("عبد الله")
+    _amr_waw_tok = normalise_arabic_persian("عمرو")
+    _umar_tok = normalise_arabic_persian("عمر")
     _ortho_cache: dict[str, tuple[int, Person] | None] = {}
 
     def _ortho_normalise(norm_s: str) -> str:
@@ -1114,6 +1200,7 @@ def compute_witness_ledger(
                 "endpoint": ep_summary,
                 "last_named_transmitter": last_named_tx,
                 "anonymous_or_unresolved_intermediaries": anon_links,
+                "chronological_anomalies": _compute_primary_node_chrono_anomalies(primary_nodes),
                 "verified_named_transmission_edges": prefix_edges,
                 "non_masum_links": [
                     {
@@ -1229,12 +1316,19 @@ def compute_witness_ledger(
                         rstatus = "ambiguous"
                     else:
                         rstatus = "unresolved"
+                    rank1_masum_pid: int | None = None
+                    if root is None and top is not None and top.person_id is not None:
+                        tp_obj = persons_by_id.get(top.person_id)
+                        if tp_obj is not None and tp_obj.kind == "masum":
+                            rank1_masum_pid = top.person_id
                     primary_nodes.append(
                         {
                             "position": nd.position,
                             "surface_form": clean_raw,
                             "surface_norm": clean_norm,
+                            "transmission_phrase": nd.transmission_phrase,
                             "cluster_root_id": root,
+                            "rank1_masum_pid": rank1_masum_pid,
                             "canonical_name_ar": pobj.canonical_name_ar if pobj else None,
                             "resolution_status": rstatus,
                             "is_masum": is_masum,
@@ -1354,6 +1448,7 @@ def compute_witness_ledger(
                 "endpoint": ep_summary,
                 "last_named_transmitter": last_named_tx,
                 "anonymous_or_unresolved_intermediaries": anon_links,
+                "chronological_anomalies": _compute_primary_node_chrono_anomalies(primary_nodes),
                 "verified_named_transmission_edges": prefix_edges,
                 "non_masum_links": [
                     {
@@ -1442,23 +1537,66 @@ def compute_witness_ledger(
             for j, w_j in enumerate(witness_records):
                 if i == j or w_j["source_book_id"] not in comp_books:
                     continue
-                # If both downstream chain and candidate upstream witness have resolved narrators,
-                # require lower-chain compatibility so a second independent companion chain in the
-                # same chapter (e.g. Zurara vs Yaqtin in al-Kafi) is never falsely merged!
-                ep_pid_j = (w_j.get("endpoint") or {}).get("cluster_root_person_id")
-                ep_key_j = (w_j.get("endpoint") or {}).get("endpoint_key")
-                ln_key_j = (w_j.get("last_named_transmitter") or {}).get("endpoint_key")
-                if downstream_pids_i and resolved_pid_sets[j]:
+                # If both downstream chain and candidate upstream witness have links,
+                # verify lower-chain compatibility (by person_id OR orthographically normalised surface)
+                # so a second independent companion chain in the same chapter (e.g. Zurara vs Yaqtin)
+                # is never falsely merged, while Stage 2 unresolved or homonym-shifted chains still link!
+                def _canon_surf_match(raw_s: str | None) -> str:
+                    s = re.sub(r"[()\[\]«»،.:؛-]", " ", normalise_arabic_persian(raw_s or ""))
+                    s = re.sub(_n_abd_allah_joined, _n_abd_allah_split, s)
+                    toks = []
+                    for i_t, t in enumerate(s.split()):
+                        if i_t > 0 and t == _ibn_tok:
+                            t = _bn_tok
+                        elif t == _amr_waw_tok:
+                            t = _umar_tok
+                        toks.append(t)
+                    return " ".join(toks)
+
+                ep_obj_i = w_i.get("endpoint") or {}
+                ep_obj_j = w_j.get("endpoint") or {}
+                ep_pid_j = ep_obj_j.get("cluster_root_person_id")
+                ep_key_j = ep_obj_j.get("endpoint_key")
+                ln_obj_i = w_i.get("last_named_transmitter") or {}
+                ln_obj_j = w_j.get("last_named_transmitter") or {}
+                ln_key_j = ln_obj_j.get("endpoint_key")
+                s_ep_i = _canon_surf_match(ep_obj_i.get("surface_form"))
+                s_ep_j = _canon_surf_match(ep_obj_j.get("surface_form"))
+                s_ln_i = _canon_surf_match(ln_obj_i.get("surface_form"))
+                s_ln_j = _canon_surf_match(ln_obj_j.get("surface_form"))
+
+                from difflib import SequenceMatcher
+
+                surf_ep_match = bool(
+                    len(s_ep_i) >= 4
+                    and len(s_ep_j) >= 4
+                    and not ep_obj_i.get("is_anonymous_endpoint")
+                    and not ep_obj_j.get("is_anonymous_endpoint")
+                    and (
+                        s_ep_i == s_ep_j
+                        or SequenceMatcher(None, s_ep_i, s_ep_j).ratio() >= 0.86
+                        or (
+                            len(s_ep_i.split()) >= 2
+                            and len(s_ep_j.split()) >= 2
+                            and (s_ep_j.startswith(s_ep_i + " ") or s_ep_i.startswith(s_ep_j + " "))
+                        )
+                    )
+                )
+                anon_ep_match = bool(
+                    ep_obj_i.get("is_anonymous_endpoint")
+                    and ep_obj_j.get("is_anonymous_endpoint")
+                    and (
+                        (ln_key_i and ln_key_i == ln_key_j)
+                        or (len(s_ln_i) >= 4 and s_ln_i == s_ln_j)
+                    )
+                )
+                if (downstream_pids_i and resolved_pid_sets[j]) or (s_ep_i and s_ep_j):
                     chain_compatible = bool(
                         (ep_key_i and ep_key_i == ep_key_j)
                         or (ep_pid_j is not None and ep_pid_j in downstream_pids_i)
                         or (ep_pid_i is not None and ep_pid_i in resolved_pid_sets[j])
-                        or (
-                            (w_i.get("endpoint") or {}).get("is_anonymous_endpoint")
-                            and (w_j.get("endpoint") or {}).get("is_anonymous_endpoint")
-                            and ln_key_i
-                            and ln_key_i == ln_key_j
-                        )
+                        or surf_ep_match
+                        or anon_ep_match
                     )
                     if not chain_compatible:
                         continue

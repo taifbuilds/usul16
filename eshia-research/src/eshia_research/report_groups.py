@@ -715,7 +715,21 @@ def _compare(a: _Text, b: _Text) -> str | None:
     whole = within == 1 and len(short.words) >= _MIN_WORDS_WHOLE
     if len(short.telling & long.telling) < (_MIN_TELLING_EXACT if whole else _MIN_TELLING):
         return None
-    if shared < _SAME * len(short.shingles) or not _says_the_same(short, long):
+    if shared < _SAME * len(short.shingles):
+        # Short statement (5-18 words) where 1-2 single-letter verb/noun inflections (e.g. أتنقض/أينقض)
+        # break 3-gram shingles despite >=88% character identity, >=4 shared telling words, and identical polarity/ruling.
+        if (
+            len(short.words) >= _MIN_WORDS_WHOLE
+            and len(long.words) <= 20
+            and len(short.words) / max(1, len(long.words)) >= 0.8
+            and _says_the_same(short, long)
+        ):
+            from difflib import SequenceMatcher
+
+            if SequenceMatcher(None, " ".join(short.words), " ".join(long.words)).ratio() >= 0.88:
+                return "near_match"
+        return None
+    if not _says_the_same(short, long):
         return None
     if shared / (len(short.shingles) + len(long.shingles) - shared) >= _SAME:
         return "near_match"
@@ -774,7 +788,12 @@ def _cluster(items: Sequence[ReportItem], texts: Sequence[_Text], cited: Sequenc
         for hub in hubs:
             if len(hub) < _HUBS:
                 hub.append(at)
-        near = (i for i, n in shared.items() if n >= _SAME * min(len(text.shingles), len(texts[i].shingles)))
+        near = (
+            i
+            for i, n in shared.items()
+            if n >= _SAME * min(len(text.shingles), len(texts[i].shingles))
+            or (n >= 1 and max(len(text.words), len(texts[i].words)) <= 20)
+        )
         for other in sorted(near):
             method = _compare(text, texts[other])
             if method == "excerpt":
@@ -940,9 +959,19 @@ def _lookups(item: ReportItem) -> list[str]:
 
     Not a phrase: a footnote mark, an honorific or «و ما» for «وما» would break it.
     """
+    raw_core = [
+        word[1:]
+        if (
+            len(word) >= 6
+            and word.startswith("وال")
+            and not word.startswith(("والد", "والي", "والا"))
+        )
+        else word
+        for word in _core_words(item.isnad_raw, item.matn_raw, item.source_book_id)
+    ]
     words = [
         word
-        for word in _core_words(item.isnad_raw, item.matn_raw, item.source_book_id)
+        for word in raw_core
         if len(word) > 2 and word.translate(_FOLD) not in _COMMON and word not in _SAID | _ASKED
         # Editions differ over the conjunction and the spelling of hamza.
         and not word.startswith("و") and not re.search("[ءئؤ]", word)
@@ -960,11 +989,14 @@ def _lookups(item: ReportItem) -> list[str]:
     ]
     # For single-lookup short reports (4-14 telling words), one inflected word (`تلزمه` vs `يلزمه`)
     # in the top-3 longest words would block FTS recall unless backup anchor combinations are queried.
-    if len(out) == 1 and ranked_per_stretch and len(ranked_per_stretch[0]) >= 4:
+    if len(out) == 1 and ranked_per_stretch and len(ranked_per_stretch[0]) >= 3:
         r0 = ranked_per_stretch[0]
         for cand_words in (
-            [r0[0], r0[1], r0[3]],
-            [r0[0], r0[3], *r0[4:5]],
+            [r0[0], r0[1]],
+            [r0[0], r0[2]],
+            [r0[1], r0[2]],
+            [r0[0], r0[1], *r0[3:4]],
+            [r0[0], r0[2], *r0[3:4]],
             r0[3:6],
         ):
             if len(cand_words) >= 2:

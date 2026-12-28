@@ -593,50 +593,160 @@ def retrieve_topic_items(
     has_sr_fts = fts_table_exists(db, FTS_STAGED_REPORTS_TABLE)
 
     # Channel 1: Text search (FTS5 when available, SQL LIKE fallback for in-memory tests)
+    allow_topic_lexical_fallback = chapter_cues is None or len(clean_cues) > 0
+    _STOP_PARTICLES_NORM = frozenset(
+        normalise_arabic_persian(x)
+        for x in ("من", "في", "على", "عن", "إلى", "و", "أو", "ما", "لا", "إلا", "أن", "إن")
+    )
+
+    def _expand_possessive_and_proclitic_fts_expr(raw_q: str, col_scope: str | None) -> str:
+        norm_toks = [
+            t.replace('"', "")
+            for t in re.findall(r"[\u0621-\u064a\u06a9\u06cc]+", normalise_arabic_persian(strip_diacritics(raw_q)))
+        ]
+        content_toks = [t for t in norm_toks if len(t) >= 3 and t not in _STOP_PARTICLES_NORM]
+        if len(content_toks) < 3:
+            return ""
+        unit_exprs: list[str] = []
+        _poss_suffixes = tuple(
+            normalise_arabic_persian(s) for s in ("نا", "كم", "هم", "هن", "ها", "ي", "ه", "ك")
+        )
+        for tok in content_toks:
+            variants: list[str] = [tok]
+            # Strip leading proclitics `و/ف/ب/ك/ل`
+            base = tok
+            if len(base) >= 5 and base.startswith(normalise_arabic_persian("لل")):
+                base = normalise_arabic_persian("ال") + base[2:]
+                variants.append(base)
+            elif len(base) >= 5 and base[0] in tuple(normalise_arabic_persian(c) for c in ("و", "ف", "ب", "ك", "ل")):
+                stripped_p = base[1:]
+                if len(stripped_p) >= 3:
+                    variants.append(stripped_p)
+                    base = stripped_p
+            # Strip trailing possessive pronouns (`شفاعتنا` -> `شفاعتي`, `شفاعته`, `شفاعة`, `الشفاعة`)
+            for suf in _poss_suffixes:
+                if len(base) >= len(suf) + 3 and base.endswith(suf):
+                    stem = base[: -len(suf)]
+                    for alt_suf in _poss_suffixes:
+                        variants.append(stem + alt_suf)
+                    if stem.endswith(normalise_arabic_persian("ت")):
+                        ta_stem = stem[:-1] + normalise_arabic_persian("ة")
+                        variants.append(ta_stem)
+                        variants.append(normalise_arabic_persian("ال") + ta_stem)
+                    else:
+                        variants.append(stem)
+                        variants.append(normalise_arabic_persian("ال") + stem)
+                    break
+            uniq_v = list(dict.fromkeys(v for v in variants if len(v) >= 3))[:10]
+            if len(uniq_v) == 1:
+                unit_exprs.append(f'"{uniq_v[0]}"')
+            else:
+                unit_exprs.append("(" + " OR ".join(f'"{v}"' for v in uniq_v) + ")")
+        joined = " AND ".join(unit_exprs)
+        return f"{col_scope} : ({joined})" if col_scope else joined
+
     for q in clean_queries:
         norm_q = normalise_arabic_persian(strip_diacritics(q))
         if not norm_q:
             continue
         is_multi_word = len(fold_conjunction_spacing(norm_q).split()) >= 2
-        if has_h_fts:
-            if not use_chapter_channel or blind_exclude_chapter_patterns:
-                h_ids = _match_hadiths_fts_matn_isnad_only(
-                    db,
-                    q,
-                    source_book_ids=allowed_sbids,
-                    exclude_source_book_ids=excluded_sbids or None,
-                    limit=per_query_fts_limit,
-                    phrase=is_multi_word,
-                )
-            else:
-                h_ids = search_hadiths_fts(
-                    db,
-                    q,
-                    source_book_ids=allowed_sbids,
-                    exclude_source_book_ids=excluded_sbids or None,
-                    limit=per_query_fts_limit,
-                    phrase=is_multi_word,
-                )
-        else:
-            h_ids = _match_hadiths_sql_fallback(
-                db, norm_q, source_book_ids=allowed_sbids, limit=per_query_fts_limit
-            )
-        for hid in h_ids:
-            hadith_channels[hid].add(f"text:{q}")
 
-        if has_sr_fts:
-            sr_ids = search_staged_reports_fts(
+        def _run_hadith_fts_for_q(use_phrase: bool) -> list[int]:
+            if not has_h_fts:
+                return _match_hadiths_sql_fallback(
+                    db, norm_q, source_book_ids=allowed_sbids, limit=per_query_fts_limit
+                )
+            if not use_chapter_channel or blind_exclude_chapter_patterns:
+                return _match_hadiths_fts_matn_isnad_only(
+                    db,
+                    q,
+                    source_book_ids=allowed_sbids,
+                    exclude_source_book_ids=excluded_sbids or None,
+                    limit=per_query_fts_limit,
+                    phrase=use_phrase,
+                )
+            return search_hadiths_fts(
                 db,
                 q,
                 source_book_ids=allowed_sbids,
                 exclude_source_book_ids=excluded_sbids or None,
                 limit=per_query_fts_limit,
-                phrase=is_multi_word,
+                phrase=use_phrase,
             )
-        else:
-            sr_ids = _match_staged_sql_fallback(
-                db, norm_q, source_book_ids=allowed_sbids, limit=per_query_fts_limit
+
+        def _run_staged_fts_for_q(use_phrase: bool) -> list[int]:
+            if not has_sr_fts:
+                return _match_staged_sql_fallback(
+                    db, norm_q, source_book_ids=allowed_sbids, limit=per_query_fts_limit
+                )
+            return search_staged_reports_fts(
+                db,
+                q,
+                source_book_ids=allowed_sbids,
+                exclude_source_book_ids=excluded_sbids or None,
+                limit=per_query_fts_limit,
+                phrase=use_phrase,
             )
+
+        h_ids = _run_hadith_fts_for_q(is_multi_word)
+        sr_ids = _run_staged_fts_for_q(is_multi_word)
+
+        # Tier 1 fallback: non-phrase multi-word AND when strict phrase order yielded 0 across all books
+        if is_multi_word and allow_topic_lexical_fallback and not h_ids and not sr_ids and (has_h_fts or has_sr_fts):
+            h_ids = _run_hadith_fts_for_q(False)
+            sr_ids = _run_staged_fts_for_q(False)
+
+        # Tier 2 fallback: proclitic & possessive-pronoun variant AND on >=3-content-word topic queries
+        if is_multi_word and allow_topic_lexical_fallback and not h_ids and not sr_ids:
+            if has_h_fts:
+                has_comp_col = _hadiths_fts_has_compiler_col(db)
+                h_scope = (
+                    "{isnad_norm matn_norm}"
+                    if (not use_chapter_channel or blind_exclude_chapter_patterns)
+                    else ("{isnad_norm matn_norm section_norm}" if has_comp_col else None)
+                )
+                expr_h = _expand_possessive_and_proclitic_fts_expr(q, h_scope)
+                if expr_h:
+                    p_h: dict[str, Any] = {"m": expr_h, "lim": max(1, per_query_fts_limit)}
+                    w_h = [f"{FTS_HADITHS_TABLE} MATCH :m"]
+                    if allowed_sbids:
+                        phs = [f":sb_{i}" for i in range(len(allowed_sbids))]
+                        p_h.update({f"sb_{i}": s for i, s in enumerate(allowed_sbids)})
+                        w_h.append(f"source_book_id IN ({', '.join(phs)})")
+                    if excluded_sbids:
+                        phs = [f":ex_{i}" for i in range(len(excluded_sbids))]
+                        p_h.update({f"ex_{i}": s for i, s in enumerate(excluded_sbids)})
+                        w_h.append(f"source_book_id NOT IN ({', '.join(phs)})")
+                    h_ids = [
+                        int(r[0])
+                        for r in db.execute(
+                            text(f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} WHERE {' AND '.join(w_h)} LIMIT :lim"),
+                            p_h,
+                        ).fetchall()
+                    ]
+            if has_sr_fts:
+                expr_s = _expand_possessive_and_proclitic_fts_expr(q, None)
+                if expr_s:
+                    p_s: dict[str, Any] = {"m": expr_s, "lim": max(1, per_query_fts_limit)}
+                    w_s = [f"{FTS_STAGED_REPORTS_TABLE} MATCH :m"]
+                    if allowed_sbids:
+                        phs = [f":sb_{i}" for i in range(len(allowed_sbids))]
+                        p_s.update({f"sb_{i}": s for i, s in enumerate(allowed_sbids)})
+                        w_s.append(f"source_book_id IN ({', '.join(phs)})")
+                    if excluded_sbids:
+                        phs = [f":ex_{i}" for i in range(len(excluded_sbids))]
+                        p_s.update({f"ex_{i}": s for i, s in enumerate(excluded_sbids)})
+                        w_s.append(f"source_book_id NOT IN ({', '.join(phs)})")
+                    sr_ids = [
+                        int(r[0])
+                        for r in db.execute(
+                            text(f"SELECT staged_report_id FROM {FTS_STAGED_REPORTS_TABLE} WHERE {' AND '.join(w_s)} LIMIT :lim"),
+                            p_s,
+                        ).fetchall()
+                    ]
+
+        for hid in h_ids:
+            hadith_channels[hid].add(f"text:{q}")
         for srid in sr_ids:
             staged_channels[srid].add(f"text:{q}")
 

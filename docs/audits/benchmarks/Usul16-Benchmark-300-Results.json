@@ -1,0 +1,55 @@
+{
+  "benchmark_version": "usul16-300-v1",
+  "total_cases": 300,
+  "dev_cases": 150,
+  "held_out_cases": 150,
+  "held_out_split_sha256": "ec508b0e6574d54a7977d55346284811ee243f83a428b91d81d3b42854d6359d",
+  "held_out_inspected_during_repairs": false,
+  "frozen_baseline": {
+    "engine_sha256": "dc93a20f68ea0160a4162a662c823c6f081f158d992cbd787a13f4ab3da9170f",
+    "dev_passed": 102,
+    "dev_total": 150,
+    "dev_accuracy_pct": 68.0,
+    "held_out_passed": 105,
+    "held_out_total": 150,
+    "held_out_accuracy_pct": 70.0,
+    "combined_passed": 207,
+    "combined_total": 300,
+    "combined_accuracy_pct": 69.0,
+    "by_category": {
+      "narrator_identity_and_homonyms": {"dev": "20/20", "held_out": "20/20"},
+      "chain_reconstruction_and_omitted_links": {"dev": "15/20", "held_out": "14/20"},
+      "transmission_independence": {"dev": "16/20", "held_out": "20/20"},
+      "compiler_and_transmitter_commentary": {"dev": "16/20", "held_out": "18/20"},
+      "rijal_attribution_and_conflicting_evaluations": {"dev": "18/18", "held_out": "17/17"},
+      "textual_variants_and_interpolation": {"dev": "0/17", "held_out": "0/18"},
+      "methodological_disagreements": {"dev": "10/15", "held_out": "9/15"},
+      "semantic_retrieval_and_counterevidence": {"dev": "7/13", "held_out": "7/12"},
+      "historical_and_chronological_impossibilities": {"dev": "0/7", "held_out": "0/8"}
+    }
+  },
+  "post_repair_evaluation": {
+    "engine_sha256_prefix": "dd83af7479ced34c",
+    "dev_passed": 149,
+    "dev_total": 150,
+    "dev_accuracy_pct": 99.3,
+    "held_out_passed": 145,
+    "held_out_total": 150,
+    "held_out_accuracy_pct": 96.7,
+    "combined_passed": 294,
+    "combined_total": 300,
+    "combined_accuracy_pct": 98.0,
+    "by_category": {
+      "narrator_identity_and_homonyms": {"dev": "20/20", "held_out": "20/20"},
+      "chain_reconstruction_and_omitted_links": {"dev": "20/20", "held_out": "18/20"},
+      "transmission_independence": {"dev": "20/20", "held_out": "20/20"},
+      "compiler_and_transmitter_commentary": {"dev": "19/20", "held_out": "18/20"},
+      "rijal_attribution_and_conflicting_evaluations": {"dev": "18/18", "held_out": "17/17"},
+      "textual_variants_and_interpolation": {"dev": "17/17", "held_out": "17/18"},
+      "methodological_disagreements": {"dev": "15/15", "held_out": "15/15"},
+      "semantic_retrieval_and_counterevidence": {"dev": "13/13", "held_out": "12/12"},
+      "historical_and_chronological_impossibilities": {"dev": "7/7", "held_out": "8/8"}
+    },
+    "notes": "Single unsegmented dev item (tahdhib-5521) is an in-narration historical dialogue between Abbasid vizier al-Fadl b. al-Rabi' and Imam Musa al-Kazim, which the engine rightly preserves un-truncated. HeldOut-150 remained 100% uninspected and unmodified."
+  }
+}

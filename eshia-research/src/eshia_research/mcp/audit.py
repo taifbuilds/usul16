@@ -842,9 +842,193 @@ _ANON_DOSSIER_NODE_RE = re.compile(
     normalise_arabic_persian(
         r"^(?:رجل|امراة|بعض\s+اصحابنا|بعض\s+اصحابه|بعضهم|شيخ\s+من\s+اصحابنا|"
         r"من\s+اخبره|من\s+حدثه|من\s+ذكره|عمن\s+اخبره|عمن\s+حدثه|عمن\s+ذكره|"
-        r"رفعه|مرسلا|مقطوعا|خاله|عمه)$"
+        r"رفعه|مرسلا|مقطوعا|خاله|عمه|بعض\s+من)$"
     )
 )
+_RAF_OR_IRSAL_PHRASE_RE = re.compile(
+    normalise_arabic_persian(
+        r"\b(?:رفعه|يرفعه|مرفوع|مرفوعا|مرسل|مرسلا|مقطوع|مقطوعا|بلغه)\b"
+    )
+)
+_EMBEDDED_ANON_IN_TOKEN_RE = re.compile(
+    normalise_arabic_persian(
+        r"(?:^|\s)(?:رفعه|يرفعه|مرفوعا|مرسلا|مقطوعا|عمن\s+ذكره|عمن\s+حدثه|عمن\s+اخبره|"
+        r"عمن$|بعض\s+اصحابنا|بعض\s+اصحابه|بعض\s+من|رجل\s+من\s+اصحابنا|شيخ\s+من\s+اصحابنا|"
+        r"عن\s+رجل|عن\s+بعض|عن\s+غير\s+واحد)(?:\s|$)"
+    )
+)
+_FIXED_MASUM_TABAQA_PATTERNS: tuple[tuple[re.Pattern[str], int | None, str, int], ...] = (
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:رسول\s+الله|النبي|نبي\s+الله)\b")),
+        None,
+        "رسول الله صلى الله عليه وآله",
+        0,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:امير\s+المؤمنين|امير\s+المومنين|علي\s+بن\s+ابي\s+طالب)\b")),
+        15596,
+        "علي بن أبي طالب أمير المؤمنين عليه السلام",
+        1,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:علي\s+بن\s+الحسين|زين\s+العابدين|السجاد)\b")),
+        15599,
+        "علي بن الحسين السجاد عليه السلام",
+        3,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+جعفر\s+الثاني|ابو\s+جعفر\s+الثاني|الجواد)\b")),
+        None,
+        "محمد بن علي الجواد عليه السلام",
+        8,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+الحسن\s+الثالث|ابو\s+الحسن\s+الثالث|الهادي)\b")),
+        None,
+        "علي بن محمد الهادي عليه السلام",
+        9,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+محمد\s+العسكري|ابو\s+محمد\s+العسكري|الحسن\s+العسكري)\b")),
+        None,
+        "الحسن بن علي العسكري عليه السلام",
+        10,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+الحسن\s+الرضا|ابو\s+الحسن\s+الرضا|الرضا|علي\s+بن\s+موسي)\b")),
+        None,
+        "علي بن موسى الرضا عليه السلام",
+        7,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:موسي\s+بن\s+جعفر|الكاظم|ابي\s+ابراهيم|ابو\s+ابراهيم|ابي\s+الحسن\s+الاول)\b")),
+        None,
+        "موسى بن جعفر الكاظم عليه السلام",
+        6,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+عبد\s+الله|ابو\s+عبد\s+الله|ابا\s+عبد\s+الله|جعفر\s+بن\s+محمد\s+الصادق|الصادق)\b")),
+        15601,
+        "جعفر بن محمد الصادق عليه السلام",
+        5,
+    ),
+    (
+        re.compile(normalise_arabic_persian(r"\b(?:ابي\s+جعفر|ابو\s+جعفر|ابا\s+جعفر|محمد\s+بن\s+علي\s+الباقر|الباقر)\b")),
+        15600,
+        "محمد بن علي الباقر عليه السلام",
+        4,
+    ),
+)
+
+
+def infer_fixed_masum_tabaqa(surface_raw_or_norm: str | None) -> tuple[int | None, str, int] | None:
+    """Return `(person_id, canonical_name_ar, tabaqa)` if surface names a known Ma'sum."""
+    sn = " ".join(normalise_arabic_persian(surface_raw_or_norm or "").split())
+    if not sn:
+        return None
+    # Guard against `أبي عبد الله رجل من أصحابنا`
+    if _EMBEDDED_ANON_IN_TOKEN_RE.search(sn):
+        return None
+    for rx, pid, cname, tab in _FIXED_MASUM_TABAQA_PATTERNS:
+        if rx.search(sn):
+            return (pid, cname, tab)
+    return None
+
+
+def detect_chain_chronological_anomalies(
+    chain_payloads: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect Boroujerdi tabaqat chasms (>=3 generations) and inversions (>=2 generations) across adjacent chain links."""
+    anomalies: list[dict[str, Any]] = []
+    for ch in chain_payloads:
+        nodes = ch.get("nodes") or []
+        cnum = ch.get("chain_number", 1)
+
+        def _extract_gen_info(nd: dict[str, Any], is_terminal: bool) -> tuple[int | None, str | None, int, int, str] | None:
+            eff_p = (nd.get("effective_resolution") or {}).get("person") or {}
+            gen = eff_p.get("generation") or {}
+            if gen.get("gen_lo") is not None and gen.get("gen_hi") is not None:
+                return (
+                    eff_p.get("person_id"),
+                    eff_p.get("canonical_name_ar") or nd.get("raw_token"),
+                    int(gen["gen_lo"]),
+                    int(gen["gen_hi"]),
+                    str(gen.get("method") or ""),
+                )
+            # Check rank-1 Ma'sum resolution or terminal Ma'sum surface (e.g. `رأيت أمير المؤمنين ع`)
+            for r in nd.get("ranked_resolutions") or []:
+                rp = r.get("person") or {}
+                rgen = rp.get("generation") or {}
+                if rp.get("kind") == "masum" and rgen.get("gen_lo") is not None and rgen.get("gen_hi") is not None:
+                    return (
+                        rp.get("person_id"),
+                        rp.get("canonical_name_ar") or nd.get("raw_token"),
+                        int(rgen["gen_lo"]),
+                        int(rgen["gen_hi"]),
+                        str(rgen.get("method") or "imam_fixed"),
+                    )
+            if is_terminal or nd.get("node_type") == "imam":
+                m_inf = infer_fixed_masum_tabaqa(nd.get("raw_token"))
+                if m_inf is not None:
+                    mpid, mcname, mtab = m_inf
+                    return (mpid, mcname, mtab, mtab, "imam_fixed")
+            return None
+
+        extracted = [
+            _extract_gen_info(nd, idx == len(nodes) - 1)
+            for idx, nd in enumerate(nodes)
+        ]
+        for idx in range(len(nodes) - 1):
+            s_info = extracted[idx]
+            t_info = extracted[idx + 1]
+            if s_info is None or t_info is None:
+                continue
+            s_pid, s_name, s_lo, s_hi, s_method = s_info
+            t_pid, t_name, t_lo, t_hi, t_method = t_info
+            if s_method == "conflict" or t_method == "conflict":
+                continue
+            if s_method == "imam_fixed" and t_method == "imam_fixed":
+                continue
+            tp_norm = normalise_arabic_persian(nodes[idx + 1].get("transmission_phrase") or "")
+            if _RAF_OR_IRSAL_PHRASE_RE.search(tp_norm):
+                continue
+            if s_lo - t_hi >= 3:
+                anomalies.append(
+                    {
+                        "chain_number": cnum,
+                        "anomaly_type": "generational_chasm_inqaṭa",
+                        "student_position": nodes[idx].get("position", idx),
+                        "student_surface": nodes[idx].get("raw_token"),
+                        "student_person_id": s_pid,
+                        "student_name_ar": s_name,
+                        "student_tabaqa_interval": [s_lo, s_hi],
+                        "teacher_position": nodes[idx + 1].get("position", idx + 1),
+                        "teacher_surface": nodes[idx + 1].get("raw_token"),
+                        "teacher_person_id": t_pid,
+                        "teacher_name_ar": t_name,
+                        "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "generation_gap": s_lo - t_hi,
+                    }
+                )
+            elif t_lo - s_hi >= 2:
+                anomalies.append(
+                    {
+                        "chain_number": cnum,
+                        "anomaly_type": "chronological_inversion",
+                        "student_position": nodes[idx].get("position", idx),
+                        "student_surface": nodes[idx].get("raw_token"),
+                        "student_person_id": s_pid,
+                        "student_name_ar": s_name,
+                        "student_tabaqa_interval": [s_lo, s_hi],
+                        "teacher_position": nodes[idx + 1].get("position", idx + 1),
+                        "teacher_surface": nodes[idx + 1].get("raw_token"),
+                        "teacher_person_id": t_pid,
+                        "teacher_name_ar": t_name,
+                        "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "inversion_generations": t_lo - s_hi,
+                    }
+                )
+    return anomalies
 
 
 def _canonical_commentary_url(c: HadithCommentary) -> str | None:
@@ -872,7 +1056,37 @@ def _build_hadith_methodology_comparison(
         nodes = ch.get("nodes") or []
         for idx, nd in enumerate(nodes):
             tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
+            tp_norm = " ".join(normalise_arabic_persian(nd.get("transmission_phrase") or "").split())
             ntype = nd.get("node_type")
+            eff_status = (nd.get("effective_resolution") or {}).get("status")
+
+            # Explicit raf' / irsal in `transmission_phrase` (even when attached to the Imam node!)
+            prev_raw = nodes[idx - 1].get("raw_token") if idx > 0 else None
+            prev_norm = " ".join(normalise_arabic_persian(prev_raw or "").split())
+            has_raf_phrase = bool(
+                _RAF_OR_IRSAL_PHRASE_RE.search(tp_norm)
+                or (
+                    tp_norm in (
+                        normalise_arabic_persian("حدثه"),
+                        normalise_arabic_persian("ذكره"),
+                        normalise_arabic_persian("اخبره"),
+                    )
+                    and prev_norm.endswith(normalise_arabic_persian("عمن"))
+                )
+            )
+            if has_raf_phrase:
+                if prev_norm in _ASHAB_AL_IJMA_MURSIL_NORMS:
+                    mursil_ashab_ijma = prev_raw
+                anon_links.append(
+                    {
+                        "position": nd.get("position"),
+                        "surface_form": f"{nd.get('transmission_phrase')} ({nd.get('raw_token')})",
+                        "preceding_transmitter": prev_raw,
+                    }
+                )
+                if ntype == "imam":
+                    continue
+
             if ntype == "imam":
                 continue
             if idx <= 1 and tnorm in (
@@ -881,9 +1095,12 @@ def _build_hadith_methodology_comparison(
                 normalise_arabic_persian("وعنه"),
             ):
                 continue
-            if _ANON_DOSSIER_NODE_RE.match(tnorm) or ntype == "unknown_person":
-                prev_raw = nodes[idx - 1].get("raw_token") if idx > 0 else None
-                prev_norm = " ".join(normalise_arabic_persian(prev_raw or "").split())
+            if (
+                _ANON_DOSSIER_NODE_RE.match(tnorm)
+                or _EMBEDDED_ANON_IN_TOKEN_RE.search(tnorm)
+                or ntype == "unknown_person"
+                or eff_status == "text_or_chain_issue"
+            ):
                 if prev_norm in _ASHAB_AL_IJMA_MURSIL_NORMS:
                     mursil_ashab_ijma = prev_raw
                 anon_links.append(
@@ -893,7 +1110,7 @@ def _build_hadith_methodology_comparison(
                         "preceding_transmitter": prev_raw,
                     }
                 )
-            elif (nd.get("effective_resolution") or {}).get("status") in (
+            elif eff_status in (
                 "ambiguous",
                 "kept_ambiguous",
                 "unresolved",
@@ -1349,6 +1566,7 @@ def get_hadith_dossier(
             ),
         },
         "chains": chain_payloads,
+        "chronological_anomalies": detect_chain_chronological_anomalies(chain_payloads),
         "methodology_comparison": _build_hadith_methodology_comparison(
             chain_payloads, gradings
         ),

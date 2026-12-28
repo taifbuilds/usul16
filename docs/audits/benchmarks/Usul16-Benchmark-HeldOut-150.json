@@ -1,0 +1,2028 @@
+{
+  "split": "held_out",
+  "count": 150,
+  "cases": [
+    {
+      "case_id": "cat1-homonym-9",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "shared_homonym_disambiguation",
+      "query_name": "ابان",
+      "min_candidates": 3,
+      "mentions_four_books": 954,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-neg-tamyiz-337",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "negated_tamyiz_no_merge",
+      "person_id": 337,
+      "person_name_ar": "إبراهيم بن يحيى",
+      "source_ref": "https://lib.eshia.ir/14036/1/323",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1691-8848",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1691,
+      "person_name_ar": "بزيع مولى عمرو بن خالد",
+      "distinct_related_person_id": 8848,
+      "distinct_related_name_ar": "عمرو بن خالد",
+      "source_ref": "https://lib.eshia.ir/14036/4/206",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1495-3876",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1495,
+      "person_name_ar": "الأشرف بن جبلة",
+      "distinct_related_person_id": 3876,
+      "distinct_related_name_ar": "حكيم بن جبلة",
+      "source_ref": "https://lib.eshia.ir/14036/4/127",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-neg-tamyiz-183",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "negated_tamyiz_no_merge",
+      "person_id": 183,
+      "person_name_ar": "إبراهيم بن صالح الأنماطي الأسدي",
+      "source_ref": "https://lib.eshia.ir/14036/1/217",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-2612-3396",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 2612,
+      "person_name_ar": "حذيفة بن منصور",
+      "distinct_related_person_id": 3396,
+      "distinct_related_name_ar": "الحسين بن زيد",
+      "source_ref": "https://lib.eshia.ir/14036/5/226",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-neg-tamyiz-3483",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "negated_tamyiz_no_merge",
+      "person_id": 3483,
+      "person_name_ar": "الحسين بن عثمان بن شريك",
+      "source_ref": "https://lib.eshia.ir/14036/7/30",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1837-8817",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1837,
+      "person_name_ar": "بكر بن أمية",
+      "distinct_related_person_id": 8817,
+      "distinct_related_name_ar": "عمرو بن أمية",
+      "source_ref": "https://lib.eshia.ir/14036/4/248",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-neg-tamyiz-4989",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "negated_tamyiz_no_merge",
+      "person_id": 4989,
+      "person_name_ar": "سعد بن الأحوص",
+      "source_ref": "https://lib.eshia.ir/14036/9/56",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-homonym-13",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "shared_homonym_disambiguation",
+      "query_name": "علی",
+      "min_candidates": 3,
+      "mentions_four_books": 783,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1625-4052",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1625,
+      "person_name_ar": "البائس",
+      "distinct_related_person_id": 4052,
+      "distinct_related_name_ar": "حمزة بن اليسع",
+      "source_ref": "https://lib.eshia.ir/14036/4/176",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-homonym-3",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "shared_homonym_disambiguation",
+      "query_name": "ابو بصیر",
+      "min_candidates": 3,
+      "mentions_four_books": 2350,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-homonym-5",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "shared_homonym_disambiguation",
+      "query_name": "محمد بن الحسین",
+      "min_candidates": 3,
+      "mentions_four_books": 1323,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1781-1161",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1781,
+      "person_name_ar": "بشير بن إسماعيل بن عمار",
+      "distinct_related_person_id": 1161,
+      "distinct_related_name_ar": "إسحاق بن عمار",
+      "source_ref": "https://lib.eshia.ir/14036/4/233",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-homonym-8",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "shared_homonym_disambiguation",
+      "query_name": "یونس",
+      "min_candidates": 3,
+      "mentions_four_books": 991,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-hedged-tamyiz-418",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "hedged_tamyiz_quarantine",
+      "person_id": 418,
+      "person_name_ar": "أحمد بن أبي علي الحسيني",
+      "hedged_target_person_id": null,
+      "source_ref": "https://lib.eshia.ir/14036/2/39",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-hedged-tamyiz-754",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "hedged_tamyiz_quarantine",
+      "person_id": 754,
+      "person_name_ar": "أحمد بن الفضل الكناسي",
+      "hedged_target_person_id": null,
+      "source_ref": "https://lib.eshia.ir/14036/2/201",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-rel-1657-1562",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "relational_non_identity",
+      "person_id": 1657,
+      "person_name_ar": "البراء بن مالك",
+      "distinct_related_person_id": 1562,
+      "distinct_related_name_ar": "أنس بن مالك",
+      "source_ref": "https://lib.eshia.ir/14036/4/188",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-neg-tamyiz-1419",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "negated_tamyiz_no_merge",
+      "person_id": 1419,
+      "person_name_ar": "إسماعيل بن محمد بن إسماعيل",
+      "source_ref": "https://lib.eshia.ir/14036/4/85",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat1-hedged-tamyiz-88",
+      "category": "narrator_identity_and_homonyms",
+      "subtype": "hedged_tamyiz_quarantine",
+      "person_id": 88,
+      "person_name_ar": "إبراهيم بن أبي الكرام",
+      "hedged_target_person_id": null,
+      "source_ref": "https://lib.eshia.ir/14036/1/179",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-237-istibsar-177",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-237",
+      "partner_uid": "istibsar-177",
+      "short_node_count": 10,
+      "long_node_count": 10,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/90",
+        "https://lib.eshia.ir/11002/1/60"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-144-istibsar-160",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-144",
+      "partner_uid": "istibsar-160",
+      "short_node_count": 5,
+      "long_node_count": 5,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/50",
+        "https://lib.eshia.ir/11002/1/55"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-230-alkafi-3957",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-230",
+      "partner_uid": "alkafi-3957",
+      "short_node_count": 3,
+      "long_node_count": 5,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/87",
+        "https://lib.eshia.ir/11005/3/35"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-82-istibsar-132",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-82",
+      "partner_uid": "istibsar-132",
+      "short_node_count": 10,
+      "long_node_count": 10,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/31",
+        "https://lib.eshia.ir/11002/1/48"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-731-istibsar-299",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-731",
+      "partner_uid": "istibsar-299",
+      "short_node_count": 4,
+      "long_node_count": 9,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/253",
+        "https://lib.eshia.ir/11002/1/93"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-257-tahdhib-20",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-257",
+      "partner_uid": "tahdhib-20",
+      "short_node_count": 9,
+      "long_node_count": 10,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/82",
+        "https://lib.eshia.ir/10083/1/11"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-169-tahdhib-215",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-169",
+      "partner_uid": "tahdhib-215",
+      "short_node_count": 5,
+      "long_node_count": 7,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/58",
+        "https://lib.eshia.ir/10083/1/83"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-alkafi-3856-tahdhib-223",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "alkafi-3856",
+      "partner_uid": "tahdhib-223",
+      "short_node_count": 6,
+      "long_node_count": 8,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/11005/3/13",
+        "https://lib.eshia.ir/10083/1/86"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-196-istibsar-196",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-196",
+      "partner_uid": "istibsar-196",
+      "short_node_count": 7,
+      "long_node_count": 7,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/78",
+        "https://lib.eshia.ir/11002/1/66"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-alkafi-3931-tahdhib-248",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "alkafi-3931",
+      "partner_uid": "tahdhib-248",
+      "short_node_count": 5,
+      "long_node_count": 8,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/11005/3/29",
+        "https://lib.eshia.ir/10083/1/94"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-48-istibsar-300",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-48",
+      "partner_uid": "istibsar-300",
+      "short_node_count": 6,
+      "long_node_count": 7,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/20",
+        "https://lib.eshia.ir/11002/1/93"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-155-tahdhib-138",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-155",
+      "partner_uid": "tahdhib-138",
+      "short_node_count": 6,
+      "long_node_count": 7,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/54",
+        "https://lib.eshia.ir/10083/1/48"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-64-istibsar-129",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-64",
+      "partner_uid": "istibsar-129",
+      "short_node_count": 11,
+      "long_node_count": 11,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/25",
+        "https://lib.eshia.ir/11002/1/47"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-286-tahdhib-61",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-286",
+      "partner_uid": "tahdhib-61",
+      "short_node_count": 5,
+      "long_node_count": 8,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/90",
+        "https://lib.eshia.ir/10083/1/23"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-117-istibsar-5",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-117",
+      "partner_uid": "istibsar-5",
+      "short_node_count": 6,
+      "long_node_count": 6,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/42",
+        "https://lib.eshia.ir/11002/1/7"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-174-tahdhib-164",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-174",
+      "partner_uid": "tahdhib-164",
+      "short_node_count": 8,
+      "long_node_count": 9,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/59",
+        "https://lib.eshia.ir/10083/1/59"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-istibsar-159-tahdhib-143",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "istibsar-159",
+      "partner_uid": "tahdhib-143",
+      "short_node_count": 5,
+      "long_node_count": 10,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/11002/1/55",
+        "https://lib.eshia.ir/10083/1/49"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-127-istibsar-145",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-127",
+      "partner_uid": "istibsar-145",
+      "short_node_count": 7,
+      "long_node_count": 7,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/45",
+        "https://lib.eshia.ir/11002/1/51"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-238-istibsar-182",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-238",
+      "partner_uid": "istibsar-182",
+      "short_node_count": 8,
+      "long_node_count": 9,
+      "has_pronominal_kin": false,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/90",
+        "https://lib.eshia.ir/11002/1/61"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat2-recon-tahdhib-137-istibsar-154",
+      "category": "chain_reconstruction_and_omitted_links",
+      "seed_uid": "tahdhib-137",
+      "partner_uid": "istibsar-154",
+      "short_node_count": 8,
+      "long_node_count": 8,
+      "has_pronominal_kin": true,
+      "source_refs": [
+        "https://lib.eshia.ir/10083/1/48",
+        "https://lib.eshia.ir/11002/1/53"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-197-istibsar-197",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-197",
+        "istibsar-197"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-85-alkafi-86",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-85",
+        "alkafi-86"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-37-alkafi-38",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-37",
+        "alkafi-38"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-6-istibsar-247",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-6",
+        "istibsar-247"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-126-alkafi-128",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-126",
+        "alkafi-128"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-compiler-dep-389251-alkafi-871",
+      "category": "transmission_independence",
+      "subtype": "stage2_via_extant_compiler",
+      "witness_ids": [
+        "staged:27035:2:353:389251",
+        "alkafi-871"
+      ],
+      "expected_independent_witnesses": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-83-istibsar-133",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-83",
+        "istibsar-133"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-244-istibsar-184",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-244",
+        "istibsar-184"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-322-istibsar-348",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-322",
+        "istibsar-348"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-309-istibsar-356",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-309",
+        "istibsar-356"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-320-istibsar-346",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-320",
+        "istibsar-346"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-46-alkafi-47",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-46",
+        "alkafi-47"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-298-istibsar-337",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-298",
+        "istibsar-337"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-79-alkafi-82",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-79",
+        "alkafi-82"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-273-istibsar-316",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-273",
+        "istibsar-316"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-116-alkafi-117",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-116",
+        "alkafi-117"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-297-istibsar-336",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-297",
+        "istibsar-336"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-72-istibsar-137",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-72",
+        "istibsar-137"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-same-compiler-tahdhib-13-istibsar-252",
+      "category": "transmission_independence",
+      "subtype": "same_compiler_parallel_work",
+      "witness_ids": [
+        "tahdhib-13",
+        "istibsar-252"
+      ],
+      "expected_independent_witnesses": 1,
+      "expected_compiler_authorities": 1,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat3-disjoint-alkafi-93-alkafi-96",
+      "category": "transmission_independence",
+      "subtype": "vertex_disjoint_routes",
+      "witness_ids": [
+        "alkafi-93",
+        "alkafi-96"
+      ],
+      "expected_independent_witnesses": 2,
+      "expected_vdp": 2,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-13",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-13",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "فهذا الخبر",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-1088",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-1088",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "فلا ينافي",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-169",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-169",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-188",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-188",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-168",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-168",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-155",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-155",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "التقية",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-186",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-186",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-10236",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-10236",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_rawi",
+      "forbidden_in_matn": "قال ابن سماعة",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-26",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-26",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "فهذا الخبر",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-193",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-193",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "التقية",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-608",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-608",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-815",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-815",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "محمول على التقية",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-360",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-360",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "قال محمد بن الحسن",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-580",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-580",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-564",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-564",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-579",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-579",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-10258",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-10258",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_rawi",
+      "forbidden_in_matn": "قال ابن سماعة",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-159",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-159",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-pos-tahdhib-84",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "positive_commentary_separation",
+      "uid": "tahdhib-84",
+      "source_book_id": "10083",
+      "expected_layer_type": "kalam_al_musannif",
+      "forbidden_in_matn": "فلا ينافي",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat4-neg-alkafi-189",
+      "category": "compiler_and_transmitter_commentary",
+      "subtype": "negative_control_intact_matn",
+      "uid": "alkafi-189",
+      "source_book_id": "11005",
+      "must_preserve_phrase": "كتاب الله",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-2975",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 2975,
+      "person_name_ar": "الحسن بن علي بن فضال",
+      "volume": 6,
+      "entry_page_start": 48,
+      "entry_page_end": 57,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "الحسن بن علی بن فضال الکوفی: قال ابو عمرو: قا",
+          "expected_page": 51
+        },
+        {
+          "quote_prefix_norm": "الحسن بن علی بن فضال، کان فطحیا یقول بامامة ع",
+          "expected_page": 53
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-2632",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 2632,
+      "person_name_ar": "حريز بن عبد الله",
+      "volume": 5,
+      "entry_page_start": 230,
+      "entry_page_end": 245,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "حریز بن عبد الله السجستانی، ثقة، کوفی، سکن سج",
+          "expected_page": 231
+        },
+        {
+          "quote_prefix_norm": ": محمد بن مسعود، قال: حدثنی جعفر بن احمد بن ا",
+          "expected_page": 232
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-11321",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 11321,
+      "person_name_ar": "محمد بن علي بن النعمان بن أبي طريفة",
+      "volume": 18,
+      "entry_page_start": 34,
+      "entry_page_end": 43,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "محمد بن النعمان الاحول، یلقب عندنا مؤمن الطاق",
+          "expected_page": 35
+        },
+        {
+          "quote_prefix_norm": "ابو جعفر الاحول محمد بن علی بن النعمان مؤمن ا",
+          "expected_page": 36
+        },
+        {
+          "quote_prefix_norm": "حدثنی محمد بن الحسن، قال: حدثنی الحسن بن خرزا",
+          "expected_page": 36
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-5315",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 5315,
+      "person_name_ar": "سلمان الفارسي",
+      "volume": 9,
+      "entry_page_start": 194,
+      "entry_page_end": 207,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "حمدویه، و ابراهیم ابنا نصیر، قالا: حدثنا محمد",
+          "expected_page": 195
+        },
+        {
+          "quote_prefix_norm": "الروایات فی مدح سلمان و جلالته متواترة، تاتی",
+          "expected_page": 207
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-9954",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 9954,
+      "person_name_ar": "محمد بن أبي زينب",
+      "volume": 15,
+      "entry_page_start": 255,
+      "entry_page_end": 272,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "محمد بن مقلاص الاسدی الکوفی ابو الخطاب: ملعون",
+          "expected_page": 256
+        },
+        {
+          "quote_prefix_norm": "محمد بن ابی زینب ابو الخطاب الاجذع الزراد، مو",
+          "expected_page": 256
+        },
+        {
+          "quote_prefix_norm": "عملت الطائفة بما رواه ابو الخطاب محمد بن ابی",
+          "expected_page": 256
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-861",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 861,
+      "person_name_ar": "أحمد بن محمد بن خالد البرقي",
+      "volume": 3,
+      "entry_page_start": 49,
+      "entry_page_end": 61,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "قال ابن الغضائری: طعن علیه القمیون، و لیس الط",
+          "expected_page": 53
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-803",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 803,
+      "person_name_ar": "أحمد بن محمد بن أبي نصر",
+      "volume": 3,
+      "entry_page_start": 17,
+      "entry_page_end": 30,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "کان واقفا، ثم رجع لما ظهر من المعجزات علی ید",
+          "expected_page": 18
+        },
+        {
+          "quote_prefix_norm": "احمد بن محمد بن عمرو بن ابی نصر زید مولی السک",
+          "expected_page": 18
+        },
+        {
+          "quote_prefix_norm": "وجدت بخط جبرئیل بن احمد الفاریابی: حدثنی محمد",
+          "expected_page": 19
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-11294",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 11294,
+      "person_name_ar": "محمد بن علي بن محبوب",
+      "volume": 18,
+      "entry_page_start": 9,
+      "entry_page_end": 24,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "فاول ما فی هذا الخبر انه ضعیف الاسناد جدا، لا",
+          "expected_page": 10
+        },
+        {
+          "quote_prefix_norm": "فی المقام کلام تقدم فی محمد بن الحسن الصفار،",
+          "expected_page": 24
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-3944",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 3944,
+      "person_name_ar": "حماد بن عثمان الناب",
+      "volume": 7,
+      "entry_page_start": 224,
+      "entry_page_end": 235,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "عده الشیخ و الکشی من اصحاب الرضا",
+          "expected_page": 231
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-9985",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 9985,
+      "person_name_ar": "محمد بن أبي عمير زياد",
+      "volume": 15,
+      "entry_page_start": 291,
+      "entry_page_end": 306,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "محمد بن ابی عمیر، یکنی ابا احمد، من موالی الا",
+          "expected_page": 292
+        },
+        {
+          "quote_prefix_norm": "قال ابو عمرو: قال محمد بن مسعود: حدثنی علی بن",
+          "expected_page": 293
+        },
+        {
+          "quote_prefix_norm": "و یاتی له روایات بعنوان ابن ابی عمیر.",
+          "expected_page": 306
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-5406",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 5406,
+      "person_name_ar": "سليمان بن خالد",
+      "volume": 9,
+      "entry_page_start": 255,
+      "entry_page_end": 265,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "سلیمان بن خالد ابو الربیع الهلالی مولاهم، کوف",
+          "expected_page": 256
+        },
+        {
+          "quote_prefix_norm": "و ما کان فیه عن سلیمان بن خالد البجلی فقد روی",
+          "expected_page": 256
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-12445",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 12445,
+      "person_name_ar": "معلى بن خنيس أبو عبد الله",
+      "volume": 19,
+      "entry_page_start": 258,
+      "entry_page_end": 269,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "معلی ابو عثمان الاحول، عن معلی بن خنیس، له کت",
+          "expected_page": 259
+        },
+        {
+          "quote_prefix_norm": "معلی بن خنیس، مولی ابی عبد الله (ع) ، کوفی بز",
+          "expected_page": 259
+        },
+        {
+          "quote_prefix_norm": "معلی بن خنیس مولی ابی عبد الله (ع) ، کان اول",
+          "expected_page": 260
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-4642",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 4642,
+      "person_name_ar": "زرارة بن أعين",
+      "volume": 8,
+      "entry_page_start": 225,
+      "entry_page_end": 267,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "اجتمعت العصابة علی تصدیق هؤلاء الاولین من اصح",
+          "expected_page": 227
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-13269",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 13269,
+      "person_name_ar": "هشام بن الحكم",
+      "volume": 20,
+      "entry_page_start": 297,
+      "entry_page_end": 323,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "هشام بن الحکم، کان من خواص سیدنا مولانا موسی",
+          "expected_page": 298
+        },
+        {
+          "quote_prefix_norm": "هشام بن الحکم، مولی بنی شیبان، کوفی، تحول من",
+          "expected_page": 299
+        },
+        {
+          "quote_prefix_norm": "قال الفضل بن شاذان: هشام بن الحکم اصله کوفی،",
+          "expected_page": 300
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-9741",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 9741,
+      "person_name_ar": "ليث بن البختري",
+      "volume": 15,
+      "entry_page_start": 144,
+      "entry_page_end": 157,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "لیث بن البختری المرادی: ابو بصیر، یکنی ابا مح",
+          "expected_page": 145
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-5027",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 5027,
+      "person_name_ar": "سعد بن عبد الله",
+      "volume": 9,
+      "entry_page_start": 77,
+      "entry_page_end": 90,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "سعد بن عبد الله القمی: یکنی ابا القاسم، جلیل",
+          "expected_page": 79
+        },
+        {
+          "quote_prefix_norm": "الظاهر وقوع السقط فیه، فان سعد بن عبد الله لا",
+          "expected_page": 89
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat5-rijal-attr-902",
+      "category": "rijal_attribution_and_conflicting_evaluations",
+      "person_id": 902,
+      "person_name_ar": "أحمد بن محمد بن عيسى الأشعري القمي",
+      "volume": 3,
+      "entry_page_start": 85,
+      "entry_page_end": 110,
+      "verified_later_page_quotes": [
+        {
+          "quote_prefix_norm": "قال نصر بن الصباح: احمد بن محمد بن عیسی لا یر",
+          "expected_page": 87
+        },
+        {
+          "quote_prefix_norm": "عده البرقی- من غیر توصیف- من اصحاب الهادی",
+          "expected_page": 88
+        },
+        {
+          "quote_prefix_norm": "فی المستدرک و الوسائل و الوافی: سعد بن عبد ال",
+          "expected_page": 110
+        }
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-162-istibsar-172",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-162",
+      "partner_uid": "istibsar-172",
+      "distinctive_words_a": [
+        "الرجل",
+        "ایجزی"
+      ],
+      "distinctive_words_b": [
+        "ایجوز",
+        "للرجل"
+      ],
+      "jaccard": 0.692,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-201-istibsar-200",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-201",
+      "partner_uid": "istibsar-200",
+      "distinctive_words_a": [
+        "علیکم"
+      ],
+      "distinctive_words_b": [
+        "علیک"
+      ],
+      "jaccard": 0.818,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-184-alkafi-3941",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-184",
+      "partner_uid": "alkafi-3941",
+      "distinctive_words_a": [
+        "ایجزیه",
+        "قدمیه"
+      ],
+      "distinctive_words_b": [
+        "قدمه",
+        "یجزئه"
+      ],
+      "jaccard": 0.75,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-96-istibsar-140",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-96",
+      "partner_uid": "istibsar-140",
+      "distinctive_words_a": [
+        "النوم",
+        "وثلاثا"
+      ],
+      "distinctive_words_b": [
+        "وثلاث"
+      ],
+      "jaccard": 0.833,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-282-alkafi-4405",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-282",
+      "partner_uid": "alkafi-4405",
+      "distinctive_words_a": [
+        "فاذا",
+        "مادام",
+        "وان"
+      ],
+      "distinctive_words_b": [
+        "دام",
+        "فان"
+      ],
+      "jaccard": 0.722,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-277-istibsar-522",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-277",
+      "partner_uid": "istibsar-522",
+      "distinctive_words_a": [
+        "تعمل",
+        "وتعمل"
+      ],
+      "distinctive_words_b": [
+        "وتصلی"
+      ],
+      "jaccard": 0.8,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-502-alkafi-4186",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-502",
+      "partner_uid": "alkafi-4186",
+      "distinctive_words_a": [
+        "وتصلی"
+      ],
+      "distinctive_words_b": [
+        "تعمل"
+      ],
+      "jaccard": 0.857,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-7-istibsar-248",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-7",
+      "partner_uid": "istibsar-248",
+      "distinctive_words_a": [
+        "الاخبار",
+        "التی",
+        "سایر",
+        "فمعناها"
+      ],
+      "distinctive_words_b": [
+        "الخبرین",
+        "الذی",
+        "الکلام",
+        "جری"
+      ],
+      "jaccard": 0.635,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-154-alkafi-3925",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-154",
+      "partner_uid": "alkafi-3925",
+      "distinctive_words_a": [
+        "حینئذ",
+        "وکذلک"
+      ],
+      "distinctive_words_b": [
+        "کذلک"
+      ],
+      "jaccard": 0.75,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-167-istibsar-185",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-167",
+      "partner_uid": "istibsar-185",
+      "distinctive_words_a": [
+        "بعضهما",
+        "بعوض",
+        "تعالی",
+        "فاغسلوا"
+      ],
+      "distinctive_words_b": [
+        "اغسلوا",
+        "الدین",
+        "ببعضهما",
+        "بعض"
+      ],
+      "jaccard": 0.859,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-250-istibsar-222",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-250",
+      "partner_uid": "istibsar-222",
+      "distinctive_words_a": [
+        "ابدء",
+        "بالراس",
+        "بدء",
+        "فابدء"
+      ],
+      "distinctive_words_b": [
+        "ابدا",
+        "بدا",
+        "فابدا",
+        "وان"
+      ],
+      "jaccard": 0.778,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-93-istibsar-138",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-93",
+      "partner_uid": "istibsar-138",
+      "distinctive_words_a": [
+        "بمثلی"
+      ],
+      "distinctive_words_b": [
+        "مثلا"
+      ],
+      "jaccard": 0.778,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-153-alkafi-3922",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-153",
+      "partner_uid": "alkafi-3922",
+      "distinctive_words_a": [
+        "شعر",
+        "عزوجل",
+        "نقض",
+        "والابهام"
+      ],
+      "distinctive_words_b": [
+        "الابهام",
+        "الوسطی",
+        "تعالی",
+        "نقص"
+      ],
+      "jaccard": 0.692,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-258-istibsar-227",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-258",
+      "partner_uid": "istibsar-227",
+      "distinctive_words_a": [
+        "توضاء",
+        "فمسح",
+        "واتبع",
+        "یعید"
+      ],
+      "distinctive_words_b": [
+        "اتبع",
+        "توضا",
+        "وقال",
+        "یعد"
+      ],
+      "jaccard": 0.724,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-3549-alkafi-5653",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-3549",
+      "partner_uid": "alkafi-5653",
+      "distinctive_words_a": [
+        "القضاء",
+        "اکثر",
+        "ذکرناه",
+        "شاء"
+      ],
+      "distinctive_words_b": [
+        "البس",
+        "تتمها",
+        "تلح",
+        "فتقول"
+      ],
+      "jaccard": 0.75,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-241-istibsar-179",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-241",
+      "partner_uid": "istibsar-179",
+      "distinctive_words_a": [
+        "قفا"
+      ],
+      "distinctive_words_b": [
+        "قفاء"
+      ],
+      "jaccard": 0.875,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-327-alkafi-4018",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-327",
+      "partner_uid": "alkafi-4018",
+      "distinctive_words_a": [
+        "فتنزل"
+      ],
+      "distinctive_words_b": [
+        "تنزل"
+      ],
+      "jaccard": 0.833,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat6-matn-var-tahdhib-39-istibsar-291",
+      "category": "textual_variants_and_interpolation",
+      "seed_uid": "tahdhib-39",
+      "partner_uid": "istibsar-291",
+      "distinctive_words_a": [
+        "واستحیا"
+      ],
+      "distinctive_words_b": [
+        "النبی",
+        "فاستحیی"
+      ],
+      "jaccard": 0.857,
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-70",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-70",
+      "recorded_grade_ar": "ضعيف على المشهور",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/120",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-5",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-5",
+      "recorded_grade_ar": "موثق ول يقصر عن الصحيح",
+      "expect_disconnected": false,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/33",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-principle-2",
+      "category": "methodological_disagreements",
+      "subtype": "test_rijal_principle",
+      "subject": "أحمد بن محمد بن أبي نصر",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-principle-6",
+      "category": "methodological_disagreements",
+      "subtype": "test_rijal_principle",
+      "subject": "أبان بن عثمان",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-11",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-11",
+      "recorded_grade_ar": "مرسل",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/36",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-88",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-88",
+      "recorded_grade_ar": "مرسل",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/130",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-13",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-13",
+      "recorded_grade_ar": "ضعيف",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/65",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-15",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-15",
+      "recorded_grade_ar": "مرسل",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/76",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-principle-5",
+      "category": "methodological_disagreements",
+      "subtype": "test_rijal_principle",
+      "subject": "حماد بن عيسى",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-91",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-91",
+      "recorded_grade_ar": "مرفوع",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/132",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-75",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-75",
+      "recorded_grade_ar": "ضعيف على المشهور وربما يعد موثقا",
+      "expect_disconnected": false,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/125",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-30",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-30",
+      "recorded_grade_ar": "مرسل",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/92",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-principle-3",
+      "category": "methodological_disagreements",
+      "subtype": "test_rijal_principle",
+      "subject": "جميل بن دراج",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-79",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-79",
+      "recorded_grade_ar": "مرفوع",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/127",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat7-method-alkafi-3",
+      "category": "methodological_disagreements",
+      "subtype": "grading_vs_structure",
+      "uid": "alkafi-3",
+      "recorded_grade_ar": "مرسل",
+      "expect_disconnected": true,
+      "expected_mirat_url": "https://lib.eshia.ir/71429/1/32",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-salat_al_jumua",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "الجمعة واجبة",
+        "صلاة الجمعة"
+      ],
+      "counter_queries": [
+        "تسقط في الغيبة",
+        "خمس صلوات"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-bada_and_ilm",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "البداء",
+        "ما عبد الله بشيء مثل البداء"
+      ],
+      "counter_queries": [
+        "علم الله",
+        "لا يبدو لله عن جهل"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-raja_doctrine",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "من لم يؤمن برجعتنا فليس منا",
+        "الرجعة"
+      ],
+      "counter_queries": [
+        "أيام الله ثلاثة"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-sahw_al_nabi",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "أسهاه في صلاته",
+        "ذو الشمالين"
+      ],
+      "counter_queries": [
+        "ليس على الإمام سهو"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-isma_and_tabliqh",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "الأئمة معصومون",
+        "حجج الله على خلقه"
+      ],
+      "counter_queries": [
+        "نحن عبيد مخلوقون"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-taqiyya_and_blood_limit",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "التقية ديني",
+        "التقية من ديني"
+      ],
+      "counter_queries": [
+        "إذا بلغت التقية الدم فلا تقية"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-khums_tahlil_vs_wujub",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "الخمس في الغنائم",
+        "الخمس على خمسة أشياء"
+      ],
+      "counter_queries": [
+        "أحللنا ذلك لشيعتنا لتطيب ولادتهم"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-jabr_wa_tafwid",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "لا جبر ولا تفويض",
+        "أمر بين أمرين"
+      ],
+      "counter_queries": [
+        "أجبر الله العباد"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-qunut_in_salat",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "القنوت في كل صلاة",
+        "القنوت في الوتر"
+      ],
+      "counter_queries": [
+        "القنوت بما تيسر"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-sawm_al_safar",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "الصوم في السفر كالفطر في الحضر"
+      ],
+      "counter_queries": [
+        "إن أقام عشرة أيام فليتم"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-imam_written_ruqa",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "فكتبت رقعة",
+        "فوقع إلي"
+      ],
+      "counter_queries": [
+        "التوقيع",
+        "خرج التوقيع"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat8-semantic-two_ghaybas",
+      "category": "semantic_retrieval_and_counterevidence",
+      "main_queries": [
+        "له غيبتان إحداهما أطول من الأخرى"
+      ],
+      "counter_queries": [
+        "الغيبة الأولى"
+      ],
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-alkafi-1881",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "alkafi-1881",
+      "source_book_id": "11005",
+      "student_position": 2,
+      "student_person_id": 3230,
+      "student_name_ar": "الحسين بن أبان",
+      "student_gen_interval": [
+        7,
+        7
+      ],
+      "teacher_position": 3,
+      "teacher_person_id": 15600,
+      "teacher_name_ar": "محمد بن علي الباقر عليه السلام",
+      "teacher_gen_interval": [
+        4,
+        4
+      ],
+      "min_generation_gap": 3,
+      "source_ref": "https://lib.eshia.ir/11005/2/127",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-alkafi-11706",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "alkafi-11706",
+      "source_book_id": "11005",
+      "student_position": 3,
+      "student_person_id": 11061,
+      "student_name_ar": "محمد بن عبد الله بن سيابة",
+      "student_gen_interval": [
+        7,
+        7
+      ],
+      "teacher_position": 4,
+      "teacher_person_id": 2389,
+      "teacher_name_ar": "جندب بن عبد الله الأزدي",
+      "teacher_gen_interval": [
+        1,
+        3
+      ],
+      "min_generation_gap": 4,
+      "source_ref": "https://lib.eshia.ir/11005/6/306",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-tahdhib-7121",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "tahdhib-7121",
+      "source_book_id": "10083",
+      "student_position": 4,
+      "student_person_id": 10208,
+      "student_name_ar": "محمد بن إسماعيل البصري",
+      "student_gen_interval": [
+        10,
+        10
+      ],
+      "teacher_position": 5,
+      "teacher_person_id": 15601,
+      "teacher_name_ar": "جعفر بن محمد الصادق عليه السلام",
+      "teacher_gen_interval": [
+        5,
+        5
+      ],
+      "min_generation_gap": 5,
+      "source_ref": "https://lib.eshia.ir/10083/6/71",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-tahdhib-2383",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "tahdhib-2383",
+      "source_book_id": "10083",
+      "student_position": 5,
+      "student_person_id": 9129,
+      "student_name_ar": "عيسى بن حمزة",
+      "student_gen_interval": [
+        8,
+        8
+      ],
+      "teacher_position": 6,
+      "teacher_person_id": 15601,
+      "teacher_name_ar": "جعفر بن محمد الصادق عليه السلام",
+      "teacher_gen_interval": [
+        5,
+        5
+      ],
+      "min_generation_gap": 3,
+      "source_ref": "https://lib.eshia.ir/10083/2/215",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-faqih-196",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "faqih-196",
+      "source_book_id": "11021",
+      "student_position": 0,
+      "student_person_id": 5315,
+      "student_name_ar": "سلمان الفارسي",
+      "student_gen_interval": [
+        7,
+        7
+      ],
+      "teacher_position": 1,
+      "teacher_person_id": 15596,
+      "teacher_name_ar": "علي بن أبي طالب أمير المؤمنين عليه السلام",
+      "teacher_gen_interval": [
+        1,
+        1
+      ],
+      "min_generation_gap": 6,
+      "source_ref": "https://lib.eshia.ir/11021/1/91",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-tahdhib-3757",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "tahdhib-3757",
+      "source_book_id": "10083",
+      "student_position": 4,
+      "student_person_id": 16948,
+      "student_name_ar": "عبد الرحمن بن زید ابی زید",
+      "student_gen_interval": [
+        8,
+        8
+      ],
+      "teacher_position": 5,
+      "teacher_person_id": 15601,
+      "teacher_name_ar": "جعفر بن محمد الصادق عليه السلام",
+      "teacher_gen_interval": [
+        5,
+        5
+      ],
+      "min_generation_gap": 3,
+      "source_ref": "https://lib.eshia.ir/10083/3/236",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-faqih-4608",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "faqih-4608",
+      "source_book_id": "11021",
+      "student_position": 0,
+      "student_person_id": 15940,
+      "student_name_ar": "جابر بن عبد الله الانصاری",
+      "student_gen_interval": [
+        5,
+        5
+      ],
+      "teacher_position": 1,
+      "teacher_person_id": 15594,
+      "teacher_name_ar": "النبي محمد صلى الله عليه وآله",
+      "teacher_gen_interval": [
+        0,
+        0
+      ],
+      "min_generation_gap": 5,
+      "source_ref": "https://lib.eshia.ir/11021/3/466",
+      "split": "held_out"
+    },
+    {
+      "case_id": "cat9-chrono-tahdhib-12557",
+      "category": "historical_and_chronological_impossibilities",
+      "uid": "tahdhib-12557",
+      "source_book_id": "10083",
+      "student_position": 3,
+      "student_person_id": 6827,
+      "student_name_ar": "عبد الله بن زرارة",
+      "student_gen_interval": [
+        7,
+        7
+      ],
+      "teacher_position": 4,
+      "teacher_person_id": 15600,
+      "teacher_name_ar": "محمد بن علي الباقر عليه السلام",
+      "teacher_gen_interval": [
+        4,
+        4
+      ],
+      "min_generation_gap": 3,
+      "source_ref": "https://lib.eshia.ir/10083/9/343",
+      "split": "held_out"
+    }
+  ]
+}
