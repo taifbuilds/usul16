@@ -15,7 +15,7 @@ import hashlib
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from eshia_research.compiler_dependency import (
@@ -56,9 +56,19 @@ from eshia_research.rijal.effective_resolution import (
     load_admin_decisions,
 )
 from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
-from eshia_research.stage2_extract import strip_cross_ref_suffix
+from eshia_research.stage2_extract import COMPILER_DEATH_AH, strip_cross_ref_suffix
 
 _STAGED_UID_RE = re.compile(r"^staged:(?:.+:)?(\d+)$")
+_BACKREF_SURFACES = frozenset(
+    normalise_arabic_persian(x)
+    for x in ("عنه", "وعنه", "وبهذا الإسناد", "بهذا الإسناد", "عنهما", "وعنهما")
+)
+_BOOK_PRIMARY_ORDER: dict[str, int] = {
+    "11005": 1,
+    "11021": 2,
+    "10083": 3,
+    "11002": 4,
+}
 _MASUM_SURFACE_RE = re.compile(
     normalise_arabic_persian(
         r"^(?:رسول\s+الله|النبي|امير\s+المومنين|ابي\s+عبد\s+الله|ابو\s+عبد\s+الله|"
@@ -248,6 +258,15 @@ def compute_witness_ledger(
             "distinct_endpoints": [],
             "independent_endpoint_count": 0,
             "independent_endpoints": [],
+            "endpoint_uncertainty_bounds": {
+                "min_independent_endpoints": 0,
+                "max_independent_endpoints": 0,
+                "max_endpoints_if_disputed_variants_split": 0,
+                "distinct_printed_endpoints_across_all_witnesses": 0,
+                "disputed_family_count": 0,
+                "disputed_families": [],
+            },
+            "transmission_families": [],
             "source_dependencies": [],
             "shared_lower_link_count": 0,
             "shared_lower_links": [],
@@ -286,8 +305,9 @@ def compute_witness_ledger(
     compiler_priors = _load_compiler_priors(db, all_clusters) if mode == "most_probable" else {}
     ts_priors = _load_teacher_student_priors(db, all_clusters) if mode == "most_probable" else {}
 
-    # 1. Fetch Four Books hadiths
+    # 1. Fetch Four Books hadiths (plus preceding 1-5 hadiths for `عنه` / `وبهذا الإسناد` back-references)
     fb_by_uid: dict[str, Hadith] = {}
+    prev_fb_by_key: dict[tuple[int, int], Hadith] = {}
     chains_by_hid: dict[int, list[Chain]] = defaultdict(list)
     gradings_by_hid: dict[int, list[dict[str, Any]]] = defaultdict(list)
     mashyakha_count_by_cid: dict[int, int] = defaultdict(int)
@@ -303,11 +323,14 @@ def compute_witness_ledger(
             .where(Hadith.public_id.in_(fb_requested))
         ):
             fb_by_uid[h.public_id] = h
+            prev_fb_by_key[(h.book_id, h.sequence_in_book)] = h
 
         hids = [h.id for h in fb_by_uid.values()]
         if hids:
             node_ids: list[int] = []
             chain_ids: list[int] = []
+            backref_fb_keys: set[tuple[int, int]] = set()
+            by_hid_temp = {h.id: h for h in fb_by_uid.values()}
             for c in db.scalars(
                 select(Chain)
                 .options(selectinload(Chain.nodes))
@@ -318,6 +341,38 @@ def compute_witness_ledger(
                 chain_ids.append(c.id)
                 for nd in c.nodes:
                     node_ids.append(nd.id)
+                    if nd.position == 0 and (
+                        nd.node_type == "pronoun_relation"
+                        or normalise_arabic_persian(nd.token_normalised or nd.raw_token) in _BACKREF_SURFACES
+                    ):
+                        h_curr = by_hid_temp.get(c.hadith_id)
+                        if h_curr is not None:
+                            for back in range(1, 6):
+                                if h_curr.sequence_in_book - back > 0:
+                                    backref_fb_keys.add((h_curr.book_id, h_curr.sequence_in_book - back))
+
+            missing_fb_keys = sorted(k for k in backref_fb_keys if k not in prev_fb_by_key)
+            if missing_fb_keys:
+                prev_hids: list[int] = []
+                for i_k in range(0, len(missing_fb_keys), 250):
+                    chunk_k = missing_fb_keys[i_k : i_k + 250]
+                    for ph in db.scalars(
+                        select(Hadith).where(
+                            tuple_(Hadith.book_id, Hadith.sequence_in_book).in_(chunk_k)
+                        )
+                    ):
+                        prev_fb_by_key[(ph.book_id, ph.sequence_in_book)] = ph
+                        prev_hids.append(ph.id)
+                if prev_hids:
+                    for pc in db.scalars(
+                        select(Chain)
+                        .options(selectinload(Chain.nodes))
+                        .where(Chain.hadith_id.in_(prev_hids))
+                        .order_by(Chain.hadith_id, Chain.chain_number)
+                    ):
+                        chains_by_hid[pc.hadith_id].append(pc)
+                        for pnd in pc.nodes:
+                            node_ids.append(pnd.id)
 
             for g in db.scalars(
                 select(HadithGrading).where(HadithGrading.hadith_id.in_(hids))
@@ -397,7 +452,7 @@ def compute_witness_ledger(
             ):
                 st_chains_by_rid[sc.staged_report_id].append(sc)
                 if sc.opening_type == "back_reference":
-                    for back in (1, 2):
+                    for back in range(1, 6):
                         if sc.staged_report_id - back > 0:
                             backref_prev_ids.add(sc.staged_report_id - back)
                 for sn in sc.nodes:
@@ -893,11 +948,14 @@ def compute_witness_ledger(
 
         return ep_summary, last_named_summary, anon_links, prefix_edges
 
-    for uid in ordered_uids:
+    not_found_set: set[str] = set()
+    # Process all witnesses in canonical sorted UID order so every internal structure,
+    # map, tie-break, and dependency graph is 100% invariant under input permutations.
+    for uid in sorted(ordered_uids):
         if uid in st_requested:
             sr = st_by_id.get(st_requested[uid])
             if sr is None:
-                not_found_uids.append(uid)
+                not_found_set.add(uid)
                 continue
             stage2_count += 1
             sbid = sr.source_book_id
@@ -948,9 +1006,9 @@ def compute_witness_ledger(
                             "prior_rule": None,
                         }
                     )
-                # Inspect preceding 1-2 Stage 2 reports for `وبهذا الإسناد` / `عنه` upper chain
+                # Inspect preceding 1-5 Stage 2 reports for `وبهذا الإسناد` / `عنه` upper chain
                 if sc0.opening_type == "back_reference" and primary_nodes:
-                    for back in (1, 2):
+                    for back in range(1, 6):
                         psr = prev_st_by_id.get(sr.id - back)
                         if (
                             psr is None
@@ -1109,7 +1167,7 @@ def compute_witness_ledger(
         else:
             h = fb_by_uid.get(uid)
             if h is None:
-                not_found_uids.append(uid)
+                not_found_set.add(uid)
                 continue
             four_books_count += 1
             sbid = h.book.source_book_id
@@ -1134,6 +1192,7 @@ def compute_witness_ledger(
 
             c_list = chains_by_hid.get(h.id, [])
             primary_nodes = []
+            backref_upper_nodes = []
             applied_priors = []
             mash_cnt = 0
             if c_list:
@@ -1183,6 +1242,79 @@ def compute_witness_ledger(
                             "prior_rule": None,
                         }
                     )
+
+                # Inspect preceding 1-5 Four Books hadiths in the same volume when node 0 is `عنه` / `وعنه` / `وبهذا الإسناد`
+                if primary_nodes and (
+                    primary_nodes[0]["surface_norm"] in _BACKREF_SURFACES
+                    or (
+                        c0.nodes
+                        and sorted(c0.nodes, key=lambda x: x.position)[0].node_type == "pronoun_relation"
+                        and primary_nodes[0]["cluster_root_id"] is None
+                    )
+                ):
+                    for back in range(1, 6):
+                        ph = prev_fb_by_key.get((h.book_id, h.sequence_in_book - back))
+                        if ph is None or ph.volume_start != h.volume_start:
+                            continue
+                        pc_list = chains_by_hid.get(ph.id, [])
+                        if not pc_list:
+                            continue
+                        p_nodes_sorted = sorted(pc_list[0].nodes, key=lambda x: x.position)
+                        if not p_nodes_sorted:
+                            continue
+                        p0_norm = normalise_arabic_persian(
+                            p_nodes_sorted[0].token_normalised or p_nodes_sorted[0].raw_token
+                        )
+                        if p_nodes_sorted[0].node_type == "pronoun_relation" or p0_norm in _BACKREF_SURFACES:
+                            continue
+                        first_named_norm = next(
+                            (n["surface_norm"] for n in primary_nodes[1:] if not n["is_gap"] and not n["is_masum"]),
+                            "",
+                        )
+                        graft_idx = -1
+                        for idx_p, pnd in enumerate(p_nodes_sorted):
+                            pnd_norm = normalise_arabic_persian(pnd.token_normalised or pnd.raw_token)
+                            if first_named_norm and pnd_norm == first_named_norm and idx_p > 0:
+                                graft_idx = idx_p
+                                break
+                        upper_slice = p_nodes_sorted[:graft_idx] if graft_idx > 0 else p_nodes_sorted[:1]
+                        for pnd in upper_slice:
+                            ptop = rank1_by_nid.get(pnd.id)
+                            pdec = admin_decs.get(pnd.id)
+                            peff = apply_admin_decision(
+                                ptop.status if ptop else None,
+                                ptop.person_id if ptop else None,
+                                pdec,
+                            )
+                            prpid = peff.person_id if peff.confident else None
+                            proot = min(all_clusters.get(prpid, {prpid})) if prpid is not None else None
+                            ppobj = persons_by_id.get(proot) if proot is not None else None
+                            p_raw, p_norm, _ = strip_cross_ref_suffix(
+                                pnd.raw_token,
+                                pnd.token_normalised or normalise_arabic_persian(pnd.raw_token),
+                            )
+                            backref_upper_nodes.append(
+                                {
+                                    "position": pnd.position,
+                                    "surface_form": p_raw,
+                                    "surface_norm": p_norm,
+                                    "cluster_root_id": proot,
+                                    "canonical_name_ar": ppobj.canonical_name_ar if ppobj else None,
+                                    "resolution_status": "resolved" if proot is not None else "unresolved",
+                                    "is_masum": bool(
+                                        pnd.node_type == "imam"
+                                        or (ppobj is not None and ppobj.kind == "masum")
+                                        or _is_masum_surface(p_norm)
+                                    ),
+                                    "is_gap": False,
+                                    "prior_rule": f"back_reference_upper_chain:{ph.public_id}",
+                                }
+                            )
+                        if mode == "most_probable" and backref_upper_nodes:
+                            primary_nodes = [*backref_upper_nodes, *primary_nodes[1:]]
+                            applied_priors.append(f"back_reference_upper_chain:{ph.public_id}")
+                        break
+
                 _enrich_kinship_and_unnamed_nodes(primary_nodes, applied_priors)
                 applied_priors.extend(_apply_priors_to_nodes(sbid, primary_nodes))
 
@@ -1195,7 +1327,12 @@ def compute_witness_ledger(
             matn_raw = disc_fb["transmitted_matn_raw"]
             isnad_val = h.isnad_raw or (c_list[0].raw_isnad if c_list else "")
             seg = _segment_spans_with_discourse(raw_body_fb, disc_fb)
-            via_compilers = detect_compilers_in_chain(sbid, non_masum)
+            compiler_scan_nodes_fb = (
+                non_masum
+                if mode == "most_probable" or not backref_upper_nodes
+                else [*(n for n in backref_upper_nodes if not n["is_masum"]), *non_masum]
+            )
+            via_compilers = detect_compilers_in_chain(sbid, compiler_scan_nodes_fb)
             rec_obj = {
                 "witness_uid": uid,
                 "origin": "four_books",
@@ -1268,18 +1405,63 @@ def compute_witness_ledger(
                 {"isnad_raw": isnad_val, "matn_raw": matn_raw, "segmentation": seg}
             )
 
-    # 3b. Source / compiler dependency, embedded sub-chain, and intra-book duplicate resolution
-    source_dependencies: list[dict[str, Any]] = []
+    not_found_uids = sorted(not_found_set)
+
+    # 3b. Permutation-invariant dependency graph & Transmission Family construction
+    n_wit = len(witness_records)
+    directed_parents: dict[int, list[int]] = defaultdict(list)
+    directed_dep_record: dict[int, dict[str, Any]] = {}
+    equiv_edges: dict[tuple[int, int], tuple[str, str]] = {}
+
+    # Pre-compute resolved non-Ma'sum person sets per witness for route compatibility checks
+    resolved_pid_sets = [
+        {
+            int(lnk["cluster_root_person_id"])
+            for lnk in w.get("non_masum_links", [])
+            if lnk.get("cluster_root_person_id") is not None
+        }
+        for w in witness_records
+    ]
+
     for i, w_i in enumerate(witness_records):
         wi_int = witness_internals[i]
-        # Tier A: Witness transmits explicitly through an extant compiler in our corpus
+        ep_pid_i = (w_i.get("endpoint") or {}).get("cluster_root_person_id")
+        ep_key_i = (w_i.get("endpoint") or {}).get("endpoint_key")
+        ln_key_i = (w_i.get("last_named_transmitter") or {}).get("endpoint_key")
+        # Tier A: Strict chronological dependency via extant compiler named in chain
         for comp in w_i["via_extant_compilers"]:
             comp_books = set(comp["compiled_book_ids"])
-            matched_up_uids: list[str] = []
+            comp_pos = int(comp.get("node_position", 0))
+            downstream_pids_i = {
+                int(lnk["cluster_root_person_id"])
+                for lnk in w_i.get("non_masum_links", [])
+                if lnk.get("cluster_root_person_id") is not None and int(lnk.get("position", 0)) >= comp_pos
+            } - set(COMPILER_BY_BOOK_ID[next(iter(comp_books))].known_person_ids if comp_books and next(iter(comp_books)) in COMPILER_BY_BOOK_ID else set())
+            matched_up_indices: list[int] = []
             matched_method: str | None = None
             for j, w_j in enumerate(witness_records):
                 if i == j or w_j["source_book_id"] not in comp_books:
                     continue
+                # If both downstream chain and candidate upstream witness have resolved narrators,
+                # require lower-chain compatibility so a second independent companion chain in the
+                # same chapter (e.g. Zurara vs Yaqtin in al-Kafi) is never falsely merged!
+                ep_pid_j = (w_j.get("endpoint") or {}).get("cluster_root_person_id")
+                ep_key_j = (w_j.get("endpoint") or {}).get("endpoint_key")
+                ln_key_j = (w_j.get("last_named_transmitter") or {}).get("endpoint_key")
+                if downstream_pids_i and resolved_pid_sets[j]:
+                    chain_compatible = bool(
+                        (ep_key_i and ep_key_i == ep_key_j)
+                        or (ep_pid_j is not None and ep_pid_j in downstream_pids_i)
+                        or (ep_pid_i is not None and ep_pid_i in resolved_pid_sets[j])
+                        or (
+                            (w_i.get("endpoint") or {}).get("is_anonymous_endpoint")
+                            and (w_j.get("endpoint") or {}).get("is_anonymous_endpoint")
+                            and ln_key_i
+                            and ln_key_i == ln_key_j
+                        )
+                    )
+                    if not chain_compatible:
+                        continue
                 wj_int = witness_internals[j]
                 m = texts_share_report_matn(
                     wi_int["isnad_raw"],
@@ -1290,10 +1472,12 @@ def compute_witness_ledger(
                     w_j["source_book_id"],
                 )
                 if m is not None:
-                    matched_up_uids.append(w_j["witness_uid"])
+                    matched_up_indices.append(j)
                     matched_method = matched_method or m
-            if matched_up_uids:
-                dep = {
+            if matched_up_indices:
+                matched_up_uids = sorted(witness_records[j]["witness_uid"] for j in matched_up_indices)
+                directed_parents[i].extend(matched_up_indices)
+                directed_dep_record[i] = {
                     "dependent_witness_uid": w_i["witness_uid"],
                     "dependent_source_book_id": w_i["source_book_id"],
                     "type": "transmits_via_extant_compiler",
@@ -1306,12 +1490,8 @@ def compute_witness_ledger(
                         f"{comp['compiler_name_ar']}, duplicating extant witness(es) {', '.join(matched_up_uids)}."
                     ),
                 }
-                w_i["is_independent_witness"] = False
-                w_i["source_dependency"] = dep
-                source_dependencies.append(dep)
                 break
             else:
-                # Probe DB for unlisted upstream parallel in the compiler's own extant book(s)
                 probe_item = ReportItem(
                     uid=w_i["witness_uid"],
                     source_book_id=w_i["source_book_id"],
@@ -1349,8 +1529,8 @@ def compute_witness_ledger(
                 if unlisted_uids:
                     w_i["unlisted_upstream_compiler_parallels"] = sorted(set(unlisted_uids))[:5]
 
-        # Tier B: Defense-in-depth — excerpt whose outer endpoint is an embedded sub-transmitter inside a fuller witness
-        if w_i["is_independent_witness"] and w_i["endpoint"]:
+        # Tier B: Strict structural dependency — excerpt of an embedded sub-narration inside a longer witness
+        if i not in directed_dep_record and w_i["endpoint"]:
             ep_words = {
                 w
                 for w in normalise_arabic_persian(
@@ -1381,7 +1561,8 @@ def compute_witness_ledger(
                                 w_j["source_book_id"],
                             )
                             if m is not None:
-                                dep = {
+                                directed_parents[i].append(j)
+                                directed_dep_record[i] = {
                                     "dependent_witness_uid": w_i["witness_uid"],
                                     "dependent_source_book_id": w_i["source_book_id"],
                                     "type": "embedded_subchain_excerpt",
@@ -1393,96 +1574,374 @@ def compute_witness_ledger(
                                         f"({emb['embedded_transmitter']}) inside {w_j['witness_uid']}."
                                     ),
                                 }
-                                w_i["is_independent_witness"] = False
-                                w_i["source_dependency"] = dep
-                                source_dependencies.append(dep)
                                 break
-                    if not w_i["is_independent_witness"]:
+                    if i in directed_dep_record:
                         break
 
-        # Tier C: Intra-book duplicate OR same-compiler parallel work (e.g. al-Tusi's Tahdhib 10083 + Istibsar 11002)
-        if w_i["is_independent_witness"]:
-            ep_i = (w_i["endpoint"] or {}).get("endpoint_key")
-            ln_i = (w_i.get("last_named_transmitter") or {}).get("endpoint_key")
-            comp_keys_i = {c["compiler_key"] for c in w_i["via_extant_compilers"]}
-            own_comp_i = COMPILER_BY_BOOK_ID.get(w_i["source_book_id"])
-            for j in range(i):
-                w_j = witness_records[j]
-                if not w_j["is_independent_witness"]:
-                    continue
-                same_book = w_j["source_book_id"] == w_i["source_book_id"]
-                own_comp_j = COMPILER_BY_BOOK_ID.get(w_j["source_book_id"])
-                same_compiler = bool(
-                    not same_book
-                    and own_comp_i is not None
-                    and own_comp_j is not None
-                    and own_comp_i.key == own_comp_j.key
+    # Tier C: Symmetric unordered same-origin equivalence (`intra_book_duplicate_transmission` / `same_compiler_parallel_work`)
+    resolved_pid_sets = [
+        {
+            int(lnk["cluster_root_person_id"])
+            for lnk in w.get("non_masum_links", [])
+            if lnk.get("cluster_root_person_id") is not None
+        }
+        for w in witness_records
+    ]
+    for i in range(n_wit):
+        w_i = witness_records[i]
+        wi_int = witness_internals[i]
+        ep_i = (w_i["endpoint"] or {}).get("endpoint_key")
+        ln_i = (w_i.get("last_named_transmitter") or {}).get("endpoint_key")
+        comp_keys_i = {c["compiler_key"] for c in w_i["via_extant_compilers"]}
+        own_comp_i = COMPILER_BY_BOOK_ID.get(w_i["source_book_id"])
+        for j in range(i + 1, n_wit):
+            w_j = witness_records[j]
+            same_book = w_j["source_book_id"] == w_i["source_book_id"]
+            own_comp_j = COMPILER_BY_BOOK_ID.get(w_j["source_book_id"])
+            same_compiler = bool(
+                not same_book
+                and own_comp_i is not None
+                and own_comp_j is not None
+                and own_comp_i.key == own_comp_j.key
+            )
+            if not same_book and not same_compiler:
+                continue
+            ep_j = (w_j["endpoint"] or {}).get("endpoint_key")
+            ln_j = (w_j.get("last_named_transmitter") or {}).get("endpoint_key")
+            ep_pid_i_c = (w_i["endpoint"] or {}).get("cluster_root_person_id")
+            ep_pid_j_c = (w_j["endpoint"] or {}).get("cluster_root_person_id")
+            shared_resolved_count = len(resolved_pid_sets[i] & resolved_pid_sets[j])
+            same_terminal_exact = bool(
+                (ep_i and ep_i == ep_j)
+                or (
+                    ln_i
+                    and ln_i == ln_j
+                    and (w_i["endpoint"] or {}).get("is_anonymous_endpoint")
+                    and (w_j["endpoint"] or {}).get("is_anonymous_endpoint")
                 )
-                if not same_book and not same_compiler:
-                    continue
-                ep_j = (w_j["endpoint"] or {}).get("endpoint_key")
-                ln_j = (w_j.get("last_named_transmitter") or {}).get("endpoint_key")
-                comp_keys_j = {c["compiler_key"] for c in w_j["via_extant_compilers"]}
-                same_terminal = bool(
-                    (ep_i and ep_i == ep_j)
-                    or (ln_i and ln_i == ln_j and (w_i["endpoint"] or {}).get("is_anonymous_endpoint") and (w_j["endpoint"] or {}).get("is_anonymous_endpoint"))
-                    or (comp_keys_i and (comp_keys_i & comp_keys_j))
+            )
+            # In parallel works by the same compiler (e.g. Tahdhib + Istibsar), one print may omit
+            # or retain a terminal father link (`الحسين` vs `الحسين عن أبيه علي بن يقطين`), so one
+            # endpoint appears inside the other's resolved chain alongside >=2 shared transmitters.
+            # Never merge two distinct companion chains (e.g. Zurara vs Yaqtin) that merely share an upper shaykh!
+            same_route = same_terminal_exact or bool(
+                same_compiler
+                and shared_resolved_count >= 2
+                and (
+                    (ep_pid_i_c is not None and ep_pid_i_c in resolved_pid_sets[j])
+                    or (ep_pid_j_c is not None and ep_pid_j_c in resolved_pid_sets[i])
                 )
-                if same_terminal:
-                    wj_int = witness_internals[j]
-                    m = texts_share_report_matn(
-                        wi_int["isnad_raw"],
-                        wi_int["matn_raw"],
-                        w_i["source_book_id"],
-                        wj_int["isnad_raw"],
-                        wj_int["matn_raw"],
-                        w_j["source_book_id"],
+            )
+            if not same_route:
+                continue
+            wj_int = witness_internals[j]
+            m = texts_share_report_matn(
+                wi_int["isnad_raw"],
+                wi_int["matn_raw"],
+                w_i["source_book_id"],
+                wj_int["isnad_raw"],
+                wj_int["matn_raw"],
+                w_j["source_book_id"],
+            )
+            if m is not None:
+                ekind = "intra_book_duplicate_transmission" if same_book else "same_compiler_parallel_work"
+                equiv_edges[(i, j)] = (ekind, m)
+                equiv_edges[(j, i)] = (ekind, m)
+
+    # Union-Find over directed + symmetric dependency edges to form Transmission Families
+    uf_parent = list(range(n_wit))
+
+    def _uf_find(x: int) -> int:
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    def _uf_union(a: int, b: int) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            uf_parent[max(ra, rb)] = min(ra, rb)
+
+    for child_idx, p_indices in directed_parents.items():
+        for p_idx in p_indices:
+            _uf_union(child_idx, p_idx)
+    for a_idx, b_idx in equiv_edges:
+        if a_idx < b_idx:
+            _uf_union(a_idx, b_idx)
+
+    raw_components: dict[int, list[int]] = defaultdict(list)
+    for idx in range(n_wit):
+        raw_components[_uf_find(idx)].append(idx)
+
+    # Pre-compute undominated candidate roots per component & external endpoint corroboration
+    comp_cand_roots: dict[int, list[int]] = {}
+    for comp_id, members in raw_components.items():
+        undom = [idx for idx in members if not directed_parents.get(idx)]
+        comp_cand_roots[comp_id] = undom if undom else list(members)
+
+    def _philological_rank(idx: int, external_ep_keys: set[str]) -> tuple[Any, ...]:
+        w = witness_records[idx]
+        ep = w.get("endpoint") or {}
+        ep_k = ep.get("endpoint_key") or ""
+        sbid = w["source_book_id"]
+        resolved_cnt = sum(
+            1 for lnk in w.get("non_masum_links", []) if lnk.get("cluster_root_person_id") is not None
+        )
+        return (
+            0 if (ep_k and ep_k in external_ep_keys) else 1,
+            COMPILER_DEATH_AH.get(sbid) or 9999,
+            1 if ep.get("is_anonymous_endpoint") else 0,
+            -resolved_cnt,
+            -len(w.get("non_masum_links", [])),
+            _BOOK_PRIMARY_ORDER.get(sbid, 50),
+            sbid,
+            w["witness_uid"],
+        )
+
+    family_specs: list[tuple[tuple[Any, ...], int, list[int]]] = []
+    for comp_id, members in raw_components.items():
+        ext_eps: set[str] = set()
+        for other_cid, other_roots in comp_cand_roots.items():
+            if other_cid == comp_id:
+                continue
+            for o_idx in other_roots:
+                o_ep = (witness_records[o_idx].get("endpoint") or {}).get("endpoint_key")
+                if o_ep:
+                    ext_eps.add(o_ep)
+        rep_idx = min(comp_cand_roots[comp_id], key=lambda idx: _philological_rank(idx, ext_eps))
+        family_specs.append((_philological_rank(rep_idx, ext_eps), rep_idx, sorted(members)))
+
+    family_specs.sort(key=lambda item: item[0])
+
+    source_dependencies: list[dict[str, Any]] = []
+    transmission_families: list[dict[str, Any]] = []
+    family_ep_sets: list[set[str]] = []
+    competing_by_rep_uid: dict[str, list[dict[str, Any]]] = {}
+
+    for fam_num, (_, rep_idx, members) in enumerate(family_specs, start=1):
+        fam_id = f"family-{fam_num}"
+        w_rep = witness_records[rep_idx]
+        w_rep["is_independent_witness"] = True
+        w_rep["is_family_representative"] = True
+        w_rep["family_id"] = fam_id
+        w_rep["source_dependency"] = None
+
+        fam_compilers: set[str] = set()
+        fam_ep_variants_map: dict[str, dict[str, Any]] = {}
+
+        for m_idx in members:
+            w_m = witness_records[m_idx]
+            w_m["family_id"] = fam_id
+            own_c = COMPILER_BY_BOOK_ID.get(w_m["source_book_id"])
+            fam_compilers.add(own_c.key if own_c is not None else f"book:{w_m['source_book_id']}")
+
+            ep_m = w_m.get("endpoint")
+            if ep_m:
+                ek = ep_m["endpoint_key"]
+                vrec = fam_ep_variants_map.setdefault(
+                    ek,
+                    {
+                        "endpoint_key": ek,
+                        "cluster_root_person_id": ep_m.get("cluster_root_person_id"),
+                        "canonical_name_ar": ep_m.get("canonical_name_ar"),
+                        "is_anonymous_endpoint": bool(ep_m.get("is_anonymous_endpoint")),
+                        "witness_uids": [],
+                    },
+                )
+                vrec["witness_uids"].append(w_m["witness_uid"])
+
+            if m_idx == rep_idx:
+                continue
+
+            w_m["is_independent_witness"] = False
+            w_m["is_family_representative"] = False
+            if m_idx in directed_dep_record:
+                dep = directed_dep_record[m_idx]
+            else:
+                pair_info = equiv_edges.get((m_idx, rep_idx))
+                if pair_info is not None:
+                    ekind, m_method = pair_info
+                    target_up_idx = rep_idx
+                else:
+                    # Connected transitively within the family
+                    nbr_idx = next(
+                        (k for k in members if (m_idx, k) in equiv_edges),
+                        rep_idx,
                     )
-                    if m is not None:
-                        if same_book:
-                            dep = {
-                                "dependent_witness_uid": w_i["witness_uid"],
-                                "dependent_source_book_id": w_i["source_book_id"],
-                                "type": "intra_book_duplicate_transmission",
-                                "upstream_witness_uids": [w_j["witness_uid"]],
-                                "match_method": m,
-                                "explanation": (
-                                    f"{w_i['witness_uid']} repeats the same transmission as "
-                                    f"{w_j['witness_uid']} within book {w_i['source_book_id']}."
-                                ),
-                            }
-                        else:
-                            assert own_comp_i is not None
-                            comm_j_txt = (
-                                w_j["compiler_commentary"][0]["text_raw"]
-                                if w_j.get("compiler_commentary")
-                                else None
-                            )
-                            comm_i_txt = (
-                                w_i["compiler_commentary"][0]["text_raw"]
-                                if w_i.get("compiler_commentary")
-                                else None
-                            )
-                            comm_diffs = _compare_compiler_wordings(comm_j_txt, comm_i_txt)
-                            dep = {
-                                "dependent_witness_uid": w_i["witness_uid"],
-                                "dependent_source_book_id": w_i["source_book_id"],
-                                "type": "same_compiler_parallel_work",
-                                "via_compiler_key": own_comp_i.key,
-                                "via_compiler_name_ar": own_comp_i.canonical_name_ar,
-                                "upstream_witness_uids": [w_j["witness_uid"]],
-                                "match_method": m,
-                                "compiler_commentary_wording_differences": comm_diffs,
-                                "explanation": (
-                                    f"{w_i['witness_uid']} ({w_i['source_book_id']}) and "
-                                    f"{w_j['witness_uid']} ({w_j['source_book_id']}) are parallel works "
-                                    f"compiled by {own_comp_i.canonical_name_ar} transmitting the same route."
-                                ),
-                            }
-                        w_i["is_independent_witness"] = False
-                        w_i["source_dependency"] = dep
-                        source_dependencies.append(dep)
-                        break
+                    ekind, m_method = equiv_edges.get(
+                        (m_idx, nbr_idx),
+                        (
+                            "intra_book_duplicate_transmission"
+                            if w_m["source_book_id"] == w_rep["source_book_id"]
+                            else "same_compiler_parallel_work",
+                            "family_transitive",
+                        ),
+                    )
+                    target_up_idx = rep_idx if w_m["source_book_id"] != witness_records[nbr_idx]["source_book_id"] else nbr_idx
+                w_up = witness_records[target_up_idx]
+                if ekind == "intra_book_duplicate_transmission" or w_m["source_book_id"] == w_up["source_book_id"]:
+                    dep = {
+                        "dependent_witness_uid": w_m["witness_uid"],
+                        "dependent_source_book_id": w_m["source_book_id"],
+                        "type": "intra_book_duplicate_transmission",
+                        "upstream_witness_uids": [w_up["witness_uid"]],
+                        "match_method": m_method,
+                        "explanation": (
+                            f"{w_m['witness_uid']} repeats the same transmission as "
+                            f"{w_up['witness_uid']} within book {w_m['source_book_id']}."
+                        ),
+                    }
+                else:
+                    own_cm = COMPILER_BY_BOOK_ID.get(w_m["source_book_id"])
+                    comm_up_txt = (
+                        w_up["compiler_commentary"][0]["text_raw"]
+                        if w_up.get("compiler_commentary")
+                        else None
+                    )
+                    comm_m_txt = (
+                        w_m["compiler_commentary"][0]["text_raw"]
+                        if w_m.get("compiler_commentary")
+                        else None
+                    )
+                    comm_diffs = _compare_compiler_wordings(comm_up_txt, comm_m_txt)
+                    dep = {
+                        "dependent_witness_uid": w_m["witness_uid"],
+                        "dependent_source_book_id": w_m["source_book_id"],
+                        "type": "same_compiler_parallel_work",
+                        "via_compiler_key": own_cm.key if own_cm else None,
+                        "via_compiler_name_ar": own_cm.canonical_name_ar if own_cm else None,
+                        "upstream_witness_uids": [w_up["witness_uid"]],
+                        "match_method": m_method,
+                        "compiler_commentary_wording_differences": comm_diffs,
+                        "explanation": (
+                            f"{w_m['witness_uid']} ({w_m['source_book_id']}) and "
+                            f"{w_up['witness_uid']} ({w_up['source_book_id']}) are parallel works "
+                            f"compiled by {own_cm.canonical_name_ar if own_cm else 'the same compiler'} "
+                            f"transmitting one underlying report."
+                        ),
+                    }
+            w_m["source_dependency"] = dep
+            source_dependencies.append(dep)
+
+        rep_ep_key = (w_rep.get("endpoint") or {}).get("endpoint_key")
+        endpoint_variants = sorted(
+            (
+                {
+                    **v,
+                    "witness_uids": sorted(v["witness_uids"]),
+                    "is_representative_reading": (v["endpoint_key"] == rep_ep_key),
+                }
+                for v in fam_ep_variants_map.values()
+            ),
+            key=lambda v: (not v["is_representative_reading"], -len(v["witness_uids"]), v["endpoint_key"]),
+        )
+        has_disagreement = len(endpoint_variants) > 1
+        if has_disagreement:
+            competing_by_rep_uid[w_rep["witness_uid"]] = [
+                v for v in endpoint_variants if not v["is_representative_reading"]
+            ]
+
+        if fam_ep_variants_map:
+            family_ep_sets.append(set(fam_ep_variants_map.keys()))
+
+        transmission_families.append(
+            {
+                "family_id": fam_id,
+                "representative_witness_uid": w_rep["witness_uid"],
+                "member_witness_uids": sorted(witness_records[m]["witness_uid"] for m in members),
+                "member_count": len(members),
+                "compiler_authorities": sorted(fam_compilers),
+                "has_endpoint_disagreement": has_disagreement,
+                "endpoint_variants": endpoint_variants,
+            }
+        )
+
+    source_dependencies.sort(key=lambda d: d["dependent_witness_uid"])
+
+    # Exact uncertainty bounds over per-family competing endpoint reconstructions
+    if not family_ep_sets:
+        min_indep_eps = 0
+        max_indep_eps = 0
+        max_split_eps = 0
+    else:
+        fixed_eps: set[str] = set()
+        variable_sets: list[list[str]] = []
+        for s in family_ep_sets:
+            if len(s) == 1:
+                fixed_eps.update(s)
+            else:
+                variable_sets.append(sorted(s))
+        max_split_eps = len(set().union(*family_ep_sets))
+        if not variable_sets:
+            min_indep_eps = len(fixed_eps)
+            max_indep_eps = len(fixed_eps)
+        elif len(variable_sets) <= 12:
+            min_indep_eps = max_split_eps
+            max_indep_eps = len(fixed_eps)
+
+            def _search_ep_bounds(v_idx: int, chosen_eps: set[str]) -> None:
+                nonlocal min_indep_eps, max_indep_eps
+                if v_idx >= len(variable_sets):
+                    c_len = len(chosen_eps)
+                    if c_len < min_indep_eps:
+                        min_indep_eps = c_len
+                    if c_len > max_indep_eps:
+                        max_indep_eps = c_len
+                    return
+                for cand_ep in variable_sets[v_idx]:
+                    _search_ep_bounds(v_idx + 1, chosen_eps | {cand_ep})
+
+            _search_ep_bounds(0, set(fixed_eps))
+        else:
+            # Deterministic greedy bounds for >12 simultaneously disputed families
+            cur_min = set(fixed_eps)
+            for vs in variable_sets:
+                hit = next((e for e in vs if e in cur_min), vs[0])
+                cur_min.add(hit)
+            cur_max = set(fixed_eps)
+            for vs in variable_sets:
+                miss = next((e for e in vs if e not in cur_max), vs[0])
+                cur_max.add(miss)
+            min_indep_eps = len(cur_min)
+            max_indep_eps = len(cur_max)
+
+    disputed_families_summary = [
+        {
+            "family_id": fam["family_id"],
+            "representative_witness_uid": fam["representative_witness_uid"],
+            "member_witness_uids": fam["member_witness_uids"],
+            "competing_endpoints": [
+                {
+                    "endpoint_key": v["endpoint_key"],
+                    "cluster_root_person_id": v["cluster_root_person_id"],
+                    "canonical_name_ar": v["canonical_name_ar"],
+                    "witness_uids": v["witness_uids"],
+                }
+                for v in fam["endpoint_variants"]
+            ],
+        }
+        for fam in transmission_families
+        if fam["has_endpoint_disagreement"]
+    ]
+
+    endpoint_uncertainty_bounds = {
+        "min_independent_endpoints": min_indep_eps,
+        "max_independent_endpoints": max_indep_eps,
+        "max_endpoints_if_disputed_variants_split": max_split_eps,
+        "distinct_printed_endpoints_across_all_witnesses": len(endpoint_map),
+        "disputed_family_count": len(disputed_families_summary),
+        "disputed_families": disputed_families_summary,
+    }
+
+    # Order witnesses canonically by family rank then UID so the entire JSON output is 100% permutation-invariant
+    fam_order_by_id = {fam["family_id"]: idx for idx, fam in enumerate(transmission_families)}
+    witness_records.sort(
+        key=lambda w: (
+            fam_order_by_id.get(w.get("family_id", ""), 999999),
+            0 if w.get("is_family_representative") else 1,
+            w["witness_uid"],
+        )
+    )
 
     # 4. Build sorted distinct_endpoints, independent_endpoints, shared_lower_links, and narrator_profiles
     indep_endpoint_map: dict[str, dict[str, Any]] = {}
@@ -1499,10 +1958,23 @@ def compute_witness_ledger(
                 "canonical_name_ar": ep["canonical_name_ar"],
                 "resolution_status": ep["resolution_status"],
                 "witness_uids": [],
+                "has_within_family_variant": False,
+                "competing_family_endpoints": [],
             },
         )
         if w["witness_uid"] not in entry["witness_uids"]:
             entry["witness_uids"].append(w["witness_uid"])
+        for comp_v in competing_by_rep_uid.get(w["witness_uid"], []):
+            entry["has_within_family_variant"] = True
+            if not any(x["endpoint_key"] == comp_v["endpoint_key"] for x in entry["competing_family_endpoints"]):
+                entry["competing_family_endpoints"].append(
+                    {
+                        "endpoint_key": comp_v["endpoint_key"],
+                        "cluster_root_person_id": comp_v["cluster_root_person_id"],
+                        "canonical_name_ar": comp_v["canonical_name_ar"],
+                        "witness_uids": comp_v["witness_uids"],
+                    }
+                )
 
     independent_endpoints = sorted(
         (
@@ -1636,25 +2108,30 @@ def compute_witness_ledger(
         "independent_book_count": len({w["source_book_id"] for w in independent_witnesses}),
         "independence_metrics": {
             "surviving_document_records": len(witness_records),
+            "transmission_family_count": len(transmission_families),
             "independent_witness_records": len(independent_witnesses),
             "independent_compiler_authorities": len(compiler_authorities),
             "vertex_disjoint_transmission_routes": best_vdp,
             "distinct_named_direct_reporters": len(named_direct_eps),
             "anonymous_direct_reporter_routes": anon_direct_routes,
+            "disputed_endpoint_family_count": len(disputed_families_summary),
             "interpretive_caveat": (
-                "independent_witness_count counts surviving non-derivative report slots; "
-                "use vertex_disjoint_transmission_routes and distinct_named_direct_reporters "
-                "to distinguish shared lower routes (madar) from separate direct reporters."
+                "independent_witness_count counts canonical transmission families (order-invariant); "
+                "use endpoint_uncertainty_bounds and transmission_families[k].endpoint_variants when "
+                "parallel witnesses within one family disagree on the direct reporter, and "
+                "vertex_disjoint_transmission_routes to distinguish shared lower routes (madar) from separate routes."
             ),
         },
         "four_books_count": four_books_count,
         "stage2_count": stage2_count,
-        "per_book_counts": per_book,
+        "per_book_counts": dict(sorted(per_book.items())),
         "not_found_uids": not_found_uids,
         "distinct_endpoint_count": len(distinct_endpoints),
         "distinct_endpoints": distinct_endpoints,
         "independent_endpoint_count": len(independent_endpoints),
         "independent_endpoints": independent_endpoints,
+        "endpoint_uncertainty_bounds": endpoint_uncertainty_bounds,
+        "transmission_families": transmission_families,
         "source_dependencies": source_dependencies,
         "shared_lower_link_count": len(shared_lower_links),
         "shared_lower_links": shared_lower_links,

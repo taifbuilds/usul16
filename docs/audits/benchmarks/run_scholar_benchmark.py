@@ -6,6 +6,7 @@ asserts all 10 acceptance specifications end-to-end.
 
 from __future__ import annotations
 
+import itertools
 import os
 from pathlib import Path
 import time
@@ -183,7 +184,56 @@ def main() -> None:
     assert pg_mufid and (pg_mufid.get("text") or pg_mufid.get("text_raw"))
     print("  PASS: faqih-1031 prayer narrative, al-Saduq's adjacent polemic layer, and al-Mufid 15141 1:135 kept strictly distinct.")
 
-    print(f"\n10/10 SCHOLAR BENCHMARK CASES PASSED 100% in {time.perf_counter() - t0:.2f}s!")
+    print("\n=== Case 11: permutation-invariance & disputed-variant bounds (P0) ===")
+    for mode in ("conservative", "most_probable"):
+        for group in (
+            ["alkafi-5780", "istibsar-1899", "tahdhib-4195"],
+            ["tahdhib-4169", "istibsar-1859"],
+        ):
+            perms = list(itertools.permutations(group))
+            base = server.compute_witness_ledger(witness_ids=list(perms[0]), mode=mode)
+            for p in perms[1:]:
+                cur = server.compute_witness_ledger(witness_ids=list(p), mode=mode)
+                assert cur == base, f"Order dependence in {mode} for {p}!"
+            dup = server.compute_witness_ledger(witness_ids=list(group) + [group[0]], mode=mode)
+            assert dup == base, f"Duplication changed ledger in {mode} for {group}!"
+            disputed = [f for f in base["transmission_families"] if f["has_endpoint_disagreement"]]
+            assert len(disputed) == 1
+            vpids = {v["cluster_root_person_id"] for v in disputed[0]["endpoint_variants"]}
+            assert {8546, 3537}.issubset(vpids), f"Missing competing Yaqtin variant endpoints: {vpids}"
+    print("  PASS: All 6 zakat permutations & both funeral permutations bit-for-bit identical; both competing endpoints (8546 & 3537) preserved with bounds.")
+
+    print("\n=== Case 12: unseen 8-category compiler commentary & taqiyya negative control (P0) ===")
+    tc_unseen = server.query_topic_hadiths(
+        queries=["لا ينافي الخبر الأول", "محمول على التقية", "والوجه في هذا الخبر"],
+        chapter_cues=[],
+        source_book_ids=["10083", "11002"],
+        max_groups_returned=20,
+    )
+    assert tc_unseen["coverage_ledger"]["deduplication"]["raw_matched_reports"] == 0, (
+        f"Expected 0 matn hits on unseen compiler phrases, got {tc_unseen['coverage_ledger']['deduplication']}"
+    )
+    for uid, forbidden in (
+        ("istibsar-5078", "مخالف لاجماع الفرقة المحقة"),
+        ("istibsar-5316", "فما يتضمن هذه الأخبار"),
+        ("tahdhib-10200", "وهذا الخبر محمول على التقية"),
+    ):
+        det_u = server.get_report_detail(uid=uid, find_parallels=False)
+        txt_u = det_u["dossier"]["text"]
+        assert txt_u["compiler_commentary"], f"Missing compiler_commentary on {uid}"
+        assert norm(forbidden) not in norm(txt_u["effective_matn_raw"]), (
+            f"Compiler commentary still inside effective_matn_raw of {uid}: {txt_u['effective_matn_raw']}"
+        )
+    tc_genuine_taq = server.query_topic_hadiths(
+        queries=["التقية من ديني ودين آبائي", "صبروا على التقية"],
+        chapter_cues=[],
+        source_book_ids=["11005", "10083", "11002"],
+        max_groups_returned=10,
+    )
+    assert tc_genuine_taq["coverage_ledger"]["deduplication"]["raw_matched_reports"] >= 3
+    print("  PASS: 0 matn hits on لا ينافي الخبر الأول / محمول على التقية / والوجه في هذا الخبر; istibsar-5078, istibsar-5316, tahdhib-10200 segmented; genuine Imam taqiyya reports intact.")
+
+    print(f"\n12/12 SCHOLAR BENCHMARK & INVARIANT CASES PASSED 100% in {time.perf_counter() - t0:.2f}s!")
 
 
 if __name__ == "__main__":

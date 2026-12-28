@@ -243,8 +243,13 @@ def reconstruct_isnad_variants(
         w_mp = mp_by_uid.get(w["witness_uid"], w)
         merged_links = []
         mp_links = w_mp.get("non_masum_links") or []
+        mp_by_pos = {
+            m.get("position"): m
+            for m in mp_links
+            if not str(m.get("prior_rule") or "").startswith("back_reference_upper_chain:")
+        }
         for idx, lnk in enumerate(w.get("non_masum_links") or []):
-            mp_lnk = mp_links[idx] if idx < len(mp_links) else lnk
+            mp_lnk = mp_by_pos.get(lnk.get("position")) or (mp_links[idx] if idx < len(mp_links) else lnk)
             merged_links.append(
                 {
                     **lnk,

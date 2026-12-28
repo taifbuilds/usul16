@@ -54,7 +54,7 @@ const en: Copy = {
   sections: {
     setup: "Set it up",
     corpus: "What the engine searches",
-    tools: "The 14 tools",
+    tools: "The 16 tools",
     prompts: "Prompts to start with",
     limits: "Before you rely on an answer",
   },
@@ -102,12 +102,12 @@ const en: Copy = {
         "Accept the notice, choose Create as a plugin, and install it before using it in a chat.",
       ],
       snippets: [{ name: "url", label: "Server URL" }],
-      note: "A workspace administrator may have to allow custom MCP servers.",
+      note: "A workspace administrator may have to allow custom MCP servers. If you connected Usul16 earlier and new tools were added, refresh or reconnect the plugin in Plugins so ChatGPT reloads the 16-tool list.",
     },
     {
       id: "openapi",
       title: "Custom GPTs and OpenAPI actions",
-      intro: "Any platform that imports an OpenAPI schema can use the same 14 tools as plain REST calls.",
+      intro: "Any platform that imports an OpenAPI schema can use the same 16 tools as plain REST calls.",
       steps: [
         "In a GPT, open Configure → Actions → Import from URL and paste the address below.",
         "Leave Authentication on None.",
@@ -246,7 +246,7 @@ const ar: Copy = {
   sections: {
     setup: "طريقة الإعداد",
     corpus: "ما الذي يبحث فيه المحرِّك",
-    tools: "الأدوات الأربع عشرة",
+    tools: "الأدوات الست عشرة",
     prompts: "أسئلة للبدء",
     limits: "قبل أن تعتمد على جواب",
   },
@@ -294,7 +294,7 @@ const ar: Copy = {
         "وافق على التنبيه، واختر Create as a plugin، ثم ثبِّته قبل استعماله في المحادثة.",
       ],
       snippets: [{ name: "url", label: "عنوان الخادم" }],
-      note: "قد يلزم أن يسمح مدير مساحة العمل بخوادم MCP المخصَّصة.",
+      note: "قد يلزم أن يسمح مدير مساحة العمل بخوادم MCP المخصَّصة. وإذا كنت قد ربطت Usul16 من قبل ثم أُضيفت أدوات جديدة، فحدِّث الإضافة أو أعد ربطها في صفحة Plugins ليحمِّل ChatGPT قائمة الأدوات الست عشرة كاملة.",
     },
     {
       id: "openapi",
