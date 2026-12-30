@@ -66,9 +66,17 @@ FI_REPORT_RE = re.compile(r"\s+\u0641\u064a\s+")
 TERMINAL_RE = re.compile(
     rf"(?<![{ARABIC_RANGE}])("
     r"[\u0639\u0635]|"
-    r"\u0639\u0644\u064a\u0647\s+\u0627\u0644\u0633\u0644\u0627\u0645|"
-    r"\u0635\u0644\u0649\s+\u0627\u0644\u0644\u0647\s+\u0639\u0644\u064a\u0647\s+\u0648\s+\u0622\u0644\u0647"
+    r"\u0639\u0644\u064a\u0647(?:\s|\u200c)+\u0627\u0644\u0633\u0644\u0627\u0645|"
+    r"\u0635\u0644\u0649(?:\s|\u200c)+\u0627\u0644\u0644\u0647(?:\s|\u200c)+\u0639\u0644\u064a\u0647(?:\s|\u200c)+\u0648(?:\s|\u200c)*\u0622\u0644\u0647"
     rf")(?![{ARABIC_RANGE}])"
+)
+FIRST_PERSON_DIALOGUE_QAL_RE = re.compile(
+    r"\s+\u0642\u0627\u0644\s*[:\uff1a]?\s+(?=(?:"
+    r"\u0633\u0623\u0644\u062a|\u0633\u0627\u0644\u062a|\u0633\u0626\u0644\u062a|"
+    r"\u0633\u0645\u0639\u062a|\u0642\u0644\u062a|\u062f\u062e\u0644\u062a|"
+    r"\u0643\u062a\u0628\u062a|\u0623\u062a\u064a\u062a|\u0627\u062a\u064a\u062a|"
+    r"\u0631\u0623\u064a\u062a|\u0631\u0627\u064a\u062a"
+    r")(?:\s|\u0647\b|\u0647\u0627\b|\u0647\u0645\u0627\b))"
 )
 SPEECH_AFTER_TERMINAL_RE = re.compile(
     r"^\s*(?:"
@@ -187,6 +195,13 @@ def propose_missing_isnad_split(raw_text: str) -> tuple[MissingIsnadSplitProposa
         proposal = _proposal_from_boundary(raw, mapping, match.end(1), "one_name_qal_colon")
         if proposal:
             return proposal, proposal.method
+
+    for match in FIRST_PERSON_DIALOGUE_QAL_RE.finditer(stripped):
+        prefix = stripped[: match.end()].strip()
+        if len(prefix) <= 850 and _chain_score(prefix) >= 2 and not _has_terminal_marker(prefix):
+            proposal = _proposal_from_boundary(raw, mapping, match.end(), "qal_first_person_dialogue")
+            if proposal:
+                return proposal, proposal.method
 
     for match in FI_REPORT_RE.finditer(stripped):
         prefix = stripped[: match.start()].strip()

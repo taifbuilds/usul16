@@ -20,6 +20,7 @@ from eshia_research.corpus import (
     SUNNI_RIJAL_SOURCE_BOOK_IDS,
     book_slug,
 )
+from eshia_research.effective_reports import is_retired_hadith, resolve_retired_uid_redirect
 from eshia_research.mcp.audit import (
     _attribution_metadata,
     _get_manifest_index,
@@ -34,6 +35,7 @@ from eshia_research.models import (
     Chain,
     ChainName,
     Hadith,
+    HadithSplitReview,
     Page,
     Person,
     StagedChain,
@@ -268,7 +270,7 @@ def _load_item(db: Session, uid: str) -> ReportItem | None:
     if match := re.fullmatch(r"([KFTIBkftib])(\d+)", uid):
         uid = f"{book_slug(_SHORT_PREFIX[match[1].upper()])}-{match[2]}"
     hadith_id = db.scalar(select(Hadith.id).where(Hadith.public_id == uid.lower()))
-    return load_report_items(db, hadith_ids=[hadith_id])[0] if hadith_id else None
+    return next(iter(load_report_items(db, hadith_ids=[hadith_id])), None) if hadith_id else None
 
 
 def _person_line(person: Person) -> dict[str, Any]:
@@ -408,10 +410,38 @@ def _parallels(db: Session, item: ReportItem) -> dict[str, Any]:
     }
 
 
+def _resolve_retired_hadith_lookup(db: Session, uid: str) -> Hadith | None:
+    cand = uid.strip()
+    if match := re.fullmatch(r"([KFTIBkftib])(\d+)", cand):
+        cand = f"{book_slug(_SHORT_PREFIX[match[1].upper()])}-{match[2]}"
+    h = db.scalar(select(Hadith).where(Hadith.public_id == cand.lower()))
+    if h is None:
+        return None
+    sr = db.scalar(select(HadithSplitReview).where(HadithSplitReview.hadith_id == h.id))
+    return h if is_retired_hadith(h, sr) else None
+
+
 def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = True) -> dict[str, Any]:
     """Everything held on one report, whichever table and book it stands in."""
     item = _load_item(db, uid)
     if item is None:
+        retired_h = _resolve_retired_hadith_lookup(db, uid)
+        if retired_h is not None:
+            sr = db.scalar(select(HadithSplitReview).where(HadithSplitReview.hadith_id == retired_h.id))
+            tombstone = resolve_retired_uid_redirect(db, retired_h, sr)
+            book = db.get(Book, retired_h.book_id)
+            return {
+                "status": "ok",
+                "uid": retired_h.public_id,
+                "is_retired_fragment": True,
+                "redirect_uid": tombstone["redirect_uid"],
+                "tombstone": tombstone,
+                "stratum": "editorial_or_supplement",
+                "attributed_speaker": "Not applicable (retired non-hadith fragment)",
+                "book": _book_notes(book) if book else None,
+                "dossier": get_hadith_dossier(db, retired_h.public_id),
+                "parallels": None,
+            }
         return {
             "status": "not_found",
             "uid": uid,

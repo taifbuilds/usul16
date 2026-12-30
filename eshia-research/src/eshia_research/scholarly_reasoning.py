@@ -19,22 +19,25 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from functools import lru_cache
 import re
 from typing import Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from eshia_research.compiler_dependency import texts_share_report_matn
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
+from eshia_research.discourse_layers import segment_hadith_discourse
 from eshia_research.fts import search_hadiths_fts, search_pages_fts
 from eshia_research.mcp.audit import (
-    _cached_same_person_clusters,
     _extract_verbatim_window,
     _find_candidate_persons_by_name,
 )
 from eshia_research.models import (
     Book,
     Chain,
+    ChainName,
     ChainNode,
     Hadith,
     MentionResolution,
@@ -43,12 +46,10 @@ from eshia_research.models import (
     PersonEntryLink,
     PersonSurfaceForm,
     RijalEntry,
-    StagedChain,
-    StagedChainNode,
-    StagedReport,
 )
 from eshia_research.normalise import normalise_arabic_persian
-from eshia_research.report_groups import find_parallels
+from eshia_research.report_groups import core_matn_for_matching, find_parallels
+from eshia_research.rijal.identity_links import same_person_clusters
 from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
 from eshia_research.witness_ledger import compute_witness_ledger
 
@@ -58,22 +59,18 @@ _BACKREF_SLOT_SURFACES = frozenset(
     _n(x) for x in ("عنه", "وعنه", "وبهذا الاسناد", "بهذا الاسناد", "عنهما", "وعنهما")
 )
 _NEGATION_OR_EXCEPTION_WORDS = frozenset(
-    _n(x) for x in ("لا", "لم", "لن", "ليس", "ليست", "ما", "الا", "غير", "دون")
+    _n(x) for x in ("لا", "لم", "لن", "ليس", "ليست", "ما", "الا", "غير", "دون",
+                     "ولا", "فلا", "ألا", "ولم", "فلم", "ألم", "ولن", "فلن", "وليس", "فليس", "وليست", "فليست")
 )
 _MATN_HONORIFIC_STRIP_RE = re.compile(
     _n(
-        r"\b(?:صلي\s+الله\s+عليه\s+و\s*اله(?:\s+و\s*سلم)?|عليهما\s+السلام|عليهم\s+السلام|عليه\s+السلام|رضي\s+الله\s+عنه|عز\s+و\s*جل)\b|"
-        r"\[[0-9]+\]"
+        r"\b(?:صلي\s+الله\s+عليه\s+و\s*اله(?:\s+و\s*سلم)?|عليهما\s+السلام|عليهم\s+السلام|عليه\s+السلام|رضي\s+الله\s+عنه|عز\s+و\s*جل)\b"
     )
 )
 
 
-def _slot_identity_key(link: dict[str, Any]) -> str:
-    pid = link.get("cluster_root_person_id")
-    if pid is not None:
-        return f"person:{pid}"
-    sn = _n(link.get("surface_form") or "")
-    return f"surface:{sn}"
+def _slot_norm(surface: str | None) -> str:
+    return re.sub(r"\bابن\b", "بن", _n(surface or ""))
 
 
 def _classify_slot_representation(link: dict[str, Any], *, is_pos0: bool = False) -> str:
@@ -82,7 +79,9 @@ def _classify_slot_representation(link: dict[str, Any], *, is_pos0: bool = False
         return "back_reference"
     if _PRONOMINAL_SLOT_RE.match(surf_n):
         return "pronominal"
-    if link.get("resolution_status") in ("anonymous_intermediary", "unnamed_kin_intermediary"):
+    if link.get("resolution_status") in ("anonymous_intermediary", "unnamed_kin_intermediary") or surf_n in {
+        _n("عمن حدثه"), _n("من حدثه"), _n("عمن ذكره"), _n("عمن أخبره")
+    }:
         return "anonymous_intermediary"
     return "explicit"
 
@@ -91,45 +90,49 @@ def compare_parallel_matns(
     witness_texts: Sequence[tuple[str, str]],
 ) -> dict[str, Any]:
     """Deterministically compare transmitted matn wording across parallel witnesses."""
+    import re
     from difflib import SequenceMatcher
-    from eshia_research.normalise import strip_diacritics
+    from itertools import combinations
+    from eshia_research.discourse_layers import _norm_with_offsets
 
-    def _matn_tokens(raw_matn: str) -> list[str]:
-        norm_m = _n(strip_diacritics(raw_matn or ""))
-        norm_m = _MATN_HONORIFIC_STRIP_RE.sub(" ", norm_m)
-        return [
-            t
-            for t in re.findall(r"[\u0621-\u064a\u06a9\u06cc0-9]+", norm_m)
-            if t not in (_n("ع"), _n("ص"))
-        ]
-
-    tokenized: list[tuple[str, list[str]]] = [
-        (uid, _matn_tokens(m_raw)) for uid, m_raw in witness_texts if uid
-    ]
+    offsets: dict[str, list[tuple[int, int]]] = {}
+    tokenized: list[tuple[str, list[str]]] = []
+    digits = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+    for uid, raw in witness_texts:
+        if not uid:
+            continue
+        # Mask editorial material without moving the original character offsets.
+        masked = re.sub(r"\[\s*[0-9٠-٩۰-۹]+\s*\]", lambda m: " " * len(m[0]), raw or "")
+        norm, positions = _norm_with_offsets(masked.translate(digits))
+        norm = _MATN_HONORIFIC_STRIP_RE.sub(lambda m: " " * len(m[0]), norm)
+        tokens = []
+        offsets[uid] = []
+        for match in re.finditer(r"[\u0621-\u064a\u06a9\u06cc0-9]+", norm):
+            if match[0] not in ("ع", "ص"):
+                tokens.append(match[0])
+                offsets[uid].append((positions[match.start()], positions[match.end()]))
+        tokenized.append((uid, tokens))
     word_counts = {uid: len(toks) for uid, toks in tokenized}
-    if len(tokenized) < 2:
-        return {
-            "has_matn_variants": False,
-            "witness_word_counts": word_counts,
-            "polarity_or_negation_differences": [],
-            "substantial_addition_or_interpolation_candidates": [],
-            "pairwise_differences": [],
-        }
+
+    def span_offsets(uid: str, start: int, end: int) -> list[int] | None:
+        return [offsets[uid][start][0], offsets[uid][end - 1][1]] if end > start else None
 
     pairwise_diffs: list[dict[str, Any]] = []
     polarity_diffs: list[dict[str, Any]] = []
     interpolation_cands: list[dict[str, Any]] = []
 
-    ref_uid, ref_toks = tokenized[0]
-    pairs_to_compare: list[tuple[tuple[str, list[str]], tuple[str, list[str]]]] = [
-        ((ref_uid, ref_toks), tokenized[k]) for k in range(1, len(tokenized))
-    ]
-    # If >=3 witnesses and all matched ref_toks identically, none differ; if some differ from each other, ref captures it.
+    function_words = frozenset("و ف من عن الی فی علی ان او ثم هذا هذه ذلک".split())
+    clause_marker = re.compile(r"\b(?:فانما|انما|الا ان|لا یجوز|لا یحل|یجب|حرام|واجب|فرض الله)\b")
+    all_pairs = len(tokenized) <= 12
+    pairs_to_compare = combinations(tokenized, 2) if all_pairs else (
+        (tokenized[0], other) for other in tokenized[1:]
+    )
     for (u_a, toks_a), (u_b, toks_b) in pairs_to_compare:
         if toks_a == toks_b:
             continue
         sm = SequenceMatcher(None, toks_a, toks_b)
         spans: list[dict[str, Any]] = []
+        total_spans = 0
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag == "equal":
                 continue
@@ -142,14 +145,17 @@ def compare_parallel_matns(
             pol_shift = neg_a != neg_b
             span_rec = {
                 "operation": tag,
+                "a_offsets": span_offsets(u_a, i1, i2),
+                "b_offsets": span_offsets(u_b, j1, j2),
                 "a_span": span_a_str,
                 "b_span": span_b_str,
                 "word_delta": (j2 - j1) - (i2 - i1),
                 "polarity_or_exception_shift": pol_shift,
             }
-            if len(spans) < 12:
+            total_spans += 1
+            if len(spans) < 32:
                 spans.append(span_rec)
-            if pol_shift and len(polarity_diffs) < 10:
+            if pol_shift:
                 polarity_diffs.append(
                     {
                         "witness_a": u_a,
@@ -159,19 +165,22 @@ def compare_parallel_matns(
                         "differing_particles": sorted(neg_a ^ neg_b),
                     }
                 )
-            if (len(seg_a) == 0 and len(seg_b) >= 4) or (len(seg_b) == 0 and len(seg_a) >= 4):
-                if len(interpolation_cands) < 10:
-                    longer_u = u_b if len(seg_b) > len(seg_a) else u_a
-                    shorter_u = u_a if longer_u == u_b else u_b
-                    added_words = seg_b if len(seg_b) > len(seg_a) else seg_a
-                    interpolation_cands.append(
-                        {
-                            "present_in_witness": longer_u,
-                            "absent_in_witness": shorter_u,
-                            "added_word_count": len(added_words),
-                            "span_norm": " ".join(added_words[:24]),
-                        }
-                    )
+            if tag in {"insert", "delete"}:
+                added_words = seg_b or seg_a
+                content_count = sum(word not in function_words for word in added_words)
+                if content_count < 6 and not clause_marker.search(span_b_str or span_a_str):
+                    continue
+                longer_u, shorter_u = (u_b, u_a) if seg_b else (u_a, u_b)
+                interpolation_cands.append(
+                    {
+                        "present_in_witness": longer_u,
+                        "absent_in_witness": shorter_u,
+                        "added_word_count": len(added_words),
+                        "added_content_word_count": content_count,
+                        "span_norm": " ".join(added_words[:24]),
+                        "offsets": span_rec["b_offsets" if seg_b else "a_offsets"],
+                    }
+                )
         if spans:
             pairwise_diffs.append(
                 {
@@ -181,10 +190,18 @@ def compare_parallel_matns(
                     "word_count_a": len(toks_a),
                     "word_count_b": len(toks_b),
                     "diff_spans": spans,
+                    "diff_spans_truncated": total_spans > 32,
                 }
             )
 
     return {
+        "comparison_scope": "all_pairs" if all_pairs else "reference_vs_others",
+        "unilateral_addition_spans": interpolation_cands,
+        "substantial_addition_spans": interpolation_cands,
+        "interpretation_note": (
+            "Length alone is not proof of interpolation. A unilateral passage may also "
+            "reflect abridgment (اختصار) in the shorter witness."
+        ),
         "has_matn_variants": len(pairwise_diffs) > 0,
         "witness_word_counts": word_counts,
         "polarity_or_negation_differences": polarity_diffs,
@@ -203,10 +220,29 @@ def align_parallel_isnads(
     `back_reference` (`وبهذا الإسناد` / `عنه`), or `absent` (scribal drop / `سقط`
     or mashyakha abbreviation).
     """
-    valid = [w for w in witnesses if w.get("non_masum_links")]
+    # Give each printed branch a separate reading while keeping the source
+    # witness identity for family support and witness counts.
+    valid: list[dict[str, Any]] = []
+    reading_sources: dict[str, str] = {}
+    for w in sorted(witnesses, key=lambda item: item["witness_uid"]):
+        uid = w["witness_uid"]
+        if w.get("non_masum_links"):
+            valid.append(w)
+            reading_sources[uid] = uid
+        for idx, branch in enumerate(w.get("additional_chain_branches") or [], 2):
+            if not branch.get("non_masum_links"):
+                continue
+            key = f"{uid}:c{branch.get('chain_number', idx)}"
+            valid.append({**branch, "witness_uid": key, "isnad_raw": branch.get("raw_isnad")})
+            reading_sources[key] = uid
+    counts = {
+        "witness_count_aligned": len(set(reading_sources.values())),
+        "branch_count_aligned": len(valid),
+        "reading_source_uids": reading_sources,
+    }
     if len(valid) < 2:
         return {
-            "witness_count_aligned": len(valid),
+            **counts,
             "aligned_slots": [],
             "discrepancies": [],
         }
@@ -215,14 +251,14 @@ def align_parallel_isnads(
     # Determine whether pos-0 back-references (`عنه` / `وبهذا الإسناد`) correspond to an omitted/abbreviated
     # upper tariq in a shorter partner chain (e.g. `وبهذا الإسناد عن الحسين بن سعيد` vs `الحسين عن القاسم...`)
     non_backref_first_norms = {
-        _n(lnks[0].get("surface_form") or "")
+        _slot_norm(lnks[0].get("surface_form"))
         for lnks in raw_links_by_uid.values()
-        if lnks and _n(lnks[0].get("surface_form") or "") not in _BACKREF_SLOT_SURFACES
+        if lnks and _slot_norm(lnks[0].get("surface_form")) not in _BACKREF_SLOT_SURFACES
     }
     keep_pos0_backref = False
     for lnks in raw_links_by_uid.values():
-        if len(lnks) >= 2 and _n(lnks[0].get("surface_form") or "") in _BACKREF_SLOT_SURFACES:
-            second_n = _n(lnks[1].get("surface_form") or "")
+        if len(lnks) >= 2 and _slot_norm(lnks[0].get("surface_form")) in _BACKREF_SLOT_SURFACES:
+            second_n = _slot_norm(lnks[1].get("surface_form"))
             # If the link AFTER `وبهذا الإسناد` matches the FIRST link of a shorter witness,
             # `وبهذا الإسناد` represents an upper tariq that the shorter witness abbreviated!
             if any(
@@ -254,44 +290,142 @@ def align_parallel_isnads(
                     "_rep_kind": _classify_slot_representation(lnk, is_pos0=(idx == 0)),
                 }
             )
+        # A raw isnad may contain internal عمن ... عن أبي بصير. Only split
+        # an anonymous marker still glued to the final non-Imam link itself.
+        if out and not any(node["_rep_kind"] == "anonymous_intermediary" for node in out):
+            last = _n(raw_lnks[-1].get("surface_form") or "")
+            terminal = re.search(_n(r"\s+(عمن(?:\s+(?:حدثه|ذكره|اخبره))?)$"), last)
+            if terminal:
+                named = last[:terminal.start()].strip()
+                raw_last = (raw_lnks[-1].get("surface_form") or "").strip()
+                marker_word_cnt = len(terminal[1].split())
+                raw_parts = raw_last.split()
+                named_raw = " ".join(raw_parts[:-marker_word_cnt]) if len(raw_parts) > marker_word_cnt else named
+                out[-1]["surface_form"] = named_raw
+                out[-1]["_alignment_surface"] = named
+                if not out[-1].get("canonical_name_ar"):
+                    out[-1]["_effective_name"] = named_raw
+                surface = terminal[1]
+                if surface == _n("عمن"):
+                    # Legacy tokenizers sometimes consumed the verb as a separator.
+                    match = re.search(
+                        re.escape(last) + _n(r"\s+(حدثه|ذكره|اخبره)\b"),
+                        _n(w.get("isnad_raw") or ""),
+                    )
+                    if match:
+                        surface += " " + match[1]
+                out.append({"surface_form": surface, "_effective_name": surface,
+                            "_effective_pid": None, "_rep_kind": "anonymous_intermediary"})
         return out
 
+    def _slot_nodes_match(
+        sp_node: dict[str, Any], cand: dict[str, Any], sp_idx: int, idx_c: int
+    ) -> bool:
+        sp_pid = sp_node["_effective_pid"]
+        sp_surf_n = _slot_norm(sp_node.get("_alignment_surface") or sp_node.get("surface_form"))
+        c_pid = cand["_effective_pid"]
+        c_surf_n = _slot_norm(cand.get("_alignment_surface") or cand.get("surface_form"))
+        if "anonymous_intermediary" in (sp_node["_rep_kind"], cand["_rep_kind"]):
+            return sp_node["_rep_kind"] == cand["_rep_kind"]
+        if sp_pid is not None and c_pid is not None and sp_pid == c_pid:
+            return True
+        if sp_surf_n and sp_surf_n == c_surf_n:
+            return True
+        if (
+            c_surf_n in (_n("اخيه"), _n("اخوه"))
+            and (sp_surf_n.startswith(_n("اخيه")) or sp_idx == idx_c)
+        ):
+            return True
+        return False
+
     chains_by_uid = {w["witness_uid"]: _clean_chain(w) for w in valid}
-    spine_uid = max(chains_by_uid, key=lambda u: len(chains_by_uid[u]))
-    spine = chains_by_uid[spine_uid]
+    spine_uid = max(chains_by_uid, key=lambda u: (
+        len(chains_by_uid[u]), sum(n["_rep_kind"] == "anonymous_intermediary" for n in chains_by_uid[u])
+    ))
+    spine = list(chains_by_uid[spine_uid])
+
+    # Build a topological consensus super-spine so interior links omitted in the
+    # longest upper-tariq witness (e.g. `صفوان عن منصور عن أبي بصير` when a longer
+    # mashyakha route has `... عن صفوان عن أبي بصير`) are preserved as aligned slots.
+    for other_uid in sorted(
+        (u for u in chains_by_uid if u != spine_uid),
+        key=lambda u: (-len(chains_by_uid[u]), u),
+    ):
+        ch = chains_by_uid[other_uid]
+        if not ch:
+            continue
+        ch_to_sp: dict[int, int] = {}
+        sp_cursor = 0
+        for idx_c, cand in enumerate(ch):
+            if cand["_rep_kind"] == "anonymous_intermediary":
+                continue
+            for sp_idx in range(sp_cursor, len(spine)):
+                if spine[sp_idx]["_rep_kind"] == "anonymous_intermediary":
+                    continue
+                if _slot_nodes_match(spine[sp_idx], cand, sp_idx, idx_c):
+                    ch_to_sp[idx_c] = sp_idx
+                    sp_cursor = sp_idx + 1
+                    break
+        if not ch_to_sp:
+            continue
+        matched_c_indices = sorted(ch_to_sp)
+        non_anon_ch = [
+            (i, nd) for i, nd in enumerate(ch) if nd["_rep_kind"] != "anonymous_intermediary"
+        ]
+        if len(matched_c_indices) == len(non_anon_ch):
+            continue
+        insert_before_sp: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        first_c = matched_c_indices[0]
+        first_sp = ch_to_sp[first_c]
+        for i, nd in non_anon_ch:
+            if i < first_c:
+                insert_before_sp[first_sp].append(nd)
+        for mc_a, mc_b in zip(matched_c_indices, matched_c_indices[1:]):
+            target_sp = ch_to_sp[mc_b]
+            for i, nd in non_anon_ch:
+                if mc_a < i < mc_b:
+                    insert_before_sp[target_sp].append(nd)
+        last_c = matched_c_indices[-1]
+        after_sp = ch_to_sp[last_c] + 1
+        for i, nd in non_anon_ch:
+            if i > last_c:
+                insert_before_sp[after_sp].append(nd)
+        merged_spine: list[dict[str, Any]] = []
+        for sp_idx, sp_nd in enumerate(spine):
+            if sp_idx in insert_before_sp:
+                merged_spine.extend(insert_before_sp[sp_idx])
+            merged_spine.append(sp_nd)
+        if len(spine) in insert_before_sp:
+            merged_spine.extend(insert_before_sp[len(spine)])
+        spine = merged_spine
+
+    # A longer upper route may still lack the anonymous terminal slot
+    # preserved by a shorter witness. Include that reading in the alignment.
+    if spine and spine[-1]["_rep_kind"] != "anonymous_intermediary":
+        terminal = next((chain[-1] for chain in chains_by_uid.values()
+                         if chain and chain[-1]["_rep_kind"] == "anonymous_intermediary"), None)
+        if terminal:
+            spine.append(terminal)
 
     aligned_slots: list[dict[str, Any]] = []
     discrepancies: list[dict[str, Any]] = []
 
-    used_indices: dict[str, set[int]] = {u: set() for u in chains_by_uid}
+    last_matched_idx: dict[str, int] = {u: -1 for u in chains_by_uid}
 
     for slot_idx, sp_node in enumerate(spine):
         sp_pid = sp_node["_effective_pid"]
-        sp_surf_n = _n(sp_node.get("surface_form") or "")
         per_witness: dict[str, dict[str, Any]] = {}
 
         for uid, ch in chains_by_uid.items():
             matched_idx: int | None = None
-            for idx_c, cand in enumerate(ch):
-                if idx_c in used_indices[uid]:
-                    continue
-                c_pid = cand["_effective_pid"]
-                c_surf_n = _n(cand.get("surface_form") or "")
-                if sp_pid is not None and c_pid is not None and sp_pid == c_pid:
-                    matched_idx = idx_c
-                    break
-                if sp_surf_n and sp_surf_n == c_surf_n:
-                    matched_idx = idx_c
-                    break
-                if (
-                    c_surf_n in (_n("اخيه"), _n("اخوه"))
-                    and (sp_surf_n.startswith(_n("اخيه")) or slot_idx == idx_c)
-                ):
+            for idx_c in range(last_matched_idx[uid] + 1, len(ch)):
+                cand = ch[idx_c]
+                if _slot_nodes_match(sp_node, cand, slot_idx, idx_c):
                     matched_idx = idx_c
                     break
 
             if matched_idx is not None:
-                used_indices[uid].add(matched_idx)
+                last_matched_idx[uid] = matched_idx
                 m_node = ch[matched_idx]
                 per_witness[uid] = {
                     "presence": m_node["_rep_kind"],
@@ -308,12 +442,14 @@ def align_parallel_isnads(
                 }
 
         presences = {v["presence"] for v in per_witness.values()}
+        surfaces = {_n(v["printed_surface"] or "") for v in per_witness.values()}
+        orthographic = presences == {"explicit"} and len(surfaces) > 1 and len({_slot_norm(x) for x in surfaces}) == 1
         slot_record = {
             "slot_index": slot_idx,
             "canonical_slot_person_id": sp_pid,
             "canonical_slot_label_ar": sp_node["_effective_name"],
             "witness_readings": per_witness,
-            "has_variation": len(presences) > 1 or "pronominal" in presences,
+            "has_variation": orthographic or len(presences) > 1 or "pronominal" in presences,
         }
         aligned_slots.append(slot_record)
 
@@ -322,7 +458,19 @@ def align_parallel_isnads(
         backref_uids = [u for u, v in per_witness.items() if v["presence"] == "back_reference"]
         absent_uids = [u for u, v in per_witness.items() if v["presence"] == "absent"]
 
-        if "absent" in presences and ("explicit" in presences or "pronominal" in presences):
+        if orthographic or {"absent", "anonymous_intermediary"} <= presences:
+            discrepancies.append({
+                "slot_index": slot_idx,
+                "discrepancy_type": ("orthographic_variant_only" if orthographic
+                                     else "anonymous_intermediary_present_vs_absent"),
+                "target_person_id": sp_pid,
+                "target_name_ar": sp_node["_effective_name"],
+                "explicit_in_witnesses": explicit_uids,
+                "anonymous_in_witnesses": [u for u, v in per_witness.items() if v["presence"] == "anonymous_intermediary"],
+                "pronominal_in_witnesses": pronominal_uids,
+                "absent_in_witnesses": absent_uids,
+            })
+        elif "absent" in presences and ("explicit" in presences or "pronominal" in presences):
             discrepancies.append(
                 {
                     "slot_index": slot_idx,
@@ -372,7 +520,7 @@ def align_parallel_isnads(
             )
 
     return {
-        "witness_count_aligned": len(valid),
+        **counts,
         "reference_spine_uid": spine_uid,
         "aligned_slots": aligned_slots,
         "discrepancies": discrepancies,
@@ -383,36 +531,77 @@ def align_parallel_isnads(
     }
 
 
+def _telling_words(text: str) -> set[str]:
+    common = set(_n("الله عليه السلام رسول فقال سألت يقول محمد الحسن جعفر أخبرنا حدثنا").split())
+    return {w for w in re.findall(r"\w{4,}", _n(text)) if w not in common and not w.isdigit()}
+
+
+def _witness_families(items, texts):
+    """Require pairwise agreement to prevent a composite text bridging unrelated reports."""
+    cores = {uid: core_matn_for_matching(item.isnad_raw, texts[uid], item.source_book_id)
+             for uid, item in items.items()}
+
+    def compatible(a, b):
+        left, right = items[a], items[b]
+        if cores[a] and cores[a] == cores[b]:
+            return True
+        if texts_share_report_matn(left.isnad_raw, texts[a], left.source_book_id,
+                                   right.isnad_raw, texts[b], right.source_book_id):
+            return True
+        x, y = _telling_words(cores[a]), _telling_words(cores[b])
+        return len(x & y) >= max(3, 0.6 * min(len(x), len(y)))
+
+    families = []
+    for uid in sorted(items):
+        for family in families:
+            if all(compatible(uid, other) for other in family):
+                family.append(uid)
+                break
+        else:
+            families.append([uid])
+    return families
+
+
 def reconstruct_isnad_variants(
     db: Session,
     *,
     witness_ids: Sequence[str] | None = None,
     seed_uid: str | None = None,
+    allow_exploratory_mismatch: bool = False,
 ) -> dict[str, Any]:
-    """Align parallel chains of one report, test omissions against corpus edges, and retrieve Mu'jam discussions."""
+    """Discover from one seed or compare an explicit set without expanding it.
+
+    Exploratory comparisons preserve readings but never propose emendations.
+    """
     from eshia_research.mcp.corpus_tools import _load_item
 
-    uids: list[str] = [str(u).strip() for u in (witness_ids or []) if str(u).strip()]
-    if seed_uid and seed_uid.strip() not in uids:
-        uids.insert(0, seed_uid.strip())
-    if not uids:
-        return {"status": "error", "error": "Provide `witness_ids` or `seed_uid`."}
+    requested = sorted({u.strip() for u in [*(witness_ids or []), seed_uid] if u and u.strip()})
+    if not requested:
+        return {"status": "error", "error": "Provide witness_ids or seed_uid."}
 
-    # Symmetrically discover parallel primary witnesses if <= 1 witness was supplied or parallels exist
-    seed_item = _load_item(db, uids[0])
-    parallel_matn_by_uid: dict[str, str] = {}
-    if seed_item is not None:
-        parallel_matn_by_uid[seed_item.uid] = seed_item.matn_raw or ""
-        grp = find_parallels(db, seed_item)
-        for pw in grp.primary_witnesses:
-            parallel_matn_by_uid[pw.uid] = pw.matn_raw or ""
-            if pw.uid not in uids:
-                uids.append(pw.uid)
-    for u in uids:
-        if u not in parallel_matn_by_uid:
-            it_u = _load_item(db, u)
-            if it_u is not None:
-                parallel_matn_by_uid[u] = it_u.matn_raw or ""
+    items = {}
+    for uid in requested:
+        item = _load_item(db, uid)
+        if item is None:
+            return {"status": "not_found", "error": f"Unknown witness {uid}"}
+        items[item.uid] = item
+    explicit = len(items) > 1
+    if not explicit:
+        group = find_parallels(db, next(iter(items.values())))
+        items.update((item.uid, item) for item in group.primary_witnesses)
+    uids = sorted(items)
+    parallel_matn_by_uid = {
+        uid: segment_hadith_discourse(items[uid].source_book_id, items[uid].matn_raw)["transmitted_matn_raw"]
+        for uid in uids
+    }
+    families = _witness_families(items, parallel_matn_by_uid) if explicit else [uids]
+    mismatch = len(families) > 1
+    if mismatch and not allow_exploratory_mismatch:
+        return {
+            "status": "incompatible_witness_families",
+            "error": "The supplied witnesses do not share a compatible transmitted matn.",
+            "distinct_families": families,
+        }
 
     ledger_cons = compute_witness_ledger(db, witness_ids=uids, mode="conservative")
     ledger_mp = compute_witness_ledger(db, witness_ids=uids, mode="most_probable")
@@ -455,13 +644,12 @@ def reconstruct_isnad_variants(
     reconstructions: list[dict[str, Any]] = []
 
     mujam_book_id = db.scalar(select(Book.id).where(Book.source_book_id == "14036"))
-    sample_matn_words = list(
-        dict.fromkeys(
-            w
-            for w in _n((enriched_witnesses[0].get("matn_snippet") if enriched_witnesses else "") or "").split()
-            if len(w) >= 4
-        )
-    )[:10]
+    sample_matn_words = set().union(*map(_telling_words, parallel_matn_by_uid.values()))
+    family_by_uid = {
+        w["witness_uid"]: w.get("family_id")
+        for w in enriched_witnesses if not w.get("is_quarantined_compilation")
+    }
+    kinship_analysis = []
 
     _disc_prio = {
         "intermediary_present_vs_omitted": 0,
@@ -476,6 +664,9 @@ def reconstruct_isnad_variants(
 
     for disc in ordered_discs:
         disc_type = disc.get("discrepancy_type")
+        if disc_type in {"orthographic_variant_only", "anonymous_intermediary_present_vs_absent",
+                         "upper_tariq_referenced_vs_abbreviated"} or mismatch:
+            continue
         target_pid = disc.get("target_person_id")
         target_name = disc.get("target_name_ar") or ""
         slot_idx = disc["slot_index"]
@@ -499,14 +690,18 @@ def reconstruct_isnad_variants(
                     select(func.count(func.distinct(c1.c.chain_id)))
                     .select_from(c1)
                     .join(c2, (c2.c.chain_id == c1.c.chain_id) & (c2.c.position == c1.c.position + 1))
+                    .join(Chain, Chain.id == c1.c.chain_id)
+                    .join(Hadith, Hadith.id == Chain.hadith_id)
+                    .join(Book, Book.id == Hadith.book_id)
                     .join(mr1, (mr1.c.chain_node_id == c1.c.id) & (mr1.c.rank == 1) & (mr1.c.resolver_version == PERSON_RESOLVER_VERSION))
-                    .outerjoin(mr2, (mr2.c.chain_node_id == c2.c.id) & (mr2.c.rank == 1) & (mr2.c.resolver_version == PERSON_RESOLVER_VERSION))
+                    .join(mr2, (mr2.c.chain_node_id == c2.c.id) & (mr2.c.rank == 1) & (mr2.c.resolver_version == PERSON_RESOLVER_VERSION))
                     .where(
+                        ~Hadith.public_id.in_(uids),
                         mr1.c.person_id == prev_pid,
-                        or_(
-                            mr2.c.person_id == target_pid,
-                            c2.c.token_normalised.in_([_n("أبيه"), _n("ابيه")]),
-                        ),
+                        Book.source_book_id.in_(CANONICAL_FOUR_BOOK_SOURCE_IDS),
+                        mr2.c.person_id == target_pid,
+                        mr1.c.status.in_(("resolved", "via_collective")),
+                        mr2.c.status.in_(("resolved", "via_collective")),
                     )
                 )
                 or 0
@@ -523,11 +718,7 @@ def reconstruct_isnad_variants(
 
         # Search Mu'jam Rijal al-Hadith (14036) inside the narrator's own entry `اختلاف الكتب` pages first
         matched_entry_pages: list[tuple[int, Page]] = []
-        cand_pids = (
-            []
-            if disc_type == "upper_tariq_referenced_vs_abbreviated"
-            else [pid for pid in (target_pid, prev_pid) if pid is not None]
-        )
+        cand_pids = [pid for pid in (target_pid, prev_pid) if pid is not None]
         if mujam_book_id is not None and cand_pids:
             entry_ids: set[int] = {
                 int(eid)
@@ -624,14 +815,18 @@ def reconstruct_isnad_variants(
             ),
             "",
         )
-        if not chosen_pages and clean_fts_name and disc_type != "upper_tariq_referenced_vs_abbreviated":
+        if not chosen_pages and clean_fts_name:
             search_q = f"اختلاف الكتب {clean_fts_name}".strip()
             pg_ids = search_pages_fts(
                 db, search_q, source_book_ids=["14036"], limit=4, phrase=False
             )
             chosen_pages = list(db.scalars(select(Page).where(Page.id.in_(pg_ids))))
 
+        same_report = False
         for pg in chosen_pages:
+            matched_words = sample_matn_words & _telling_words(pg.text_raw or pg.text_normalised or "")
+            scope = "same_report" if len(matched_words) >= 2 else "contextual_narrator_pair_only"
+            same_report |= scope == "same_report"
             pkey = (pg.volume_number, pg.page_number)
             if pkey in seen_discussion_pages:
                 continue
@@ -644,6 +839,8 @@ def reconstruct_isnad_variants(
                     "volume": pg.volume_number,
                     "page": pg.page_number,
                     "source_url": pg.source_url,
+                    "match_scope": scope,
+                    "matched_matn_words": sorted(matched_words),
                     "attribution_note": (
                         "Scholarly textual-criticism opinion (ikhtilāf al-kutub) of al-Khu'i; "
                         "preserved separately from the printed manuscript/edition readings."
@@ -656,35 +853,49 @@ def reconstruct_isnad_variants(
                 }
             )
 
-        reconstructions.append(
+        supporting = sorted(disc["explicit_in_witnesses"] + disc["pronominal_in_witnesses"])
+        supporting_uids = {alignment["reading_source_uids"][key] for key in supporting}
+        families_supporting = sorted({family_by_uid[u] for u in supporting_uids if family_by_uid.get(u)})
+        evidence = {
+            "slot_index": slot_idx, "pair_edge_count": pair_edge_count,
+            "supporting_independent_families": families_supporting,
+            "same_report_discussion": same_report,
+        }
+        corroboration_analyses[-1].update(evidence)
+        absent = disc["absent_in_witnesses"]
+        if not absent:
+            kinship_analysis.append({
+                **evidence, "hypothesis": "kinship_identification_analysis",
+                "candidate_person_id": target_pid, "candidate_name_ar": target_name,
+                "pronominal_in_witnesses": disc["pronominal_in_witnesses"],
+                "explicit_in_witnesses": disc["explicit_in_witnesses"],
+            })
+            continue
+
+        # Lexical overlap establishes page relevance, not the direction of an
+        # emendation. Do not promote it alone without edge or family support.
+        ranked = prev_pid is not None and (pair_edge_count > 0 or len(families_supporting) >= 2)
+        evidence["ranking_status"] = "ranked_by_evidence" if ranked else "unranked_insufficient_evidence"
+        reconstructions.extend([
             {
-                "rank": 1,
+                **evidence, "rank": 1 if ranked else None,
                 "hypothesis": "scribal_omission_of_intermediary",
                 "reconstructed_link_ar": target_name,
-                "supporting_witnesses": [
-                    *disc["explicit_in_witnesses"],
-                    *disc["pronominal_in_witnesses"],
-                ],
-                "variant_witnesses_retaining_uncorrected_print": disc["absent_in_witnesses"],
+                "supporting_witnesses": supporting,
+                "variant_witnesses_retaining_uncorrected_print": absent,
                 "reasoning": (
-                    f"{len(disc['explicit_in_witnesses']) + len(disc['pronominal_in_witnesses'])} parallel "
-                    f"witness(es) preserve {target_name} (explicitly or pronominally via `عن أبيه`), "
-                    f"supported by {pair_edge_count} parallel chain occurrence(s) of `{prev_name} -> {target_name}` "
-                    f"in the Four Books."
+                    f"{len(supporting_uids)} witnesses preserve this slot across {len(families_supporting)} "
+                    f"families. {pair_edge_count} other Four Books chains attest the resolved pair. "
+                    "An attested edge alone cannot establish a scribal error."
                 ),
-            }
-        )
-        reconstructions.append(
+            },
             {
-                "rank": 2,
+                **evidence, "rank": 2 if ranked else None,
                 "hypothesis": "distinct_direct_or_abridged_route_as_printed",
-                "retained_witnesses": disc["absent_in_witnesses"],
-                "reasoning": (
-                    "Retains the shorter printed isnād at face value without emendation "
-                    "(rejecting `تعويض السقط بالقرائن` unless manuscript omission is accepted)."
-                ),
-            }
-        )
+                "retained_witnesses": absent,
+                "reasoning": "Retain the shorter printed route without emendation.",
+            },
+        ])
 
     matn_variants = compare_parallel_matns(
         [
@@ -694,6 +905,13 @@ def reconstruct_isnad_variants(
             )
             for w in ledger_cons["witnesses"]
         ]
+    )
+
+    scholarly_discussions.sort(
+        key=lambda d: (
+            d.get("match_scope") != "same_report",
+            -len(d.get("matched_matn_words") or ()),
+        )
     )
 
     return {
@@ -716,10 +934,43 @@ def reconstruct_isnad_variants(
         "isnad_alignment": alignment,
         "matn_variants": matn_variants,
         "empirical_edge_corroboration": corroboration_analyses,
-        "scholarly_ikhtilaf_discussions": scholarly_discussions[:6],
-        "competing_reconstructions": reconstructions,
+        "scholarly_ikhtilaf_discussions": scholarly_discussions[:8],
+        "competing_reconstructions": [] if allow_exploratory_mismatch else reconstructions,
+        "kinship_identification_analysis": kinship_analysis,
+        "exploratory_mismatch": mismatch,
+        "distinct_families": families,
         "independence_metrics": ledger_cons.get("independence_metrics"),
         "source_dependencies": ledger_cons.get("source_dependencies", []),
+    }
+
+
+_PRINCIPLES = {
+    _n("لا يروي ولا يرسل إلا عن ثقة"): "only_trustworthy_direct_and_mursal",
+    _n("لا يروي إلا عن ثقة"): "only_trustworthy_direct",
+    _n("لا يرسل إلا عن ثقة"): "only_trustworthy_mursal",
+    _n("لم يرو عن أحد قط"): "no_transmissions",
+    _n("لا يروي عن أحد"): "no_transmissions",
+}
+
+
+def _evaluate_principle(proposition: str, outgoing: int, weakened: int) -> dict[str, Any]:
+    kind = _PRINCIPLES.get(_n(proposition), "unparsed_custom_proposition_census_only")
+    if kind == "no_transmissions":
+        count = outgoing
+        summary = f"{count} outgoing links in the Four Books."
+    elif kind.startswith("only_trustworthy_"):
+        count = 0 if kind == "only_trustworthy_mursal" else weakened
+        summary = f"{count} explicitly weakened direct teachers within scope."
+        if kind.endswith("_mursal"):
+            summary += " Anonymous links and compiler objections do not establish the reliability of an unnamed teacher."
+    else:
+        count = 0
+        summary = "Unrecognized proposition. Only the transmission census was computed."
+    return {
+        "proposition_kind": kind,
+        "is_empirically_refuted": count > 0 if kind in _PRINCIPLES.values() else None,
+        "refuting_evidence_count": count,
+        "summary": summary,
     }
 
 
@@ -734,34 +985,65 @@ def test_rijal_principle(
     from eshia_research.forensic_sweep import _programmatic_rijal_join
 
     max_ex = max(3, min(max_examples_per_category, 30))
+    all_clusters = same_person_clusters(db)
     target_pid: int | None = None
     if isinstance(subject, int) or (isinstance(subject, str) and subject.strip().isdigit()):
         target_pid = int(str(subject).strip())
     else:
         subj_str = str(subject).strip()
-        cands = _find_candidate_persons_by_name(db, subj_str, max_matches=8)
-        if not cands:
-            return {"status": "not_found", "subject": subject}
-        # Prefer exact canonical or highest-mention well-known figure (e.g. محمد بن أبي عمير الزيادي)
-        target_pid = cands[0]["person"]["person_id"]
+        subj_norm = " ".join(_n(subj_str).split())
+        cn_row = db.scalar(select(ChainName).where(ChainName.name_norm == subj_norm))
+        if cn_row is not None and cn_row.status == "identified" and cn_row.person_id is not None:
+            target_pid = int(cn_row.person_id)
+        else:
+            cands = _find_candidate_persons_by_name(db, subj_str, max_matches=100)
+            if not cands:
+                return {"status": "not_found", "subject": subject}
+            non_proxy = [c for c in cands if c["person"]["kind"] != "bare_form_proxy"]
+            if cn_row is not None and cn_row.status == "shared":
+                choices = non_proxy or cands
+                return {
+                    "status": "ambiguous_subject",
+                    "subject": subject,
+                    "candidate_count": len(choices),
+                    "candidates": choices,
+                }
+            exact = [c for c in non_proxy if c["match_reason"] == "exact_canonical_name"]
+            exact_roots = {c["person"]["cluster_root_person_id"] for c in exact}
+            if len(exact_roots) != 1:
+                choices = exact or non_proxy or cands
+                return {
+                    "status": "ambiguous_subject",
+                    "subject": subject,
+                    "candidate_count": len(choices),
+                    "candidates": choices,
+                }
+            target_pid = exact[0]["person"]["person_id"]
 
     target_person = db.get(Person, target_pid)
     if target_person is None:
         return {"status": "not_found", "subject": subject}
 
-    all_clusters = _cached_same_person_clusters(db, set()) or {}
     cluster_ids = sorted(all_clusters.get(target_person.id, {target_person.id}))
     cluster_root = min(cluster_ids)
 
     # Collect known unambiguous surface forms for this narrator (e.g. `ابن أبي عمير`, `محمد بن أبي عمير`)
-    surface_norms: set[str] = {target_person.canonical_name_norm}
+    unambiguous_surface_norms: set[str] = set()
     for sf_norm, shared_cnt in db.execute(
         select(PersonSurfaceForm.form_norm, PersonSurfaceForm.shared_count).where(
             PersonSurfaceForm.person_id.in_(cluster_ids)
         )
     ):
-        if shared_cnt == 1 or len(sf_norm.split()) >= 3:
-            surface_norms.add(sf_norm)
+        if shared_cnt == 1:
+            unambiguous_surface_norms.add(sf_norm)
+    for (cn_norm,) in db.execute(
+        select(ChainName.name_norm).where(
+            ChainName.status == "identified",
+            ChainName.person_id.in_(cluster_ids),
+        )
+    ):
+        if cn_norm:
+            unambiguous_surface_norms.add(cn_norm)
 
     # 1. Scan all Four Books chains where `subject` stands at position `k` and transmits from `k + 1`
     c_subj = ChainNode.__table__.alias("c_subj")
@@ -806,13 +1088,30 @@ def test_rijal_principle(
         )
         .where(
             Book.source_book_id.in_(CANONICAL_FOUR_BOOK_SOURCE_IDS),
-            Chain.chain_number == 1,
+            Chain.chain_number >= 1,
             or_(
-                mr_subj.c.person_id.in_(cluster_ids),
-                c_subj.c.token_normalised.in_(sorted(surface_norms)),
+                mr_subj.c.person_id.in_(cluster_ids)
+                & mr_subj.c.status.in_(("resolved", "via_collective")),
+                mr_subj.c.person_id.is_(None)
+                & c_subj.c.token_normalised.in_(sorted(unambiguous_surface_norms)),
             ),
         )
     ).all()
+
+    # Cache by normalized spelling. A shared surface remains ambiguous even
+    # when only one bearer uses the spelling as their canonical name.
+    @lru_cache(maxsize=None)
+    def _unique_teacher_root(name: str) -> int | None:
+        forms = db.execute(
+            select(PersonSurfaceForm.person_id, PersonSurfaceForm.shared_count)
+            .where(PersonSurfaceForm.form_norm == name)
+        ).all()
+        if any(shared != 1 for _, shared in forms):
+            return None
+        pids = {pid for pid, _ in forms}
+        pids.update(db.scalars(select(Person.id).where(Person.canonical_name_norm == name)))
+        roots = {min(all_clusters.get(pid, {pid})) for pid in pids}
+        return next(iter(roots)) if len(roots) == 1 else None
 
     teacher_pids: set[int] = set()
     teacher_occurrences: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -886,14 +1185,8 @@ def test_rijal_principle(
         resolved_t_pid: int | None = None
         if nxt_pid is not None and nxt_status in ("resolved", "via_collective"):
             resolved_t_pid = min(all_clusters.get(int(nxt_pid), {int(nxt_pid)}))
-        elif len(nn.split()) >= 3:
-            # Exact unique canonical lookup (e.g. `الحسين بن أحمد المنقري`)
-            exact_p = list(
-                db.scalars(select(Person.id).where(Person.canonical_name_norm == nn).limit(3))
-            )
-            roots_p = {min(all_clusters.get(int(x), {int(x)})) for x in exact_p}
-            if len(roots_p) == 1:
-                resolved_t_pid = next(iter(roots_p))
+        elif nxt_pid is None and len(nn.split()) >= 3:
+            resolved_t_pid = _unique_teacher_root(nn)
 
         if resolved_t_pid is not None:
             teacher_pids.add(resolved_t_pid)
@@ -1005,16 +1298,14 @@ def test_rijal_principle(
                 compiler_commentary_only=True,
             )
         )
+    subject_reports = {row[0] for row in fb_edge_rows}
     if mursal_crit_hids:
-        from eshia_research.discourse_layers import segment_hadith_discourse
-
         for h in db.scalars(
             select(Hadith)
             .options(selectinload(Hadith.book))
             .where(Hadith.id.in_(sorted(mursal_crit_hids)))
         ):
-            isnad_n = h.isnad_normalised or _n(h.isnad_raw or "")
-            if any(sn in isnad_n for sn in surface_norms):
+            if h.public_id in subject_reports:
                 disc = segment_hadith_discourse(h.book.source_book_id, h.matn_raw)
                 contrary_applications.append(
                     {
@@ -1063,9 +1354,10 @@ def test_rijal_principle(
             "person_id": target_person.id,
             "cluster_root_person_id": cluster_root,
             "canonical_name_ar": target_person.canonical_name_ar,
-            "matched_surface_forms": sorted(surface_norms),
+            "matched_surface_forms": sorted(unambiguous_surface_norms),
         },
         "tested_proposition": proposition,
+        "proposition_evaluation": _evaluate_principle(proposition, len(fb_edge_rows), len(weakened_teachers)),
         "corpus_transmission_census": {
             "total_four_books_outgoing_links_scanned": len(fb_edge_rows),
             "distinct_resolved_direct_teachers": len(non_masum_teachers),

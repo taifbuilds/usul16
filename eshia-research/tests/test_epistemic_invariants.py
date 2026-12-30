@@ -652,7 +652,44 @@ def test_dev300_regression_align_isnads_matn_variants_marfu_chrono_and_stage2_ti
     assert mc["is_formally_connected"] is False
     assert len(mc["anonymous_intermediaries"]) >= 1
 
-    # D. Boroujerdi tabaqat chronological chasm (>=3 generations) & terminal Ma'sum surface inference (`رأيت أمير المؤمنين ع`)
+    # D. Boroujerdi tabaqat chronological chasm (>=3 generations):
+    #    - Unanchored `propagated`-only generation estimates must NOT emit circular chasms;
+    #    - Anchor-backed (`ashab_anchor` / `anchor_and_propagated`) pairs DO emit chasms,
+    #      including terminal Ma'sum surface inference (`رأيت أمير المؤمنين ع`).
+    propagated_only_anoms = detect_chain_chronological_anomalies(
+        [
+            {
+                "chain_number": 1,
+                "nodes": [
+                    {
+                        "position": 0,
+                        "raw_token": "سلمان الفارسي",
+                        "transmission_phrase": "عن",
+                        "node_type": "named_narrator",
+                        "effective_resolution": {
+                            "status": "resolved",
+                            "person": {
+                                "person_id": 5315,
+                                "canonical_name_ar": "سلمان الفارسي",
+                                "generation": {"gen_lo": 7, "gen_hi": 7, "method": "propagated"},
+                            },
+                        },
+                        "ranked_resolutions": [],
+                    },
+                    {
+                        "position": 1,
+                        "raw_token": "رأيت أمير المؤمنين ع",
+                        "transmission_phrase": None,
+                        "node_type": "named_narrator",
+                        "effective_resolution": {"status": "text_or_chain_issue", "person": None},
+                        "ranked_resolutions": [],
+                    },
+                ],
+            }
+        ]
+    )
+    assert propagated_only_anoms == []
+
     anoms = detect_chain_chronological_anomalies(
         [
             {
@@ -660,15 +697,15 @@ def test_dev300_regression_align_isnads_matn_variants_marfu_chrono_and_stage2_ti
                 "nodes": [
                     {
                         "position": 0,
-                        "raw_token": "حبابة الوالبية",
+                        "raw_token": "هشام بن الحكم",
                         "transmission_phrase": "عن",
                         "node_type": "named_narrator",
                         "effective_resolution": {
                             "status": "resolved",
                             "person": {
-                                "person_id": 15536,
-                                "canonical_name_ar": "حبابة الوالبية",
-                                "generation": {"gen_lo": 5, "gen_hi": 5, "method": "propagated"},
+                                "person_id": 13500,
+                                "canonical_name_ar": "هشام بن الحكم",
+                                "generation": {"gen_lo": 5, "gen_hi": 7, "method": "ashab_anchor"},
                             },
                         },
                         "ranked_resolutions": [],

@@ -48,9 +48,11 @@ from eshia_research.discourse_layers import (
     extract_transmitted_matn_norm,
     segment_hadith_discourse,
 )
+from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import (
     FTS_HADITHS_TABLE,
     FTS_STAGED_REPORTS_TABLE,
+    _expand_definite_proclitics,
     _hadiths_fts_has_compiler_col,
     fts_table_exists,
     is_sqlite,
@@ -63,6 +65,7 @@ from eshia_research.models import (
     Chain,
     Hadith,
     HadithGrading,
+    HadithSplitReview,
     HadithTopicAssignment,
     HadithTranslation,
     StagedChain,
@@ -599,6 +602,38 @@ def retrieve_topic_items(
         for x in ("من", "في", "على", "عن", "إلى", "و", "أو", "ما", "لا", "إلا", "أن", "إن")
     )
 
+    _poss_suffixes = tuple(
+        normalise_arabic_persian(s) for s in ("نا", "كم", "هم", "هن", "ها", "ي", "ه", "ك")
+    )
+
+    def _token_variants(tok: str) -> list[str]:
+        variants: list[str] = [tok]
+        # Strip leading proclitics `و/ف/ب/ك/ل`
+        base = tok
+        if len(base) >= 5 and base.startswith(normalise_arabic_persian("لل")):
+            base = normalise_arabic_persian("ال") + base[2:]
+            variants.append(base)
+        elif len(base) >= 5 and base[0] in tuple(normalise_arabic_persian(c) for c in ("و", "ف", "ب", "ك", "ل")):
+            stripped_p = base[1:]
+            if len(stripped_p) >= 3:
+                variants.append(stripped_p)
+                base = stripped_p
+        # Strip trailing possessive pronouns (`شفاعتنا` -> `شفاعتي`, `شفاعته`, `شفاعة`, `الشفاعة`)
+        for suf in _poss_suffixes:
+            if len(base) >= len(suf) + 3 and base.endswith(suf):
+                stem = base[: -len(suf)]
+                for alt_suf in _poss_suffixes:
+                    variants.append(stem + alt_suf)
+                if stem.endswith(normalise_arabic_persian("ت")):
+                    ta_stem = stem[:-1] + normalise_arabic_persian("ة")
+                    variants.append(ta_stem)
+                    variants.append(normalise_arabic_persian("ال") + ta_stem)
+                else:
+                    variants.append(stem)
+                    variants.append(normalise_arabic_persian("ال") + stem)
+                break
+        return list(dict.fromkeys(v for v in variants if len(v) >= 3))
+
     def _expand_possessive_and_proclitic_fts_expr(raw_q: str, col_scope: str | None) -> str:
         norm_toks = [
             t.replace('"', "")
@@ -608,36 +643,8 @@ def retrieve_topic_items(
         if len(content_toks) < 3:
             return ""
         unit_exprs: list[str] = []
-        _poss_suffixes = tuple(
-            normalise_arabic_persian(s) for s in ("نا", "كم", "هم", "هن", "ها", "ي", "ه", "ك")
-        )
         for tok in content_toks:
-            variants: list[str] = [tok]
-            # Strip leading proclitics `و/ف/ب/ك/ل`
-            base = tok
-            if len(base) >= 5 and base.startswith(normalise_arabic_persian("لل")):
-                base = normalise_arabic_persian("ال") + base[2:]
-                variants.append(base)
-            elif len(base) >= 5 and base[0] in tuple(normalise_arabic_persian(c) for c in ("و", "ف", "ب", "ك", "ل")):
-                stripped_p = base[1:]
-                if len(stripped_p) >= 3:
-                    variants.append(stripped_p)
-                    base = stripped_p
-            # Strip trailing possessive pronouns (`شفاعتنا` -> `شفاعتي`, `شفاعته`, `شفاعة`, `الشفاعة`)
-            for suf in _poss_suffixes:
-                if len(base) >= len(suf) + 3 and base.endswith(suf):
-                    stem = base[: -len(suf)]
-                    for alt_suf in _poss_suffixes:
-                        variants.append(stem + alt_suf)
-                    if stem.endswith(normalise_arabic_persian("ت")):
-                        ta_stem = stem[:-1] + normalise_arabic_persian("ة")
-                        variants.append(ta_stem)
-                        variants.append(normalise_arabic_persian("ال") + ta_stem)
-                    else:
-                        variants.append(stem)
-                        variants.append(normalise_arabic_persian("ال") + stem)
-                    break
-            uniq_v = list(dict.fromkeys(v for v in variants if len(v) >= 3))[:10]
+            uniq_v = _token_variants(tok)[:10]
             if len(uniq_v) == 1:
                 unit_exprs.append(f'"{uniq_v[0]}"')
             else:
@@ -855,12 +862,17 @@ def retrieve_topic_items(
                 if not _is_masked_chapter(ch_en, blind_exclude_chapter_patterns):
                     hadith_channels[int(hid)].add(f"structure:{cue}")
 
-    # Materialize Hadith items (with ditto-matn resolution, gradings & English translations)
+    # Materialize Hadith items (with effective split reviews, ditto-matn resolution, gradings & English translations)
     items: list[Any] = []
     h_ids_sorted = sorted(hadith_channels.keys())
     loaded_hadiths: dict[int, Hadith] = {}
+    split_reviews_by_hid: dict[int, HadithSplitReview] = {}
     for i in range(0, len(h_ids_sorted), 500):
         batch = h_ids_sorted[i : i + 500]
+        for sr_row in db.scalars(
+            select(HadithSplitReview).where(HadithSplitReview.hadith_id.in_(batch))
+        ):
+            split_reviews_by_hid[sr_row.hadith_id] = sr_row
         for h in db.scalars(
             select(Hadith)
             .options(joinedload(Hadith.book))
@@ -869,6 +881,8 @@ def retrieve_topic_items(
                 func.coalesce(Hadith.review_status, "") != _REJECTED_HADITH_STATUS,
             )
         ):
+            if is_retired_hadith(h, split_reviews_by_hid.get(h.id)):
+                continue
             sbid = h.book.source_book_id
             if not include_collections and sbid == BIHAR_DAR_IHYA_SOURCE_BOOK_ID:
                 continue
@@ -925,16 +939,69 @@ def retrieve_topic_items(
             if txt_en and tr.hadith_id not in trans_by_hid:
                 trans_by_hid[tr.hadith_id] = txt_en
 
+    def _infer_matched_fields(
+        channels: set[str],
+        isnad_raw_val: str | None,
+        matn_norm_val: str,
+        chapter_val: str | None,
+        compiler_commentary_raw: str | None = None,
+    ) -> list[str]:
+        fields: set[str] = set()
+        if any(ch.startswith(("chapter:", "topic:", "structure:")) for ch in channels):
+            fields.add("chapter")
+        text_qs = [
+            fold_conjunction_spacing(normalise_arabic_persian(strip_diacritics(ch[5:])))
+            for ch in channels
+            if ch.startswith("text:")
+        ]
+        if text_qs:
+            isn_n = fold_conjunction_spacing(normalise_arabic_persian(strip_diacritics(isnad_raw_val or "")))
+            mtn_n = fold_conjunction_spacing(matn_norm_val or "")
+            ch_n = fold_conjunction_spacing(normalise_arabic_persian(strip_diacritics(chapter_val or "")))
+            commentary_n = fold_conjunction_spacing(
+                normalise_arabic_persian(strip_diacritics(compiler_commentary_raw or ""))
+            )
+            texts = {
+                "matn": mtn_n, "isnad": isn_n, "chapter": ch_n,
+                "compiler_commentary": commentary_n,
+            }
+            for tq in text_qs:
+                tokens = re.findall(r"[\u0621-\u064a\u06a9\u06cc0-9٠-٩۰-۹]+", tq)
+                direct = {
+                    name for name, value in texts.items()
+                    if (tq and tq in value) or (tokens and all(t in value for t in tokens))
+                }
+                if direct:
+                    fields.update(direct)
+                    continue
+                content = [t for t in tokens if len(t) >= 3 and t not in _STOP_PARTICLES_NORM]
+                alternatives = []
+                for tok in content:
+                    variants = set(_token_variants(tok)) | set(_expand_definite_proclitics(tok))
+                    variants.update(v[2:] for v in tuple(variants) if len(v) >= 5 and v.startswith("ال"))
+                    alternatives.append(variants)
+                for name, value in texts.items():
+                    if not value or not alternatives:
+                        continue
+                    words = set(re.findall(r"\w+", value))
+                    if all(variants & words for variants in alternatives):
+                        fields.add(name)
+            if not fields:
+                fields.add("unclassified_fts_match")
+        return sorted(fields)
+
     for hid in active_hids:
         h = loaded_hadiths[hid]
         sbid = h.book.source_book_id
-        matn_raw = h.matn_raw or h.full_text_raw or ""
+        eff_isnad_h, eff_matn_h, _ = get_effective_hadith_text(h, split_reviews_by_hid.get(hid))
+        matn_raw = eff_matn_h or h.full_text_raw or ""
         inherits_from: str | None = None
         if _DITTO_MATN_RE.match(strip_diacritics(matn_raw.strip())):
             if (hid - 1) in loaded_hadiths:
                 ph = loaded_hadiths[hid - 1]
                 if ph.book_id == h.book_id:
-                    matn_raw = f"{ph.matn_raw or ph.full_text_raw or ''} [{matn_raw.strip()}]"
+                    _, p_eff_matn, _ = get_effective_hadith_text(ph, split_reviews_by_hid.get(ph.id))
+                    matn_raw = f"{p_eff_matn or ph.full_text_raw or ''} [{matn_raw.strip()}]"
                     inherits_from = ph.public_id
             elif (hid - 1) in prev_hadith_matn:
                 p_txt, p_uid = prev_hadith_matn[hid - 1]
@@ -943,8 +1010,13 @@ def retrieve_topic_items(
 
         seg_disc = segment_hadith_discourse(sbid, matn_raw)
         clean_matn = seg_disc["transmitted_matn_raw"]
+        clean_matn_norm = normalise_arabic_persian(strip_diacritics(clean_matn))
+        m_fields = _infer_matched_fields(
+            hadith_channels[hid], eff_isnad_h, clean_matn_norm, h.section_title,
+            seg_disc["compiler_commentary_raw"],
+        )
         stratum = classify_fn(sbid, "FOUR_BOOKS" if sbid in CANONICAL_FOUR_BOOK_SOURCE_IDS else "2/3", "primary_text")
-        speaker = infer_attributed_speaker(h.isnad_raw, clean_matn)
+        speaker = infer_attributed_speaker(eff_isnad_h, clean_matn)
         items.append(
             ItemCls(
                 uid=h.public_id,
@@ -956,13 +1028,14 @@ def retrieve_topic_items(
                 page=h.page_start,
                 report_number=h.printed_number,
                 source_url=h.source_url,
-                isnad_raw=h.isnad_raw,
+                isnad_raw=eff_isnad_h,
                 matn_raw=clean_matn,
-                matn_norm=normalise_arabic_persian(strip_diacritics(clean_matn)),
+                matn_norm=clean_matn_norm,
                 chapter=h.section_title,
                 layer="primary_text",
                 extra={
                     "channels": sorted(hadith_channels[hid]),
+                    "matched_fields": m_fields,
                     "gradings": gradings_by_hid.get(hid, []),
                     "english_translation": trans_by_hid.get(hid),
                     "inherits_matn_from": inherits_from,
@@ -1001,6 +1074,13 @@ def retrieve_topic_items(
         uid_prefix = "staged" if sr.tier in ("1B", "1C") else "collection"
         uid = f"{uid_prefix}:{sr.source_book_id}:{sr.volume}:{sr.start_page}:{sr.id}"
         speaker = infer_attributed_speaker(sr.isnad_raw, sr.matn_raw)
+        sr_matn_norm = sr.matn_norm or normalise_arabic_persian(strip_diacritics(sr.matn_raw or ""))
+        sr_disc = segment_hadith_discourse(sr.source_book_id, sr.matn_raw or "")
+        sr_m_fields = _infer_matched_fields(
+            staged_channels[sr.id], sr.isnad_raw,
+            normalise_arabic_persian(sr_disc["transmitted_matn_raw"]), ch_title,
+            sr_disc["compiler_commentary_raw"],
+        )
         items.append(
             ItemCls(
                 uid=uid,
@@ -1018,13 +1098,14 @@ def retrieve_topic_items(
                 source_url=sr.source_url,
                 isnad_raw=sr.isnad_raw,
                 matn_raw=sr.matn_raw or "",
-                matn_norm=sr.matn_norm or normalise_arabic_persian(strip_diacritics(sr.matn_raw or "")),
+                matn_norm=sr_matn_norm,
                 chapter=ch_title,
                 layer=sr.layer,
                 extra={
                     "staged_report_id": sr.id,
                     "tier": sr.tier,
                     "channels": sorted(staged_channels[sr.id]),
+                    "matched_fields": sr_m_fields,
                     "compiler_note": meta.get("compiler_note") if isinstance(meta, dict) else None,
                     **speaker,
                 },
@@ -1180,7 +1261,7 @@ def query_topic_hadiths(
                     "matn_sha256_short": w.get("matn_sha256_short"),
                 }
 
-        # Run forensic_sweep over the same queries on the 49 chained books (4B + 45 Stage 2)
+        # Run forensic_sweep over the exact frozen primary witnesses discovered by topic retrieval
         from eshia_research.forensic_sweep import run_forensic_sweep
 
         sw = run_forensic_sweep(
@@ -1189,6 +1270,7 @@ def query_topic_hadiths(
             source_book_ids=list(source_book_ids) if source_book_ids else None,
             include_quarantined=False,
             include_supplemental_layers=include_supplemental_layers,
+            explicit_report_uids=primary_uids,
         )
         if sw.get("status") == "ok":
             s = sw["summary"]
@@ -1204,26 +1286,14 @@ def query_topic_hadiths(
                 ),
                 "total_parsed_chains": s["total_chains"],
                 "chain_survival_counts_conservative": cc,
-                "most_probable_unbroken_chains": s.get("most_probable_unbroken_count", 0),
-                "chronological_strata": s.get("chronological_strata"),
+                "most_probable_unbroken_chains": s.get("most_probable_classification_counts", {}).get(
+                    "unbroken_individually_attested", 0
+                ),
+                "chronological_strata": sw.get("chronology"),
                 "stratified_disjoint_paths": strat,
             }
-            for rep_dict in sw.get("reports", []):
-                ruid = rep_dict.get("report_uid")
-                if not ruid:
-                    continue
-                existing = chain_by_uid.setdefault(ruid, {})
-                existing["chains"] = [
-                    {
-                        "chain_index": ch.get("chain_index"),
-                        "classification": ch.get("classification"),
-                        "most_probable_classification": ch.get("most_probable_classification"),
-                        "conditional_reasons": ch.get("conditional_reasons", []),
-                        "breaking_narrators": ch.get("breaking_narrators", []),
-                        "gap_markers": ch.get("gap_markers", []),
-                    }
-                    for ch in rep_dict.get("chains", [])
-                ]
+            for rep_dict in sw.get("report_chain_evaluations", []):
+                chain_by_uid.setdefault(rep_dict["report_uid"], {})["chains"] = rep_dict["chains"]
 
     # Format grouped output sorted by earliest primary strength first, then orphans
     def _group_sort_key(g: Any) -> tuple[int, int, int, str]:
@@ -1253,11 +1323,17 @@ def query_topic_hadiths(
     serialized_groups: list[dict[str, Any]] = []
     for rank_idx, g in enumerate(sorted_groups[: max(1, max_groups_returned)], start=1):
         head = g.canonical_head
+        head_extra = head.extra if isinstance(getattr(head, "extra", None), dict) else {}
+        head_matched_fields = head_extra.get("matched_fields") or []
+        isnad_only_match = head_matched_fields == ["isnad"]
         sp_label = (
-            head.extra.get("speaker_label")
-            if isinstance(getattr(head, "extra", None), dict)
-            else None
-        ) or infer_attributed_speaker(head.isnad_raw, head.matn_raw)["speaker_label"]
+            "Matched narrator name in isnad only (not matn speech)"
+            if isnad_only_match
+            else (
+                head_extra.get("speaker_label")
+                or infer_attributed_speaker(head.isnad_raw, head.matn_raw)["speaker_label"]
+            )
+        )
         speaker_counts[sp_label] += 1
 
         prim_out: list[dict[str, Any]] = []
@@ -1276,6 +1352,7 @@ def query_topic_hadiths(
                     "source_url": pw.source_url,
                     "chapter": pw.chapter,
                     "isnad_raw": pw.isnad_raw,
+                    "matched_fields": pw_extra.get("matched_fields", []),
                     "gradings_labelled": pw_extra.get("gradings", []),
                     "english_translation": pw_extra.get("english_translation"),
                     "recovered_by_orphan_probe": bool(
@@ -1330,11 +1407,9 @@ def query_topic_hadiths(
                     "isnad_raw": head.isnad_raw,
                     "matn_raw": head.matn_raw,
                     "matn_sha256_short": matn_sha,
-                    "english_translation": (
-                        head.extra.get("english_translation")
-                        if isinstance(getattr(head, "extra", None), dict)
-                        else None
-                    ),
+                    "matched_fields": head_matched_fields,
+                    "match_provenance_note": "matched_in_isnad_only" if isnad_only_match else None,
+                    "english_translation": head_extra.get("english_translation"),
                 },
                 "primary_witness_count": len(prim_out),
                 "primary_witnesses": prim_out,
@@ -1356,26 +1431,56 @@ def query_topic_hadiths(
         nb_tier = (sweep_summary.get("stratified_disjoint_paths") or {}).get("non_broken") or {}
         mp_nb = nb_tier.get("most_probable") or {}
         non_broken_vdp = int(
-            mp_nb.get("family_capped_tier1_disjoint_paths")
+            mp_nb.get("family_capped_independent_paths")
             or mp_nb.get("vertex_disjoint_independent_paths")
             or 0
         )
 
-    strength = _classify_topic_strength(
-        early_primary_group_count=origin_counts.get("early_primary", 0),
-        disjoint_non_broken_paths=non_broken_vdp,
-        unbroken_chain_count=unbroken_cnt,
-        most_probable_unbroken_count=mp_unbroken_cnt,
-        orphan_only_group_count=(
-            origin_counts.get("late_compendium_orphan", 0)
-            + origin_counts.get("unchained_monograph", 0)
+    if not evaluate_primary_chains:
+        strength = {
+            "tier": "not_evaluated",
+            "explanation": (
+                "Primary chain evaluation was disabled (`evaluate_primary_chains=False`); "
+                f"matched {len(sorted_groups)} hadith group(s) ({origin_counts.get('early_primary', 0)} early primary)."
+            ),
+        }
+    else:
+        strength = _classify_topic_strength(
+            early_primary_group_count=origin_counts.get("early_primary", 0),
+            disjoint_non_broken_paths=non_broken_vdp,
+            unbroken_chain_count=unbroken_cnt,
+            most_probable_unbroken_count=mp_unbroken_cnt,
+            orphan_only_group_count=(
+                origin_counts.get("late_compendium_orphan", 0)
+                + origin_counts.get("unchained_monograph", 0)
+            ),
+        )
+
+    queried_sbids = sorted({str(s).strip() for s in (source_book_ids or []) if str(s).strip()})
+    queried_scope = {
+        "is_restricted_book_filter": bool(queried_sbids) or not include_collections,
+        "queried_source_book_ids": queried_sbids if queried_sbids else "all_eligible_split_books",
+        "include_collections": include_collections,
+        "include_supplemental_layers": include_supplemental_layers,
+        "queried_books_count": (
+            len(queried_sbids)
+            if queried_sbids
+            else (
+                coverage_denom["total_split_hadith_books"]
+                if include_collections
+                else (
+                    coverage_denom["four_books"]["books"]
+                    + coverage_denom["stage2_early_primary"]["books"]
+                )
+            )
         ),
-    )
+    }
 
     return {
         "status": "ok",
         "coverage_ledger": {
             **coverage_denom,
+            "queried_scope": queried_scope,
             "retrieval": retrieval_stats,
             "deduplication": {
                 "raw_matched_reports": len(items),
@@ -1601,6 +1706,7 @@ DEFAULT_SCATTERED_RECALL_CASES: tuple[ScatteredRecallBenchmarkCase, ...] = (
             "اقرا كما يقرا الناس",
             "وافق كتاب الله",
             "خالف كتاب الله",
+            "اخطات به الكتاب",
             "تحريف",
         ),
         standard_chapter_cues=("فضل القران", "القران"),

@@ -46,6 +46,8 @@ from eshia_research.corpus import (
     CANONICAL_FOUR_BOOK_SOURCE_IDS,
     STAGE2_CHAINED_SOURCE_BOOK_IDS,
 )
+from eshia_research.discourse_layers import segment_hadith_discourse
+from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import (
     FTS_HADITHS_TABLE,
     FTS_PAGES_TABLE,
@@ -56,6 +58,8 @@ from eshia_research.fts import (
     search_pages_fts_by_book,
     search_staged_reports_fts,
 )
+from eshia_research.isnad.tokenizer import tokenize_isnad
+from eshia_research.isnad.topology import DISCONNECTED, assess_chain_topology
 from eshia_research.mcp.audit import (
     _cached_same_person_clusters,
     _sqlite_db_cache_key,
@@ -71,6 +75,7 @@ from eshia_research.models import (
     ChainNode,
     CollectiveRoster,
     Hadith,
+    HadithSplitReview,
     MashyakhaExpansion,
     MentionResolution,
     Page,
@@ -629,6 +634,7 @@ class SweepChain:
     inherited_upper_nodes: list[SweepNode] = field(default_factory=list)
     via_extant_compilers: list[dict[str, Any]] = field(default_factory=list)
     compiler_dep_vertices: list[str] = field(default_factory=list)
+    chain_index: int = 0
 
 
 @dataclass
@@ -2092,6 +2098,35 @@ def _classify_chains(
                 f"{ch.chain_inheritance_rule or 'upper_chain_inherited'}:{ch.inherits_upper_chain_from_uid}"
             )
 
+        # Shared ChainTopologyAssessment invariant: no chain disconnected by an
+        # anonymous link (`عمن حدثه`, `عمن ذكره`, `بعض أصحابنا`, `رجل`, `خاله`) or
+        # raising marker (`رفعه`, `مرسلا`) can ever classify as unbroken.
+        topo_eval = assess_chain_topology(
+            [
+                {
+                    "flags": ch.gap_markers,
+                    "nodes": [
+                        {"raw_token": nd.surface_form, "node_type": nd.node_type}
+                        for nd in eval_nodes
+                    ],
+                }
+            ]
+        )
+        if topo_eval.overall_state == DISCONNECTED:
+            for br in topo_eval.branch_assessments:
+                for g in br.gaps:
+                    gap_reasons.append(f"topology:{g.reason}:{g.surface_form}")
+        if ch.isnad_raw:
+            topo_raw = assess_chain_topology(tokenize_isnad(ch.isnad_raw))
+            if topo_raw.is_formally_connected is False:
+                for br in topo_raw.branch_assessments:
+                    for g in br.gaps:
+                        if g.reason == "flag:mursal_opening" and mode == "most_probable" and ch.inherited_upper_nodes:
+                            continue
+                        tag_r = f"raw_topology:{g.reason}:{g.surface_form}"
+                        if tag_r not in gap_reasons:
+                            gap_reasons.append(tag_r)
+
         non_masum_count = 0
         for nd in eval_nodes:
             if nd.is_masum:
@@ -2228,6 +2263,7 @@ def run_forensic_sweep(
     tiers: list[str] | None = None,
     include_quarantined: bool = False,
     include_supplemental_layers: bool = False,
+    explicit_report_uids: list[str] | None = None,
     resolver_version: str = PERSON_RESOLVER_VERSION,
 ) -> dict[str, Any]:
     """Run a 100% deterministic full-corpus forensic sweep across Four Books + Stage 2."""
@@ -2244,7 +2280,7 @@ def run_forensic_sweep(
                 query_list.append(q)
 
     query_list = [q.strip() for q in query_list if q and q.strip()]
-    if not query_list:
+    if not query_list and explicit_report_uids is None:
         return {"status": "error", "error": "Provide at least one query or topic_preset."}
 
     manifest_index = _get_manifest_index()
@@ -2289,78 +2325,114 @@ def run_forensic_sweep(
     has_staged_fts = fts_table_exists(db, FTS_STAGED_REPORTS_TABLE)
     has_pages_fts = fts_table_exists(db, FTS_PAGES_TABLE)
 
-    for q in query_list:
-        norm_q = normalise_arabic_persian(q)
-        if not norm_q:
-            continue
-
-        # Four Books (and optional Bihar if include_quarantined)
-        if four_book_filter:
-            if has_hadiths_fts:
-                hids = search_hadiths_fts(
-                    db, q, source_book_ids=four_book_filter, limit=100000
-                )
+    if explicit_report_uids is not None:
+        wanted_fb_uids: list[str] = []
+        wanted_sr_ids: list[int] = []
+        for raw_u in explicit_report_uids:
+            u_clean = str(raw_u or "").strip()
+            if not u_clean:
+                continue
+            m_sr = re.match(r"^(?:staged|collection):(?:.+:)?(\d+)$", u_clean)
+            if m_sr:
+                wanted_sr_ids.append(int(m_sr.group(1)))
             else:
-                q_variants = expand_conjunction_variants(norm_q)
-                like_clauses = [
-                    clause
-                    for qv in q_variants
-                    for clause in (
-                        Hadith.matn_normalised.ilike(f"%{qv}%"),
-                        Hadith.full_text_normalised.ilike(f"%{qv}%"),
+                wanted_fb_uids.append(u_clean)
+        if wanted_fb_uids and four_book_filter:
+            for i in range(0, len(wanted_fb_uids), 500):
+                for hid in db.scalars(
+                    select(Hadith.id)
+                    .join(Book, Book.id == Hadith.book_id)
+                    .where(
+                        Hadith.public_id.in_(wanted_fb_uids[i : i + 500]),
+                        Book.source_book_id.in_(four_book_filter),
+                        Hadith.review_status != _REJECTED_HADITH_STATUS,
                     )
-                ]
-                hids = list(
-                    db.scalars(
-                        select(Hadith.id)
-                        .join(Book, Book.id == Hadith.book_id)
-                        .where(
-                            Book.source_book_id.in_(four_book_filter),
-                            Hadith.review_status != _REJECTED_HADITH_STATUS,
-                            or_(*like_clauses),
+                ):
+                    hadith_hits_queries[int(hid)].append("explicit_topic_witness")
+        if wanted_sr_ids and stage2_filter:
+            for i in range(0, len(wanted_sr_ids), 500):
+                for sid in db.scalars(
+                    select(StagedReport.id).where(
+                        StagedReport.id.in_(wanted_sr_ids[i : i + 500]),
+                        StagedReport.source_book_id.in_(stage2_filter),
+                    )
+                ):
+                    staged_hits_queries[int(sid)].append("explicit_topic_witness")
+    else:
+        for q in query_list:
+            norm_q = normalise_arabic_persian(q)
+            if not norm_q:
+                continue
+
+            # Four Books (and optional Bihar if include_quarantined)
+            if four_book_filter:
+                if has_hadiths_fts:
+                    hids = search_hadiths_fts(
+                        db, q, source_book_ids=four_book_filter, limit=100000
+                    )
+                else:
+                    q_variants = expand_conjunction_variants(norm_q)
+                    like_clauses = [
+                        clause
+                        for qv in q_variants
+                        for clause in (
+                            Hadith.matn_normalised.ilike(f"%{qv}%"),
+                            Hadith.full_text_normalised.ilike(f"%{qv}%"),
+                        )
+                    ]
+                    hids = list(
+                        db.scalars(
+                            select(Hadith.id)
+                            .join(Book, Book.id == Hadith.book_id)
+                            .where(
+                                Book.source_book_id.in_(four_book_filter),
+                                Hadith.review_status != _REJECTED_HADITH_STATUS,
+                                or_(*like_clauses),
+                            )
                         )
                     )
-                )
-            for hid in hids:
-                hadith_hits_queries[hid].append(q)
+                for hid in hids:
+                    hadith_hits_queries[hid].append(q)
 
-        # Stage 2 isolated reports
-        if stage2_filter:
-            if has_staged_fts:
-                sids = search_staged_reports_fts(
-                    db, q, source_book_ids=stage2_filter, limit=100000
-                )
-            else:
-                q_variants = expand_conjunction_variants(norm_q)
-                sids = list(
-                    db.scalars(
-                        select(StagedReport.id).where(
-                            StagedReport.source_book_id.in_(stage2_filter),
-                            or_(*(StagedReport.matn_norm.ilike(f"%{qv}%") for qv in q_variants)),
+            # Stage 2 isolated reports
+            if stage2_filter:
+                if has_staged_fts:
+                    sids = search_staged_reports_fts(
+                        db, q, source_book_ids=stage2_filter, limit=100000
+                    )
+                else:
+                    q_variants = expand_conjunction_variants(norm_q)
+                    sids = list(
+                        db.scalars(
+                            select(StagedReport.id).where(
+                                StagedReport.source_book_id.in_(stage2_filter),
+                                or_(*(StagedReport.matn_norm.ilike(f"%{qv}%") for qv in q_variants)),
+                            )
                         )
                     )
-                )
-            for sid in sids:
-                staged_hits_queries[sid].append(q)
+                for sid in sids:
+                    staged_hits_queries[sid].append(q)
 
-        # Separate non-independent quarantined parallel census (Bihar 71860 & 'Ayyashi 12013)
-        if not include_quarantined:
-            if has_hadiths_fts:
-                quarantined_bihar_ids.update(
-                    search_hadiths_fts(
-                        db,
-                        q,
-                        source_book_ids=[BIHAR_DAR_IHYA_SOURCE_BOOK_ID],
-                        limit=100000,
+            # Separate non-independent quarantined parallel census (Bihar 71860 & 'Ayyashi 12013)
+            if not include_quarantined:
+                if has_hadiths_fts:
+                    quarantined_bihar_ids.update(
+                        search_hadiths_fts(
+                            db,
+                            q,
+                            source_book_ids=[BIHAR_DAR_IHYA_SOURCE_BOOK_ID],
+                            limit=100000,
+                        )
                     )
-                )
-            if has_pages_fts:
-                quarantined_ayyashi_page_ids.update(
-                    search_pages_fts(db, q, source_book_ids=["12013"], limit=100000)
-                )
+                if has_pages_fts:
+                    quarantined_ayyashi_page_ids.update(
+                        search_pages_fts(db, q, source_book_ids=["12013"], limit=100000)
+                    )
 
     # --- 1B. Hybrid Chapter/Bab Retrieval (100% recall inside target chapters) ---
-    chapter_selectors = SWEEP_CHAPTER_SELECTORS.get(topic_preset or "", [])
+    chapter_selectors = (
+        SWEEP_CHAPTER_SELECTORS.get(topic_preset or "", []) if explicit_report_uids is None else []
+    )
     for sel in chapter_selectors:
         sb = str(sel.get("source_book_id") or "")
         if sb not in four_book_filter:
@@ -2394,7 +2466,7 @@ def run_forensic_sweep(
     # Automatically pull immediate successor hadiths whose isnad or short matn references
     # the preceding matched report (e.g. alkafi-1384 immediately following alkafi-1383).
     inherited_matn_parent_by_hid: dict[int, int] = {}
-    if hadith_hits_queries:
+    if hadith_hits_queries and explicit_report_uids is None:
         seed_hids = sorted(hadith_hits_queries.keys())
         parent_meta: dict[int, tuple[int, int | None, str | None, str, str]] = {}
         cand_succ_ids: set[int] = set()
@@ -2458,13 +2530,18 @@ def run_forensic_sweep(
     non_primary_excluded: Counter[str] = Counter()
     referenced_person_roots: set[int] = set()
 
-    # Load Four Books hadiths in chunks
+    # Load Four Books hadiths in chunks (respecting HadithSplitReview revisions & retirements)
     hadith_ids_list = sorted(hadith_hits_queries.keys())
     if hadith_ids_list:
-        loaded_hadiths: list[Hadith] = []
+        raw_loaded_hadiths: list[Hadith] = []
+        split_reviews_by_hid: dict[int, HadithSplitReview] = {}
         for i in range(0, len(hadith_ids_list), 500):
             batch = hadith_ids_list[i : i + 500]
-            loaded_hadiths.extend(
+            for sr_row in db.scalars(
+                select(HadithSplitReview).where(HadithSplitReview.hadith_id.in_(batch))
+            ):
+                split_reviews_by_hid[sr_row.hadith_id] = sr_row
+            raw_loaded_hadiths.extend(
                 db.scalars(
                     select(Hadith)
                     .options(joinedload(Hadith.book))
@@ -2474,6 +2551,9 @@ def run_forensic_sweep(
                     )
                 )
             )
+        loaded_hadiths: list[Hadith] = [
+            h for h in raw_loaded_hadiths if not is_retired_hadith(h, split_reviews_by_hid.get(h.id))
+        ]
         h_ids_ok = [h.id for h in loaded_hadiths]
         chains_by_h: dict[int, list[Chain]] = defaultdict(list)
         all_chain_ids: list[int] = []
@@ -2636,14 +2716,16 @@ def run_forensic_sweep(
             death_ah = COMPILER_DEATH_AH.get(sbid)
             parent_hid = inherited_matn_parent_by_hid.get(h.id)
             parent_h = loaded_by_hid.get(parent_hid) if parent_hid is not None else None
-            base_matn_norm = h.matn_normalised or normalise_arabic_persian(h.matn_raw or "")
-            eff_matn_norm = (
-                (parent_h.matn_normalised or normalise_arabic_persian(parent_h.matn_raw or ""))
-                + " "
-                + base_matn_norm
-                if parent_h is not None
-                else base_matn_norm
-            )
+            eff_isnad_h, eff_matn_h, _ = get_effective_hadith_text(h, split_reviews_by_hid.get(h.id))
+            disc_h = segment_hadith_discourse(sbid, eff_matn_h or h.full_text_raw or "")
+            clean_matn_h = disc_h["transmitted_matn_raw"]
+            base_matn_norm = normalise_arabic_persian(clean_matn_h)
+            if parent_h is not None:
+                _, p_eff_matn, _ = get_effective_hadith_text(parent_h, split_reviews_by_hid.get(parent_h.id))
+                p_clean = segment_hadith_discourse(sbid, p_eff_matn or parent_h.full_text_raw or "")["transmitted_matn_raw"]
+                eff_matn_norm = normalise_arabic_persian(p_clean) + " " + base_matn_norm
+            else:
+                eff_matn_norm = base_matn_norm
             rep = SweepReport(
                 report_uid=h.public_id,
                 origin="four_books",
@@ -2654,8 +2736,8 @@ def run_forensic_sweep(
                 page_start=h.page_start,
                 report_number=h.printed_number,
                 layer="primary_text",
-                isnad_raw=h.isnad_raw,
-                matn_raw=h.matn_raw or h.full_text_raw or "",
+                isnad_raw=eff_isnad_h,
+                matn_raw=clean_matn_h,
                 matn_norm=base_matn_norm,
                 source_url=h.source_url or "",
                 matched_queries=hadith_hits_queries[h.id],
@@ -2894,6 +2976,7 @@ def run_forensic_sweep(
                 rep.chains.append(
                     SweepChain(
                         chain_uid=f"{h.public_id}:c{c.chain_number}",
+                        chain_index=c.chain_number,
                         report_uid=h.public_id,
                         source_book_id=sbid,
                         compiler_death_ah=death_ah,
@@ -3099,6 +3182,7 @@ def run_forensic_sweep(
                 rep.chains.append(
                     SweepChain(
                         chain_uid=f"{ruid}:c{sc.chain_index}",
+                        chain_index=sc.chain_index,
                         report_uid=ruid,
                         source_book_id=sr.source_book_id,
                         compiler_death_ah=rep.compiler_death_ah,
@@ -3118,7 +3202,7 @@ def run_forensic_sweep(
     # Apply optional surgical precision filter for targeted sub-claim presets
     # (evaluating inherited parent matn when `inherits_matn_from_uid` is set!)
     precision_filtered_out = 0
-    if topic_preset in SWEEP_PRESET_FILTERS:
+    if explicit_report_uids is None and topic_preset in SWEEP_PRESET_FILTERS:
         kept_reports: list[SweepReport] = []
         for rep in reports:
             filter_target = rep.effective_matn_norm or rep.matn_norm or ""
@@ -3399,6 +3483,32 @@ def run_forensic_sweep(
         "top_rijal_killers": [
             {"narrator_and_verdict": k, "chains_broken": v}
             for k, v in killer_counts.most_common(25)
+        ],
+        # Serialize the actual classifications, including chains outside the
+        # capped samples below. Keep the printed branch index for each source.
+        "report_chain_evaluations": [
+            {
+                "report_uid": rep.report_uid,
+                "chains": [
+                    {
+                        "chain_index": ch.chain_index,
+                        "chain_uid": ch.chain_uid,
+                        "classification": ch.classification,
+                        "most_probable_classification": ch.most_probable_classification,
+                        "classification_reasons": ch.classification_reasons,
+                        "most_probable_reasons": ch.most_probable_reasons,
+                        "conditional_reasons": (
+                            ch.classification_reasons if ch.classification == "conditional_only" else []
+                        ),
+                        "breaking_narrators": (
+                            ch.classification_reasons if ch.classification == "broken_by_rijal" else []
+                        ),
+                        "gap_markers": ch.gap_markers,
+                    }
+                    for ch in rep.chains
+                ],
+            }
+            for rep in reports
         ],
         "chain_classification": {
             "unbroken_individually_attested": chain_buckets["unbroken_individually_attested"],

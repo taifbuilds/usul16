@@ -935,24 +935,76 @@ def infer_fixed_masum_tabaqa(surface_raw_or_norm: str | None) -> tuple[int | Non
     return None
 
 
+_COMP_LAYERS_SUMMARY_RE = re.compile(r"Companion of Imam layer\(s\) \{([0-9,\s]+)\}")
+_EARLY_DEATH_SUMMARY_RE = re.compile(r"Early death year ([0-9]{1,3}) AH")
+
+
+def pure_biographical_anchor_bounds(
+    gen_lo: int, gen_hi: int, method: str | None, evidence_summary: str | None
+) -> tuple[int, int]:
+    """Return unpadded, edge-undistorted biographical tabaqat bounds for anchor-backed persons."""
+    if (method or "") == "imam_fixed":
+        return int(gen_lo), int(gen_hi)
+    ev_sum = str(evidence_summary or "")
+    m_layers = _COMP_LAYERS_SUMMARY_RE.search(ev_sum)
+    if m_layers:
+        parsed_layers = [
+            int(tok.strip())
+            for tok in m_layers.group(1).split(",")
+            if tok.strip().isdigit()
+        ]
+        if parsed_layers:
+            return min(parsed_layers) + 1, max(parsed_layers) + 1
+    m_yr = _EARLY_DEATH_SUMMARY_RE.search(ev_sum)
+    if m_yr:
+        yr = int(m_yr.group(1))
+        return (1, 1) if yr <= 65 else (2, 3)
+    return int(gen_lo), int(gen_hi)
+
+
 def detect_chain_chronological_anomalies(
     chain_payloads: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Detect Boroujerdi tabaqat chasms (>=3 generations) and inversions (>=2 generations) across adjacent chain links."""
+    """Detect Boroujerdi tabaqat chasms (>=3 generations) and inversions (>=2 generations) across adjacent anchor-backed chain links."""
+    from eshia_research.isnad.tokenizer import split_gap_marker
+
     anomalies: list[dict[str, Any]] = []
     for ch in chain_payloads:
         nodes = ch.get("nodes") or []
         cnum = ch.get("chain_number", 1)
 
-        def _extract_gen_info(nd: dict[str, Any], is_terminal: bool) -> tuple[int | None, str | None, int, int, str] | None:
+        def _node_is_gap_or_marker(nd: dict[str, Any]) -> bool:
+            ntype = nd.get("node_type")
+            if ntype == "unknown_person":
+                return True
+            tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
+            if not tnorm:
+                return False
+            _, marker = split_gap_marker(tnorm)
+            if marker is not None or _ANON_DOSSIER_NODE_RE.match(tnorm) or _EMBEDDED_ANON_IN_TOKEN_RE.search(tnorm):
+                return True
+            return False
+
+        def _extract_gen_info(
+            nd: dict[str, Any], is_terminal: bool
+        ) -> tuple[int | None, int | None, str | None, int, int, str] | None:
+            if _node_is_gap_or_marker(nd):
+                return None
             eff_p = (nd.get("effective_resolution") or {}).get("person") or {}
             gen = eff_p.get("generation") or {}
             if gen.get("gen_lo") is not None and gen.get("gen_hi") is not None:
-                return (
-                    eff_p.get("person_id"),
-                    eff_p.get("canonical_name_ar") or nd.get("raw_token"),
+                a_lo, a_hi = pure_biographical_anchor_bounds(
                     int(gen["gen_lo"]),
                     int(gen["gen_hi"]),
+                    str(gen.get("method") or ""),
+                    str(gen.get("evidence_summary") or ""),
+                )
+                return (
+                    eff_p.get("person_id"),
+                    eff_p.get("cluster_root_person_id") or eff_p.get("person_id"),
+                    eff_p.get("canonical_name_ar") or nd.get("raw_token"),
+                    a_lo,
+                    a_hi,
                     str(gen.get("method") or ""),
                 )
             # Check rank-1 Ma'sum resolution or terminal Ma'sum surface (e.g. `رأيت أمير المؤمنين ع`)
@@ -962,6 +1014,7 @@ def detect_chain_chronological_anomalies(
                 if rp.get("kind") == "masum" and rgen.get("gen_lo") is not None and rgen.get("gen_hi") is not None:
                     return (
                         rp.get("person_id"),
+                        rp.get("cluster_root_person_id") or rp.get("person_id"),
                         rp.get("canonical_name_ar") or nd.get("raw_token"),
                         int(rgen["gen_lo"]),
                         int(rgen["gen_hi"]),
@@ -971,7 +1024,7 @@ def detect_chain_chronological_anomalies(
                 m_inf = infer_fixed_masum_tabaqa(nd.get("raw_token"))
                 if m_inf is not None:
                     mpid, mcname, mtab = m_inf
-                    return (mpid, mcname, mtab, mtab, "imam_fixed")
+                    return (mpid, mpid, mcname, mtab, mtab, "imam_fixed")
             return None
 
         extracted = [
@@ -983,9 +1036,11 @@ def detect_chain_chronological_anomalies(
             t_info = extracted[idx + 1]
             if s_info is None or t_info is None:
                 continue
-            s_pid, s_name, s_lo, s_hi, s_method = s_info
-            t_pid, t_name, t_lo, t_hi, t_method = t_info
-            if s_method == "conflict" or t_method == "conflict":
+            s_pid, s_root, s_name, s_lo, s_hi, s_method = s_info
+            t_pid, t_root, t_name, t_lo, t_hi, t_method = t_info
+            # Require anchor-derived tabaqat evidence on both sides so circular
+            # unanchored propagation noise never emits a hard chronological chasm.
+            if s_method not in _ANCHOR_GEN_METHODS or t_method not in _ANCHOR_GEN_METHODS:
                 continue
             if s_method == "imam_fixed" and t_method == "imam_fixed":
                 continue
@@ -1000,13 +1055,17 @@ def detect_chain_chronological_anomalies(
                         "student_position": nodes[idx].get("position", idx),
                         "student_surface": nodes[idx].get("raw_token"),
                         "student_person_id": s_pid,
+                        "student_cluster_root_person_id": s_root,
                         "student_name_ar": s_name,
                         "student_tabaqa_interval": [s_lo, s_hi],
+                        "student_tabaqa_method": s_method,
                         "teacher_position": nodes[idx + 1].get("position", idx + 1),
                         "teacher_surface": nodes[idx + 1].get("raw_token"),
                         "teacher_person_id": t_pid,
+                        "teacher_cluster_root_person_id": t_root,
                         "teacher_name_ar": t_name,
                         "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "teacher_tabaqa_method": t_method,
                         "generation_gap": s_lo - t_hi,
                     }
                 )
@@ -1018,13 +1077,17 @@ def detect_chain_chronological_anomalies(
                         "student_position": nodes[idx].get("position", idx),
                         "student_surface": nodes[idx].get("raw_token"),
                         "student_person_id": s_pid,
+                        "student_cluster_root_person_id": s_root,
                         "student_name_ar": s_name,
                         "student_tabaqa_interval": [s_lo, s_hi],
+                        "student_tabaqa_method": s_method,
                         "teacher_position": nodes[idx + 1].get("position", idx + 1),
                         "teacher_surface": nodes[idx + 1].get("raw_token"),
                         "teacher_person_id": t_pid,
+                        "teacher_cluster_root_person_id": t_root,
                         "teacher_name_ar": t_name,
                         "teacher_tabaqa_interval": [t_lo, t_hi],
+                        "teacher_tabaqa_method": t_method,
                         "inversion_generations": t_lo - s_hi,
                     }
                 )
@@ -1043,81 +1106,85 @@ def _canonical_commentary_url(c: HadithCommentary) -> str | None:
     return c.source_url
 
 
+def _reconcile_grading_locator(
+    g: HadithGrading,
+    matched_mirat: HadithCommentary | None,
+) -> dict[str, Any]:
+    """Cross-check imported Thaqalayn Mir'at al-'Uqul reference strings against aligned Mir'at volume/page."""
+    extra: dict[str, Any] = {}
+    if (
+        matched_mirat is not None
+        and matched_mirat.volume_start is not None
+        and matched_mirat.page_start is not None
+        and (g.grader_key == "majlisi" or "mir" in (g.reference_en or "").lower())
+    ):
+        v_ver = int(matched_mirat.volume_start)
+        p_ver = int(matched_mirat.page_start)
+        extra["verified_edition_locator"] = f"Mir'at al-'Uqul {v_ver}:{p_ver}"
+        extra["verified_source_url"] = _canonical_commentary_url(matched_mirat)
+        m_ref = re.search(r"\((\d+)\s*[/,:]\s*(\d+)\)|\b(\d+)\s*[/,:]\s*(\d+)\b", g.reference_en or "")
+        if m_ref:
+            rv = int(m_ref.group(1) or m_ref.group(3))
+            rp = int(m_ref.group(2) or m_ref.group(4))
+            if (rv, rp) != (v_ver, p_ver):
+                extra["locator_discrepancy_note"] = (
+                    f"Imported grading string cites {rv}/{rp}, whereas the aligned Mir'at al-'Uqul "
+                    f"commentary passage in this corpus stands at vol. {v_ver}, p. {p_ver}."
+                )
+    return extra
+
+
 def _build_hadith_methodology_comparison(
     chain_payloads: list[dict[str, Any]],
     gradings: list[HadithGrading],
+    *,
+    is_retired_fragment: bool = False,
+    matched_mirat: HadithCommentary | None = None,
 ) -> dict[str, Any]:
-    """Contrast structural chain connectivity, classical recorded grades, and general rijal premises."""
+    """Contrast structural chain connectivity (via shared `assess_chain_topology`), classical grades, and general rijal premises."""
+    from eshia_research.isnad.topology import assess_chain_topology
+
+    topology = assess_chain_topology(
+        chain_payloads, is_retired_fragment=is_retired_fragment
+    )
     anon_links: list[dict[str, Any]] = []
     mursil_ashab_ijma: str | None = None
+    has_ungoverned_gap = False
     ambiguous_nodes: list[str] = []
+
+    for br in topology.branch_assessments:
+        for gap in br.gaps:
+            anon_links.append(
+                {
+                    "branch_index": br.branch_index,
+                    "position": gap.position,
+                    "surface_form": gap.surface_form,
+                    "reason": gap.reason,
+                    "preceding_transmitter": gap.preceding_transmitter,
+                    "mursal_exception_narrator": gap.mursal_exception_narrator,
+                }
+            )
+            if gap.mursal_exception_narrator is not None:
+                mursil_ashab_ijma = gap.mursal_exception_narrator
+            else:
+                has_ungoverned_gap = True
 
     for ch in chain_payloads:
         nodes = ch.get("nodes") or []
         for idx, nd in enumerate(nodes):
-            tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
-            tp_norm = " ".join(normalise_arabic_persian(nd.get("transmission_phrase") or "").split())
-            ntype = nd.get("node_type")
-            eff_status = (nd.get("effective_resolution") or {}).get("status")
-
-            # Explicit raf' / irsal in `transmission_phrase` (even when attached to the Imam node!)
-            prev_raw = nodes[idx - 1].get("raw_token") if idx > 0 else None
-            prev_norm = " ".join(normalise_arabic_persian(prev_raw or "").split())
-            has_raf_phrase = bool(
-                _RAF_OR_IRSAL_PHRASE_RE.search(tp_norm)
-                or (
-                    tp_norm in (
-                        normalise_arabic_persian("حدثه"),
-                        normalise_arabic_persian("ذكره"),
-                        normalise_arabic_persian("اخبره"),
-                    )
-                    and prev_norm.endswith(normalise_arabic_persian("عمن"))
-                )
-            )
-            if has_raf_phrase:
-                if prev_norm in _ASHAB_AL_IJMA_MURSIL_NORMS:
-                    mursil_ashab_ijma = prev_raw
-                anon_links.append(
-                    {
-                        "position": nd.get("position"),
-                        "surface_form": f"{nd.get('transmission_phrase')} ({nd.get('raw_token')})",
-                        "preceding_transmitter": prev_raw,
-                    }
-                )
-                if ntype == "imam":
-                    continue
-
-            if ntype == "imam":
+            if nd.get("node_type") == "imam":
                 continue
+            tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
             if idx <= 1 and tnorm in (
                 normalise_arabic_persian("عدة من أصحابنا"),
                 normalise_arabic_persian("عنه"),
                 normalise_arabic_persian("وعنه"),
             ):
                 continue
-            if (
-                _ANON_DOSSIER_NODE_RE.match(tnorm)
-                or _EMBEDDED_ANON_IN_TOKEN_RE.search(tnorm)
-                or ntype == "unknown_person"
-                or eff_status == "text_or_chain_issue"
-            ):
-                if prev_norm in _ASHAB_AL_IJMA_MURSIL_NORMS:
-                    mursil_ashab_ijma = prev_raw
-                anon_links.append(
-                    {
-                        "position": nd.get("position"),
-                        "surface_form": nd.get("raw_token"),
-                        "preceding_transmitter": prev_raw,
-                    }
-                )
-            elif eff_status in (
-                "ambiguous",
-                "kept_ambiguous",
-                "unresolved",
-            ):
+            eff_status = (nd.get("effective_resolution") or {}).get("status")
+            if eff_status in ("ambiguous", "kept_ambiguous", "unresolved"):
                 ambiguous_nodes.append(nd.get("raw_token") or "")
 
-    formally_connected = len(anon_links) == 0
     recorded_judgments = [
         {
             "scholar": g.author_name_en,
@@ -1125,6 +1192,7 @@ def _build_hadith_methodology_comparison(
             "recorded_grade_ar": g.grade_ar,
             "recorded_grade_en": g.grade_en,
             "reference": g.reference_en,
+            **_reconcile_grading_locator(g, matched_mirat),
             "reasoning_disclosure": (
                 "Recorded per-report grading; the short grading notice does not "
                 "state verbatim which auxiliary premise (e.g. marāsīl exception or "
@@ -1134,15 +1202,22 @@ def _build_hadith_methodology_comparison(
         for g in gradings
     ]
 
+    if is_retired_fragment:
+        strict_result = "not_applicable_retired_fragment"
+    elif not chain_payloads or topology.is_formally_connected is None:
+        strict_result = "no_parsed_chain_to_evaluate"
+    elif topology.is_formally_connected is False:
+        strict_result = "unresolved_anonymous_intermediary"
+    elif ambiguous_nodes:
+        strict_result = "ambiguous_or_unidentified_link"
+    else:
+        strict_result = "formally_connected_named_links"
+
     frameworks: list[dict[str, Any]] = [
         {
             "framework": "strict_named_ittisal",
             "description": "Requires every link to be an identified, individually accredited transmitter.",
-            "result": (
-                "unresolved_anonymous_intermediary"
-                if anon_links
-                else ("ambiguous_or_unidentified_link" if ambiguous_nodes else "formally_connected_named_links")
-            ),
+            "result": strict_result,
             "blocking_links": [a["surface_form"] for a in anon_links] or ambiguous_nodes[:5],
         }
     ]
@@ -1151,12 +1226,16 @@ def _build_hadith_methodology_comparison(
             {
                 "framework": "classical_marasil_ibn_abi_umayr_premise",
                 "description": (
-                    f"Accepts disconnected reports below {mursil_ashab_ijma} under the "
+                    f"Accepts disconnected reports immediately below {mursil_ashab_ijma} under the "
                     "auxiliary premise that he transmitted only from trustworthy narrators "
                     "(cf. al-Tusi, al-'Udda; note al-Tusi himself rejects such a mursal in "
                     "Tahdhib 8:257 / Istibsar 4:27 when opposing musnad reports)."
                 ),
-                "result": "potentially_accepted_if_auxiliary_premise_adopted",
+                "result": (
+                    "insufficient_other_ungoverned_gap_present"
+                    if has_ungoverned_gap
+                    else "potentially_accepted_if_auxiliary_premise_adopted"
+                ),
                 "required_premise": f"{mursil_ashab_ijma} لا يروي ولا يرسل إلا عن ثقة",
             }
         )
@@ -1179,7 +1258,12 @@ def _build_hadith_methodology_comparison(
         )
 
     return {
-        "is_formally_connected": formally_connected,
+        "overall_state": topology.overall_state,
+        "is_formally_connected": topology.is_formally_connected,
+        "any_branch_connected": topology.any_connected,
+        "all_branches_connected": topology.all_connected,
+        "branch_state_counts": topology.state_counts,
+        "branch_endpoints": topology.branch_endpoints,
         "anonymous_intermediaries": anon_links,
         "recorded_classical_judgments": recorded_judgments,
         "methodological_frameworks": frameworks,
@@ -1216,20 +1300,24 @@ def get_hadith_dossier(
     split_review = db.scalar(
         select(HadithSplitReview).where(HadithSplitReview.hadith_id == hadith.id)
     )
-    use_approved = (
-        split_review is not None
-        and split_review.review_status == "approved"
-        and split_review.approved_matn_raw is not None
+    from eshia_research.effective_reports import (
+        get_effective_hadith_text,
+        is_retired_hadith,
+        resolve_retired_uid_redirect,
     )
-    effective_isnad = (
-        split_review.approved_isnad_raw if use_approved else hadith.isnad_raw
+
+    retired = is_retired_hadith(hadith, split_review)
+    tombstone = (
+        resolve_retired_uid_redirect(db, hadith, split_review)
+        if retired
+        else None
     )
-    raw_effective_matn = (
-        split_review.approved_matn_raw if use_approved else hadith.matn_raw
+    effective_isnad, raw_effective_matn, _ = get_effective_hadith_text(
+        hadith, split_review
     )
     sbid_h = hadith.book.source_book_id if hadith.book else ""
     disc_seg = segment_hadith_discourse(sbid_h, raw_effective_matn)
-    effective_matn = disc_seg["transmitted_matn_raw"]
+    effective_matn = "" if retired else disc_seg["transmitted_matn_raw"]
 
     # Check adjacent page paragraphs for following compiler discussion (e.g. al-Saduq after faqih-1031)
     adjacent_compiler_notes: list[dict[str, Any]] = []
@@ -1288,13 +1376,17 @@ def get_hadith_dossier(
                     }
                 )
 
-    # Chains & nodes
-    chains = list(
-        db.scalars(
-            select(Chain)
-            .options(selectinload(Chain.nodes))
-            .where(Chain.hadith_id == hadith.id)
-            .order_by(Chain.chain_number)
+    # Chains & nodes (retired non-hadith fragments carry zero chains / zero witness credit)
+    chains = (
+        []
+        if retired
+        else list(
+            db.scalars(
+                select(Chain)
+                .options(selectinload(Chain.nodes))
+                .where(Chain.hadith_id == hadith.id)
+                .order_by(Chain.chain_number)
+            )
         )
     )
     chain_ids = [c.id for c in chains]
@@ -1520,7 +1612,20 @@ def get_hadith_dossier(
         ).all()
     )
 
+    matched_mirat = next(
+        (
+            c
+            for c in commentaries
+            if c.source_key == "mirat-al-uqul" and c.match_status == "matched"
+        ),
+        None,
+    )
+
     return {
+        "status": "ok",
+        "is_retired_fragment": retired,
+        "redirect_uid": tombstone["redirect_uid"] if tombstone else None,
+        "tombstone": tombstone,
         "hadith": {
             "id": hadith.id,
             "public_id": hadith.public_id,
@@ -1543,15 +1648,16 @@ def get_hadith_dossier(
         },
         "text": {
             "full_text_raw": hadith.full_text_raw,
-            "isnad_raw": hadith.isnad_raw,
+            "isnad_raw": None if retired else hadith.isnad_raw,
             "matn_raw": effective_matn,
             "printed_matn_with_compiler_raw": (
-                raw_effective_matn if disc_seg["has_inline_compiler_commentary"] else None
+                raw_effective_matn if (not retired and disc_seg["has_inline_compiler_commentary"]) else None
             ),
-            "effective_isnad_raw": effective_isnad,
+            "effective_isnad_raw": None if retired else effective_isnad,
             "effective_matn_raw": effective_matn,
-            "compiler_commentary": disc_seg["compiler_commentary"],
-            "adjacent_page_compiler_commentary": adjacent_compiler_notes,
+            "compiler_commentary": [] if retired else disc_seg["compiler_commentary"],
+            "discourse_leaf_spans": [] if retired else disc_seg.get("leaf_spans", []),
+            "adjacent_page_compiler_commentary": [] if retired else adjacent_compiler_notes,
             "split_review": (
                 {
                     "review_status": split_review.review_status,
@@ -1566,11 +1672,14 @@ def get_hadith_dossier(
             ),
         },
         "chains": chain_payloads,
-        "chronological_anomalies": detect_chain_chronological_anomalies(chain_payloads),
+        "chronological_anomalies": [] if retired else detect_chain_chronological_anomalies(chain_payloads),
         "methodology_comparison": _build_hadith_methodology_comparison(
-            chain_payloads, gradings
+            chain_payloads,
+            [] if retired else gradings,
+            is_retired_fragment=retired,
+            matched_mirat=matched_mirat,
         ),
-        "gradings": [
+        "gradings": [] if retired else [
             {
                 "grader_key": g.grader_key,
                 "author_name_en": g.author_name_en,
@@ -1578,6 +1687,7 @@ def get_hadith_dossier(
                 "grade_en": g.grade_en,
                 "reference_en": g.reference_en,
                 "source": g.source,
+                **_reconcile_grading_locator(g, matched_mirat),
             }
             for g in gradings
         ],
@@ -1743,6 +1853,8 @@ def get_narrator_dossier(
     name: str | None = None,
     max_matches: int = 10,
     include_occurrences_limit: int = 15,
+    statement_offset: int = 0,
+    statement_limit: int = 60,
     max_entry_text_chars: int = 1500,
     max_primary_per_book: int = 2,
     verbose: bool = False,
@@ -2234,6 +2346,16 @@ def get_narrator_dossier(
         compact_ext_candidates = external_witnesses_candidate
         compact_side_by_side = statements_side_by_side
 
+    st_off = max(0, int(statement_offset))
+    st_lim = max(1, min(int(statement_limit), 200))
+    total_side_by_side = len(compact_side_by_side)
+    paged_side_by_side = compact_side_by_side[st_off : st_off + st_lim]
+    next_st_off = (
+        st_off + len(paged_side_by_side)
+        if (st_off + len(paged_side_by_side)) < total_side_by_side
+        else None
+    )
+
     return {
         "status": "ok",
         "person": _person_summary(
@@ -2298,7 +2420,14 @@ def get_narrator_dossier(
             for sf in surface_forms[: (len(surface_forms) if verbose else 15)]
         ],
         "primary_rijal_witnesses": primary_rijal_witnesses,
-        "statements_side_by_side": compact_side_by_side,
+        "statements_pagination": {
+            "total_statements": total_side_by_side,
+            "statement_offset": st_off,
+            "statement_limit": st_lim,
+            "returned_statements": len(paged_side_by_side),
+            "next_statement_offset": next_st_off,
+        },
+        "statements_side_by_side": paged_side_by_side,
         "mujam_entries": compact_mujam,
         "external_rijal_witnesses": {
             "resolved_total": len(external_witnesses_resolved),
@@ -2341,6 +2470,13 @@ def _find_hadiths_for_cluster(
     include_quarantined: bool = False,
 ) -> tuple[list[Hadith], str, int]:
     """Locate hadiths by explicit public_ids and/or Arabic/English text query."""
+    from eshia_research.effective_reports import is_retired_hadith
+
+    # Exclude review-only retirements before applying retrieval limits.
+    active_review = ~select(HadithSplitReview.id).where(
+        HadithSplitReview.hadith_id == Hadith.id,
+        HadithSplitReview.review_status == "rejected",
+    ).exists()
     found: list[Hadith] = []
     seen_ids: set[int] = set()
     mode_parts: list[str] = []
@@ -2370,6 +2506,7 @@ def _find_hadiths_for_cluster(
                     .where(
                         Hadith.public_id.in_(cleaned),
                         Hadith.review_status != _REJECTED_HADITH_STATUS,
+                        active_review,
                     )
                 )
             )
@@ -2381,7 +2518,7 @@ def _find_hadiths_for_cluster(
                 if h.book.source_book_id in excluded_quarantine:
                     quarantined_excluded_count += 1
                     continue
-                if h.id not in seen_ids:
+                if h.id not in seen_ids and not is_retired_hadith(h):
                     seen_ids.add(h.id)
                     found.append(h)
 
@@ -2410,6 +2547,7 @@ def _find_hadiths_for_cluster(
                                 .where(
                                     Hadith.id.in_(fts_ids),
                                     Hadith.review_status != _REJECTED_HADITH_STATUS,
+                                    active_review,
                                 )
                             )
                         )
@@ -2418,7 +2556,7 @@ def _find_hadiths_for_cluster(
                             if h.book.source_book_id in excluded_quarantine:
                                 quarantined_excluded_count += 1
                                 continue
-                            if h.id not in seen_ids:
+                            if h.id not in seen_ids and not is_retired_hadith(h):
                                 seen_ids.add(h.id)
                                 found.append(h)
                             if len(found) >= limit:
@@ -2440,6 +2578,7 @@ def _find_hadiths_for_cluster(
                         .options(base_opts)
                         .where(
                             Hadith.review_status != _REJECTED_HADITH_STATUS,
+                            active_review,
                             or_(*like_clauses),
                         )
                     )
@@ -2451,7 +2590,7 @@ def _find_hadiths_for_cluster(
                         stmt = stmt.where(~Hadith.id.in_(seen_ids))
                     stmt = stmt.order_by(Hadith.book_id, Hadith.sequence_in_book).limit(remaining)
                     for h in db.scalars(stmt):
-                        if h.id not in seen_ids:
+                        if h.id not in seen_ids and not is_retired_hadith(h):
                             seen_ids.add(h.id)
                             found.append(h)
         else:
@@ -2465,6 +2604,7 @@ def _find_hadiths_for_cluster(
                     *public_english_translation_candidate_filters(),
                     HadithTranslation.matn_translation.ilike(f"%{q}%"),
                     Hadith.review_status != _REJECTED_HADITH_STATUS,
+                    active_review,
                 )
             )
             if effective_source_ids:
@@ -2485,7 +2625,7 @@ def _find_hadiths_for_cluster(
             for tr, h in db.execute(stmt):
                 if not is_public_english_translation(tr, h):
                     continue
-                if h.id not in seen_ids:
+                if h.id not in seen_ids and not is_retired_hadith(h):
                     seen_ids.add(h.id)
                     found.append(h)
                 if len(found) >= limit:
@@ -2519,6 +2659,8 @@ def audit_claim_cluster(
             "status": "error",
             "error": "Provide `query`, `public_ids`, or both.",
         }
+
+    from eshia_research.isnad.topology import assess_chain_topology
 
     hadiths, retrieval_mode, quarantined_excluded_count = _find_hadiths_for_cluster(
         db,
@@ -2686,7 +2828,7 @@ def audit_claim_cluster(
             total_nodes += len(ordered_nodes)
 
             resolved_seq: list[tuple[int, int, bool]] = []  # (position, root_pid, is_masum)
-            chain_has_gap = False
+            chain_has_gap = not assess_chain_topology([chain]).is_formally_connected
             nodes_brief: list[dict[str, Any]] = []
 
             for node in ordered_nodes:
@@ -2891,8 +3033,8 @@ def audit_claim_cluster(
         )
     if chains_with_unresolved_gaps > 0:
         caveats.append(
-            f"{chains_with_unresolved_gaps} of {total_chains} chains contain unresolved/ambiguous links "
-            "(hidden common links may exist behind unresolved tokens)."
+            f"{chains_with_unresolved_gaps} of {total_chains} chains contain unresolved links "
+            "or lack established formal continuity."
         )
     if chains_with_mashyakha > 0:
         caveats.append(

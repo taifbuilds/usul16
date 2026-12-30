@@ -565,13 +565,35 @@ def same_person_clusters(
         if include_tentative
         else ("same_person_as",)
     )
+    tentative_pairs: set[frozenset[int]] = set()
+    if not include_tentative:
+        tentative_stmt = select(
+            PersonRelation.person_id, PersonRelation.related_person_id
+        ).where(
+            and_(
+                PersonRelation.relation_kind == "tentative_same_person_as",
+                PersonRelation.related_person_id.isnot(None),
+            )
+        )
+        tentative_pairs = {
+            frozenset((int(a), int(b)))
+            for a, b in db.execute(tentative_stmt)
+            if a is not None and b is not None and int(a) != int(b)
+        }
+
     stmt = select(PersonRelation.person_id, PersonRelation.related_person_id).where(
         and_(
             PersonRelation.relation_kind.in_(kinds),
             PersonRelation.related_person_id.isnot(None),
         )
     )
-    edges = [(a, b) for a, b in db.execute(stmt) if a is not None and b is not None]
+    edges = [
+        (a, b)
+        for a, b in db.execute(stmt)
+        if a is not None
+        and b is not None
+        and frozenset((int(a), int(b))) not in tentative_pairs
+    ]
 
     parent: dict[int, int] = {}
 

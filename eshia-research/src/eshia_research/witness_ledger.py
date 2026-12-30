@@ -27,23 +27,28 @@ from eshia_research.compiler_dependency import (
 )
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
 from eshia_research.discourse_layers import segment_hadith_discourse
+from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import search_hadiths_fts, search_staged_reports_fts
 from eshia_research.forensic_sweep import (
     _load_compiler_priors,
     _load_teacher_student_priors,
     _programmatic_rijal_join,
 )
+from eshia_research.isnad.tokenizer import split_gap_marker
 from eshia_research.mcp.audit import (
     _RAF_OR_IRSAL_PHRASE_RE,
     _cached_same_person_clusters,
     _manifest_for_book,
     infer_fixed_masum_tabaqa,
+    pure_biographical_anchor_bounds,
+    quarantined_source_book_ids,
 )
 from eshia_research.models import (
     Book,
     Chain,
     Hadith,
     HadithGrading,
+    HadithSplitReview,
     MashyakhaExpansion,
     MentionResolution,
     Person,
@@ -62,6 +67,7 @@ from eshia_research.rijal.effective_resolution import (
     load_admin_decisions,
 )
 from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
+from eshia_research.rijal.tabaqat import RELIABLE_GEN_METHODS
 from eshia_research.stage2_extract import COMPILER_DEATH_AH, strip_cross_ref_suffix
 
 _STAGED_UID_RE = re.compile(r"^staged:(?:.+:)?(\d+)$")
@@ -256,6 +262,15 @@ def compute_witness_ledger(
             "independent_witness_count": 0,
             "derivative_or_duplicate_witness_count": 0,
             "independent_book_count": 0,
+            "independence_metrics": {
+                "surviving_document_records": 0,
+                "quarantined_secondary_witness_count": 0,
+                "transmission_family_count": 0,
+                "independent_family_count": 0,
+                "independent_witness_records": 0,
+                "independent_compiler_authorities": 0,
+                "vertex_disjoint_transmission_routes": 0,
+            },
             "four_books_count": 0,
             "stage2_count": 0,
             "per_book_counts": {},
@@ -313,6 +328,8 @@ def compute_witness_ledger(
 
     # 1. Fetch Four Books hadiths (plus preceding 1-5 hadiths for `عنه` / `وبهذا الإسناد` back-references)
     fb_by_uid: dict[str, Hadith] = {}
+    split_reviews_by_hid: dict[int, HadithSplitReview] = {}
+    retired_fragment_uids: list[str] = []
     prev_fb_by_key: dict[tuple[int, int], Hadith] = {}
     chains_by_hid: dict[int, list[Chain]] = defaultdict(list)
     gradings_by_hid: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -323,11 +340,23 @@ def compute_witness_ledger(
     referenced_pids: set[int] = set()
 
     if fb_requested:
-        for h in db.scalars(
-            select(Hadith)
-            .options(joinedload(Hadith.book))
-            .where(Hadith.public_id.in_(fb_requested))
-        ):
+        raw_fb_rows = list(
+            db.scalars(
+                select(Hadith)
+                .options(joinedload(Hadith.book))
+                .where(Hadith.public_id.in_(fb_requested))
+            )
+        )
+        raw_hids = [h.id for h in raw_fb_rows]
+        if raw_hids:
+            for sr_row in db.scalars(
+                select(HadithSplitReview).where(HadithSplitReview.hadith_id.in_(raw_hids))
+            ):
+                split_reviews_by_hid[sr_row.hadith_id] = sr_row
+        for h in raw_fb_rows:
+            if is_retired_hadith(h, split_reviews_by_hid.get(h.id)):
+                retired_fragment_uids.append(h.public_id)
+                continue
             fb_by_uid[h.public_id] = h
             prev_fb_by_key[(h.book_id, h.sequence_in_book)] = h
 
@@ -515,13 +544,22 @@ def compute_witness_ledger(
             return []
         extracted: list[tuple[int | None, str | None, int, int, str] | None] = []
         for idx_n, nd in enumerate(p_nodes):
+            if nd.get("is_gap") or split_gap_marker(nd.get("surface_norm") or "")[1] is not None:
+                extracted.append(None)
+                continue
             pid_c = nd.get("cluster_root_id") or nd.get("rank1_masum_pid")
             pg_obj = gens_by_pid.get(pid_c) if pid_c is not None else None
             if pg_obj is not None and pg_obj.gen_lo is not None and pg_obj.gen_hi is not None:
                 p_lbl = nd.get("canonical_name_ar") or (
                     persons_by_id[pid_c].canonical_name_ar if pid_c in persons_by_id else nd.get("surface_form")
                 )
-                extracted.append((pid_c, p_lbl, int(pg_obj.gen_lo), int(pg_obj.gen_hi), str(pg_obj.method or "")))
+                a_lo, a_hi = pure_biographical_anchor_bounds(
+                    int(pg_obj.gen_lo),
+                    int(pg_obj.gen_hi),
+                    pg_obj.method,
+                    pg_obj.evidence_summary,
+                )
+                extracted.append((pid_c, p_lbl, a_lo, a_hi, str(pg_obj.method or "")))
                 continue
             if idx_n == len(p_nodes) - 1 or nd.get("is_masum"):
                 m_inf = infer_fixed_masum_tabaqa(nd.get("surface_form"))
@@ -539,7 +577,7 @@ def compute_witness_ledger(
                 continue
             s_pid, s_name, s_lo, s_hi, s_m = s_inf
             t_pid, t_name, t_lo, t_hi, t_m = t_inf
-            if s_m == "conflict" or t_m == "conflict":
+            if s_m not in RELIABLE_GEN_METHODS or t_m not in RELIABLE_GEN_METHODS:
                 continue
             if s_m == "imam_fixed" and t_m == "imam_fixed":
                 continue
@@ -553,11 +591,13 @@ def compute_witness_ledger(
                         "student_position": p_nodes[idx_n].get("position", idx_n),
                         "student_surface": p_nodes[idx_n].get("surface_form"),
                         "student_person_id": s_pid,
+                        "student_cluster_root_person_id": s_pid,
                         "student_name_ar": s_name,
                         "student_tabaqa_interval": [s_lo, s_hi],
                         "teacher_position": p_nodes[idx_n + 1].get("position", idx_n + 1),
                         "teacher_surface": p_nodes[idx_n + 1].get("surface_form"),
                         "teacher_person_id": t_pid,
+                        "teacher_cluster_root_person_id": t_pid,
                         "teacher_name_ar": t_name,
                         "teacher_tabaqa_interval": [t_lo, t_hi],
                         "generation_gap": s_lo - t_hi,
@@ -570,11 +610,13 @@ def compute_witness_ledger(
                         "student_position": p_nodes[idx_n].get("position", idx_n),
                         "student_surface": p_nodes[idx_n].get("surface_form"),
                         "student_person_id": s_pid,
+                        "student_cluster_root_person_id": s_pid,
                         "student_name_ar": s_name,
                         "student_tabaqa_interval": [s_lo, s_hi],
                         "teacher_position": p_nodes[idx_n + 1].get("position", idx_n + 1),
                         "teacher_surface": p_nodes[idx_n + 1].get("surface_form"),
                         "teacher_person_id": t_pid,
+                        "teacher_cluster_root_person_id": t_pid,
                         "teacher_name_ar": t_name,
                         "teacher_tabaqa_interval": [t_lo, t_hi],
                         "inversion_generations": t_lo - s_hi,
@@ -662,14 +704,58 @@ def compute_witness_ledger(
         return result
 
     def _enrich_kinship_and_unnamed_nodes(nodes: list[dict[str, Any]], applied: list[str]) -> None:
-        """Classify anonymous/unnamed-kin nodes and resolve explicit appositive or pronominal kinship."""
+        """Classify anonymous/unnamed-kin nodes, split legacy glued gap markers, and resolve kinship."""
+        idx_scan = 0
+        while idx_scan < len(nodes):
+            nd = nodes[idx_scan]
+            if not nd["is_masum"]:
+                sn_scan = " ".join((nd["surface_norm"] or "").split())
+                clean_part, gap_part = split_gap_marker(sn_scan)
+                if gap_part and clean_part:
+                    nd["surface_form"] = clean_part
+                    nd["surface_norm"] = clean_part
+                    om_clean = _lookup_ortho_canonical(clean_part)
+                    if nd["cluster_root_id"] is None and om_clean is not None:
+                        r_cl, p_cl = om_clean
+                        persons_by_id.setdefault(r_cl, p_cl)
+                        nd["cluster_root_id"] = r_cl
+                        nd["canonical_name_ar"] = p_cl.canonical_name_ar
+                        nd["resolution_status"] = "resolved"
+                    nodes.insert(
+                        idx_scan + 1,
+                        {
+                            "position": nd["position"],
+                            "surface_form": gap_part,
+                            "surface_norm": gap_part,
+                            "transmission_phrase": None,
+                            "cluster_root_id": None,
+                            "canonical_name_ar": None,
+                            "resolution_status": "anonymous_intermediary",
+                            "is_masum": False,
+                            "is_gap": True,
+                            "unnamed_kind": "anonymous_intermediary",
+                            "prior_rule": None,
+                        },
+                    )
+                    idx_scan += 2
+                    continue
+                elif gap_part and not clean_part:
+                    nd["is_gap"] = True
+                    nd["unnamed_kind"] = "anonymous_intermediary"
+                    nd["cluster_root_id"] = None
+                    nd["canonical_name_ar"] = None
+                    nd["resolution_status"] = "anonymous_intermediary"
+            idx_scan += 1
+
         for idx, nd in enumerate(nodes):
             if nd["is_masum"]:
                 continue
             snorm = " ".join((nd["surface_norm"] or "").split())
 
             # 1) Explicit anonymous or unnamed-relative intermediary (`رجل`, `بعض أصحابنا`, `خاله`)
-            unnamed_kind = _classify_unnamed_node(snorm, idx)
+            unnamed_kind = _classify_unnamed_node(snorm, idx) or (
+                nd.get("unnamed_kind") if nd.get("is_gap") else None
+            )
             if unnamed_kind is not None:
                 nd["is_gap"] = True
                 nd["unnamed_kind"] = unnamed_kind
@@ -1252,6 +1338,8 @@ def compute_witness_ledger(
                 {"isnad_raw": isnad_val, "matn_raw": matn_raw, "segmentation": seg}
             )
         else:
+            if uid in retired_fragment_uids:
+                continue
             h = fb_by_uid.get(uid)
             if h is None:
                 not_found_set.add(uid)
@@ -1281,11 +1369,14 @@ def compute_witness_ledger(
             primary_nodes = []
             backref_upper_nodes = []
             applied_priors = []
-            mash_cnt = 0
-            if c_list:
-                c0 = c_list[0]
-                mash_cnt = mashyakha_count_by_cid.get(c0.id, 0)
-                for nd in sorted(c0.nodes, key=lambda x: x.position):
+            mash_cnt = sum(mashyakha_count_by_cid.get(cx.id, 0) for cx in c_list)
+            all_branch_node_lists: list[tuple[Chain, list[dict[str, Any]], list[dict[str, Any]]]] = []
+
+            for c_branch in c_list:
+                b_nodes: list[dict[str, Any]] = []
+                b_backref_upper: list[dict[str, Any]] = []
+                b_priors: list[str] = []
+                for nd in sorted(c_branch.nodes, key=lambda x: x.position):
                     top = rank1_by_nid.get(nd.id)
                     dec = admin_decs.get(nd.id)
                     eff = apply_admin_decision(
@@ -1321,7 +1412,7 @@ def compute_witness_ledger(
                         tp_obj = persons_by_id.get(top.person_id)
                         if tp_obj is not None and tp_obj.kind == "masum":
                             rank1_masum_pid = top.person_id
-                    primary_nodes.append(
+                    b_nodes.append(
                         {
                             "position": nd.position,
                             "surface_form": clean_raw,
@@ -1338,12 +1429,12 @@ def compute_witness_ledger(
                     )
 
                 # Inspect preceding 1-5 Four Books hadiths in the same volume when node 0 is `عنه` / `وعنه` / `وبهذا الإسناد`
-                if primary_nodes and (
-                    primary_nodes[0]["surface_norm"] in _BACKREF_SURFACES
+                if b_nodes and (
+                    b_nodes[0]["surface_norm"] in _BACKREF_SURFACES
                     or (
-                        c0.nodes
-                        and sorted(c0.nodes, key=lambda x: x.position)[0].node_type == "pronoun_relation"
-                        and primary_nodes[0]["cluster_root_id"] is None
+                        c_branch.nodes
+                        and sorted(c_branch.nodes, key=lambda x: x.position)[0].node_type == "pronoun_relation"
+                        and b_nodes[0]["cluster_root_id"] is None
                     )
                 ):
                     for back in range(1, 6):
@@ -1362,7 +1453,7 @@ def compute_witness_ledger(
                         if p_nodes_sorted[0].node_type == "pronoun_relation" or p0_norm in _BACKREF_SURFACES:
                             continue
                         first_named_norm = next(
-                            (n["surface_norm"] for n in primary_nodes[1:] if not n["is_gap"] and not n["is_masum"]),
+                            (n["surface_norm"] for n in b_nodes[1:] if not n["is_gap"] and not n["is_masum"]),
                             "",
                         )
                         graft_idx = -1
@@ -1387,7 +1478,7 @@ def compute_witness_ledger(
                                 pnd.raw_token,
                                 pnd.token_normalised or normalise_arabic_persian(pnd.raw_token),
                             )
-                            backref_upper_nodes.append(
+                            b_backref_upper.append(
                                 {
                                     "position": pnd.position,
                                     "surface_form": p_raw,
@@ -1404,22 +1495,71 @@ def compute_witness_ledger(
                                     "prior_rule": f"back_reference_upper_chain:{ph.public_id}",
                                 }
                             )
-                        if mode == "most_probable" and backref_upper_nodes:
-                            primary_nodes = [*backref_upper_nodes, *primary_nodes[1:]]
-                            applied_priors.append(f"back_reference_upper_chain:{ph.public_id}")
+                        if mode == "most_probable" and b_backref_upper:
+                            b_nodes = [*b_backref_upper, *b_nodes[1:]]
+                            b_priors.append(f"back_reference_upper_chain:{ph.public_id}")
                         break
 
-                _enrich_kinship_and_unnamed_nodes(primary_nodes, applied_priors)
-                applied_priors.extend(_apply_priors_to_nodes(sbid, primary_nodes))
+                _enrich_kinship_and_unnamed_nodes(b_nodes, b_priors)
+                b_priors.extend(_apply_priors_to_nodes(sbid, b_nodes))
+                all_branch_node_lists.append((c_branch, b_nodes, b_backref_upper))
+                for pr_item in b_priors:
+                    if pr_item not in applied_priors:
+                        applied_priors.append(pr_item)
+
+            if all_branch_node_lists:
+                primary_nodes = all_branch_node_lists[0][1]
+                backref_upper_nodes = all_branch_node_lists[0][2]
 
             non_masum = [n for n in primary_nodes if not n["is_masum"]]
             ep_summary, last_named_tx, anon_links, prefix_edges = _register_witness_links(
                 uid, non_masum
             )
-            raw_body_fb = h.matn_raw or h.full_text_raw or ""
+            all_chain_endpoints: list[dict[str, Any]] = [ep_summary] if ep_summary else []
+            additional_chain_branches: list[dict[str, Any]] = []
+            all_chrono_anoms = list(_compute_primary_node_chrono_anomalies(primary_nodes))
+
+            for c_br, br_nodes, _ in all_branch_node_lists[1:]:
+                br_non_masum = [n for n in br_nodes if not n["is_masum"]]
+                br_ep, br_ln, br_anon, br_pref = _register_witness_links(uid, br_non_masum)
+                if br_ep and not any(x["endpoint_key"] == br_ep["endpoint_key"] for x in all_chain_endpoints):
+                    all_chain_endpoints.append(br_ep)
+                for ba in br_anon:
+                    if ba not in anon_links:
+                        anon_links.append(ba)
+                br_chrono = _compute_primary_node_chrono_anomalies(br_nodes)
+                for ca in br_chrono:
+                    if ca not in all_chrono_anoms:
+                        all_chrono_anoms.append(ca)
+                additional_chain_branches.append(
+                    {
+                        "chain_number": c_br.chain_number,
+                        "raw_isnad": c_br.raw_isnad,
+                        "endpoint": br_ep,
+                        "last_named_transmitter": br_ln,
+                        "anonymous_or_unresolved_intermediaries": br_anon,
+                        "chronological_anomalies": br_chrono,
+                        "verified_named_transmission_edges": br_pref,
+                        "non_masum_links": [
+                            {
+                                "position": n["position"],
+                                "surface_form": n["surface_form"],
+                                "cluster_root_person_id": n["cluster_root_id"],
+                                "canonical_name_ar": n["canonical_name_ar"],
+                                "resolution_status": n["resolution_status"],
+                                "prior_rule": n["prior_rule"],
+                            }
+                            for n in br_non_masum
+                        ],
+                    }
+                )
+
+            sr_fb = split_reviews_by_hid.get(h.id)
+            eff_isnad_fb, eff_matn_fb, _ = get_effective_hadith_text(h, sr_fb)
+            raw_body_fb = eff_matn_fb or h.full_text_raw or ""
             disc_fb = segment_hadith_discourse(sbid, raw_body_fb)
             matn_raw = disc_fb["transmitted_matn_raw"]
-            isnad_val = h.isnad_raw or (c_list[0].raw_isnad if c_list else "")
+            isnad_val = eff_isnad_fb or (c_list[0].raw_isnad if c_list else "")
             seg = _segment_spans_with_discourse(raw_body_fb, disc_fb)
             compiler_scan_nodes_fb = (
                 non_masum
@@ -1446,9 +1586,11 @@ def compute_witness_ledger(
                 "source_dependency": None,
                 "via_extant_compilers": via_compilers,
                 "endpoint": ep_summary,
+                "all_chain_endpoints": all_chain_endpoints,
+                "additional_chain_branches": additional_chain_branches,
                 "last_named_transmitter": last_named_tx,
                 "anonymous_or_unresolved_intermediaries": anon_links,
-                "chronological_anomalies": _compute_primary_node_chrono_anomalies(primary_nodes),
+                "chronological_anomalies": all_chrono_anoms,
                 "verified_named_transmission_edges": prefix_edges,
                 "non_masum_links": [
                     {
@@ -1504,6 +1646,12 @@ def compute_witness_ledger(
 
     # 3b. Permutation-invariant dependency graph & Transmission Family construction
     n_wit = len(witness_records)
+    quarantined_ids = quarantined_source_book_ids()
+    for w in witness_records:
+        w["is_quarantined_compilation"] = w["source_book_id"] in quarantined_ids
+    primary_indices = {
+        i for i, w in enumerate(witness_records) if not w["is_quarantined_compilation"]
+    }
     directed_parents: dict[int, list[int]] = defaultdict(list)
     directed_dep_record: dict[int, dict[str, Any]] = {}
     equiv_edges: dict[tuple[int, int], tuple[str, str]] = {}
@@ -1530,8 +1678,9 @@ def compute_witness_ledger(
             downstream_pids_i = {
                 int(lnk["cluster_root_person_id"])
                 for lnk in w_i.get("non_masum_links", [])
-                if lnk.get("cluster_root_person_id") is not None and int(lnk.get("position", 0)) >= comp_pos
-            } - set(COMPILER_BY_BOOK_ID[next(iter(comp_books))].known_person_ids if comp_books and next(iter(comp_books)) in COMPILER_BY_BOOK_ID else set())
+                if lnk.get("cluster_root_person_id") is not None
+                and int(lnk.get("position", 0)) > comp_pos
+            }
             matched_up_indices: list[int] = []
             matched_method: str | None = None
             for j, w_j in enumerate(witness_records):
@@ -1567,8 +1716,14 @@ def compute_witness_ledger(
 
                 from difflib import SequenceMatcher
 
+                conflicting_resolved_ep_pids = (
+                    ep_pid_i is not None
+                    and ep_pid_j is not None
+                    and ep_pid_i != ep_pid_j
+                )
                 surf_ep_match = bool(
-                    len(s_ep_i) >= 4
+                    not conflicting_resolved_ep_pids
+                    and len(s_ep_i) >= 4
                     and len(s_ep_j) >= 4
                     and not ep_obj_i.get("is_anonymous_endpoint")
                     and not ep_obj_j.get("is_anonymous_endpoint")
@@ -1590,7 +1745,14 @@ def compute_witness_ledger(
                         or (len(s_ln_i) >= 4 and s_ln_i == s_ln_j)
                     )
                 )
-                if (downstream_pids_i and resolved_pid_sets[j]) or (s_ep_i and s_ep_j):
+                if conflicting_resolved_ep_pids:
+                    # An omitted terminal link needs a second shared transmitter,
+                    # distinct from either endpoint and the named compiler.
+                    inner_i = downstream_pids_i - {ep_pid_i}
+                    inner_j = resolved_pid_sets[j] - {ep_pid_j}
+                    if not ((ep_pid_j in inner_i or ep_pid_i in inner_j) and inner_i & inner_j):
+                        continue
+                elif (downstream_pids_i and resolved_pid_sets[j]) or (s_ep_i and s_ep_j):
                     chain_compatible = bool(
                         (ep_key_i and ep_key_i == ep_key_j)
                         or (ep_pid_j is not None and ep_pid_j in downstream_pids_i)
@@ -1717,20 +1879,11 @@ def compute_witness_ledger(
                         break
 
     # Tier C: Symmetric unordered same-origin equivalence (`intra_book_duplicate_transmission` / `same_compiler_parallel_work`)
-    resolved_pid_sets = [
-        {
-            int(lnk["cluster_root_person_id"])
-            for lnk in w.get("non_masum_links", [])
-            if lnk.get("cluster_root_person_id") is not None
-        }
-        for w in witness_records
-    ]
     for i in range(n_wit):
         w_i = witness_records[i]
         wi_int = witness_internals[i]
         ep_i = (w_i["endpoint"] or {}).get("endpoint_key")
         ln_i = (w_i.get("last_named_transmitter") or {}).get("endpoint_key")
-        comp_keys_i = {c["compiler_key"] for c in w_i["via_extant_compilers"]}
         own_comp_i = COMPILER_BY_BOOK_ID.get(w_i["source_book_id"])
         for j in range(i + 1, n_wit):
             w_j = witness_records[j]
@@ -1800,12 +1953,28 @@ def compute_witness_ledger(
         if ra != rb:
             uf_parent[max(ra, rb)] = min(ra, rb)
 
+    # A secondary citation may belong to a primary family, but cannot
+    # bridge two otherwise independent families.
+    citation_edges: list[tuple[int, int]] = []
+
+    def _link_family(a: int, b: int) -> None:
+        if (a in primary_indices) == (b in primary_indices):
+            _uf_union(a, b)
+        else:
+            citation_edges.append((b, a) if a in primary_indices else (a, b))
+
     for child_idx, p_indices in directed_parents.items():
         for p_idx in p_indices:
-            _uf_union(child_idx, p_idx)
+            _link_family(child_idx, p_idx)
     for a_idx, b_idx in equiv_edges:
         if a_idx < b_idx:
-            _uf_union(a_idx, b_idx)
+            _link_family(a_idx, b_idx)
+    cited_families: dict[int, set[int]] = defaultdict(set)
+    for secondary, primary in citation_edges:
+        cited_families[_uf_find(secondary)].add(_uf_find(primary))
+    for secondary, cited in cited_families.items():
+        if len(cited) == 1:
+            _uf_union(secondary, next(iter(cited)))
 
     raw_components: dict[int, list[int]] = defaultdict(list)
     for idx in range(n_wit):
@@ -1814,8 +1983,9 @@ def compute_witness_ledger(
     # Pre-compute undominated candidate roots per component & external endpoint corroboration
     comp_cand_roots: dict[int, list[int]] = {}
     for comp_id, members in raw_components.items():
-        undom = [idx for idx in members if not directed_parents.get(idx)]
-        comp_cand_roots[comp_id] = undom if undom else list(members)
+        eligible = [idx for idx in members if idx in primary_indices]
+        undom = [idx for idx in eligible if primary_indices.isdisjoint(directed_parents.get(idx, ()))]
+        comp_cand_roots[comp_id] = undom or eligible
 
     def _philological_rank(idx: int, external_ep_keys: set[str]) -> tuple[Any, ...]:
         w = witness_records[idx]
@@ -1846,7 +2016,8 @@ def compute_witness_ledger(
                 o_ep = (witness_records[o_idx].get("endpoint") or {}).get("endpoint_key")
                 if o_ep:
                     ext_eps.add(o_ep)
-        rep_idx = min(comp_cand_roots[comp_id], key=lambda idx: _philological_rank(idx, ext_eps))
+        # For secondary-only families this index supplies a stable sort key only.
+        rep_idx = min(comp_cand_roots[comp_id] or members, key=lambda idx: _philological_rank(idx, ext_eps))
         family_specs.append((_philological_rank(rep_idx, ext_eps), rep_idx, sorted(members)))
 
     family_specs.sort(key=lambda item: item[0])
@@ -1859,10 +2030,7 @@ def compute_witness_ledger(
     for fam_num, (_, rep_idx, members) in enumerate(family_specs, start=1):
         fam_id = f"family-{fam_num}"
         w_rep = witness_records[rep_idx]
-        w_rep["is_independent_witness"] = True
-        w_rep["is_family_representative"] = True
-        w_rep["family_id"] = fam_id
-        w_rep["source_dependency"] = None
+        independent_family = rep_idx in primary_indices
 
         fam_compilers: set[str] = set()
         fam_ep_variants_map: dict[str, dict[str, Any]] = {}
@@ -1873,8 +2041,17 @@ def compute_witness_ledger(
             own_c = COMPILER_BY_BOOK_ID.get(w_m["source_book_id"])
             fam_compilers.add(own_c.key if own_c is not None else f"book:{w_m['source_book_id']}")
 
-            ep_m = w_m.get("endpoint")
-            if ep_m:
+            w_m["is_independent_witness"] = w_m["is_family_representative"] = (
+                independent_family and m_idx == rep_idx
+            )
+            m_eps = w_m.get("all_chain_endpoints") or (
+                [w_m["endpoint"]] if w_m.get("endpoint") else []
+            )
+            if w_m["is_quarantined_compilation"]:
+                m_eps = []
+            for ep_m in m_eps:
+                if not ep_m:
+                    continue
                 ek = ep_m["endpoint_key"]
                 vrec = fam_ep_variants_map.setdefault(
                     ek,
@@ -1886,13 +2063,13 @@ def compute_witness_ledger(
                         "witness_uids": [],
                     },
                 )
-                vrec["witness_uids"].append(w_m["witness_uid"])
+                if w_m["witness_uid"] not in vrec["witness_uids"]:
+                    vrec["witness_uids"].append(w_m["witness_uid"])
 
-            if m_idx == rep_idx:
+            if w_m["is_family_representative"]:
                 continue
-
-            w_m["is_independent_witness"] = False
-            w_m["is_family_representative"] = False
+            if not independent_family and m_idx not in directed_dep_record:
+                continue
             if m_idx in directed_dep_record:
                 dep = directed_dep_record[m_idx]
             else:
@@ -1985,7 +2162,8 @@ def compute_witness_ledger(
         transmission_families.append(
             {
                 "family_id": fam_id,
-                "representative_witness_uid": w_rep["witness_uid"],
+                "is_independent_family": independent_family,
+                "representative_witness_uid": w_rep["witness_uid"] if independent_family else None,
                 "member_witness_uids": sorted(witness_records[m]["witness_uid"] for m in members),
                 "member_count": len(members),
                 "compiler_authorities": sorted(fam_compilers),
@@ -2043,11 +2221,13 @@ def compute_witness_ledger(
             min_indep_eps = len(cur_min)
             max_indep_eps = len(cur_max)
 
+    primary_uids = {witness_records[i]["witness_uid"] for i in primary_indices}
+    primary_endpoint_keys = {key for endpoints in family_ep_sets for key in endpoints}
     disputed_families_summary = [
         {
             "family_id": fam["family_id"],
             "representative_witness_uid": fam["representative_witness_uid"],
-            "member_witness_uids": fam["member_witness_uids"],
+            "member_witness_uids": [uid for uid in fam["member_witness_uids"] if uid in primary_uids],
             "competing_endpoints": [
                 {
                     "endpoint_key": v["endpoint_key"],
@@ -2066,7 +2246,7 @@ def compute_witness_ledger(
         "min_independent_endpoints": min_indep_eps,
         "max_independent_endpoints": max_indep_eps,
         "max_endpoints_if_disputed_variants_split": max_split_eps,
-        "distinct_printed_endpoints_across_all_witnesses": len(endpoint_map),
+        "distinct_printed_endpoints_across_all_witnesses": len(primary_endpoint_keys),
         "disputed_family_count": len(disputed_families_summary),
         "disputed_families": disputed_families_summary,
     }
@@ -2084,35 +2264,38 @@ def compute_witness_ledger(
     # 4. Build sorted distinct_endpoints, independent_endpoints, shared_lower_links, and narrator_profiles
     indep_endpoint_map: dict[str, dict[str, Any]] = {}
     for w in witness_records:
-        if not w["is_independent_witness"] or not w["endpoint"]:
+        if not w["is_independent_witness"]:
             continue
-        ep = w["endpoint"]
-        ep_k = ep["endpoint_key"]
-        entry = indep_endpoint_map.setdefault(
-            ep_k,
-            {
-                "endpoint_key": ep_k,
-                "cluster_root_person_id": ep["cluster_root_person_id"],
-                "canonical_name_ar": ep["canonical_name_ar"],
-                "resolution_status": ep["resolution_status"],
-                "witness_uids": [],
-                "has_within_family_variant": False,
-                "competing_family_endpoints": [],
-            },
-        )
-        if w["witness_uid"] not in entry["witness_uids"]:
-            entry["witness_uids"].append(w["witness_uid"])
-        for comp_v in competing_by_rep_uid.get(w["witness_uid"], []):
-            entry["has_within_family_variant"] = True
-            if not any(x["endpoint_key"] == comp_v["endpoint_key"] for x in entry["competing_family_endpoints"]):
-                entry["competing_family_endpoints"].append(
-                    {
-                        "endpoint_key": comp_v["endpoint_key"],
-                        "cluster_root_person_id": comp_v["cluster_root_person_id"],
-                        "canonical_name_ar": comp_v["canonical_name_ar"],
-                        "witness_uids": comp_v["witness_uids"],
-                    }
-                )
+        w_eps = w.get("all_chain_endpoints") or ([w["endpoint"]] if w.get("endpoint") else [])
+        for ep in w_eps:
+            if not ep:
+                continue
+            ep_k = ep["endpoint_key"]
+            entry = indep_endpoint_map.setdefault(
+                ep_k,
+                {
+                    "endpoint_key": ep_k,
+                    "cluster_root_person_id": ep["cluster_root_person_id"],
+                    "canonical_name_ar": ep["canonical_name_ar"],
+                    "resolution_status": ep["resolution_status"],
+                    "witness_uids": [],
+                    "has_within_family_variant": False,
+                    "competing_family_endpoints": [],
+                },
+            )
+            if w["witness_uid"] not in entry["witness_uids"]:
+                entry["witness_uids"].append(w["witness_uid"])
+            for comp_v in competing_by_rep_uid.get(w["witness_uid"], []):
+                entry["has_within_family_variant"] = True
+                if not any(x["endpoint_key"] == comp_v["endpoint_key"] for x in entry["competing_family_endpoints"]):
+                    entry["competing_family_endpoints"].append(
+                        {
+                            "endpoint_key": comp_v["endpoint_key"],
+                            "cluster_root_person_id": comp_v["cluster_root_person_id"],
+                            "canonical_name_ar": comp_v["canonical_name_ar"],
+                            "witness_uids": comp_v["witness_uids"],
+                        }
+                    )
 
     independent_endpoints = sorted(
         (
@@ -2193,17 +2376,21 @@ def compute_witness_ledger(
     for w in independent_witnesses:
         c_spec = COMPILER_BY_BOOK_ID.get(w["source_book_id"])
         compiler_authorities.add(c_spec.key if c_spec is not None else f"book:{w['source_book_id']}")
-        vset: set[str] = set()
-        for lnk in w.get("non_masum_links", []):
-            s_norm = normalise_arabic_persian(lnk.get("surface_form") or "")
-            if lnk.get("position", 99) <= 1 and _DEFINED_COLLECTIVE_IDDAH_RE.match(s_norm):
-                continue
-            if lnk.get("cluster_root_person_id") is not None:
-                vset.add(f"p:{lnk['cluster_root_person_id']}")
-            elif s_norm and not _classify_unnamed_node(s_norm, int(lnk.get("position", 99))):
-                vset.add(f"s:{s_norm}")
-        if vset:
-            route_vertex_sets.append(vset)
+        branch_link_lists = [w.get("non_masum_links", [])] + [
+            br.get("non_masum_links", []) for br in w.get("additional_chain_branches", [])
+        ]
+        for lnk_list in branch_link_lists:
+            vset: set[str] = set()
+            for lnk in lnk_list:
+                s_norm = normalise_arabic_persian(lnk.get("surface_form") or "")
+                if lnk.get("position", 99) <= 1 and _DEFINED_COLLECTIVE_IDDAH_RE.match(s_norm):
+                    continue
+                if lnk.get("cluster_root_person_id") is not None:
+                    vset.add(f"p:{lnk['cluster_root_person_id']}")
+                elif s_norm and not _classify_unnamed_node(s_norm, int(lnk.get("position", 99))):
+                    vset.add(f"s:{s_norm}")
+            if vset:
+                route_vertex_sets.append(vset)
 
     # Exact max packing over witness set (small N <= 400; exact backtracking for N <= 20, greedy otherwise)
     if len(route_vertex_sets) <= 20:
@@ -2231,10 +2418,15 @@ def compute_witness_ledger(
                 best_vdp += 1
 
     named_direct_eps = [
-        ep for ep in distinct_endpoints if not ep.get("is_anonymous_endpoint")
+        ep for ep in distinct_endpoints if ep["endpoint_key"] in primary_endpoint_keys and not ep.get("is_anonymous_endpoint")
     ]
     anon_direct_routes = sum(
-        1 for w in witness_records if (w.get("endpoint") or {}).get("is_anonymous_endpoint")
+        sum(
+            1
+            for ep in (w.get("all_chain_endpoints") or ([w["endpoint"]] if w.get("endpoint") else []))
+            if ep and ep.get("is_anonymous_endpoint")
+        )
+        for w in witness_records if not w["is_quarantined_compilation"]
     )
 
     result_payload: dict[str, Any] = {
@@ -2246,7 +2438,9 @@ def compute_witness_ledger(
         "independent_book_count": len({w["source_book_id"] for w in independent_witnesses}),
         "independence_metrics": {
             "surviving_document_records": len(witness_records),
+            "quarantined_secondary_witness_count": n_wit - len(primary_indices),
             "transmission_family_count": len(transmission_families),
+            "independent_family_count": len(independent_witnesses),
             "independent_witness_records": len(independent_witnesses),
             "independent_compiler_authorities": len(compiler_authorities),
             "vertex_disjoint_transmission_routes": best_vdp,
@@ -2254,7 +2448,7 @@ def compute_witness_ledger(
             "anonymous_direct_reporter_routes": anon_direct_routes,
             "disputed_endpoint_family_count": len(disputed_families_summary),
             "interpretive_caveat": (
-                "independent_witness_count counts canonical transmission families (order-invariant); "
+                "independent_witness_count counts canonical families with non-quarantined witnesses; "
                 "use endpoint_uncertainty_bounds and transmission_families[k].endpoint_variants when "
                 "parallel witnesses within one family disagree on the direct reporter, and "
                 "vertex_disjoint_transmission_routes to distinguish shared lower routes (madar) from separate routes."
@@ -2264,6 +2458,7 @@ def compute_witness_ledger(
         "stage2_count": stage2_count,
         "per_book_counts": dict(sorted(per_book.items())),
         "not_found_uids": not_found_uids,
+        "retired_fragment_uids": sorted(set(retired_fragment_uids)),
         "distinct_endpoint_count": len(distinct_endpoints),
         "distinct_endpoints": distinct_endpoints,
         "independent_endpoint_count": len(independent_endpoints),

@@ -25,8 +25,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
+import re
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
@@ -37,10 +38,14 @@ from eshia_research.models import (
     Hadith,
     MentionResolution,
     Person,
+    PersonEntryLink,
     PersonGeneration,
+    PersonRelation,
+    RijalEntry,
     RijalStatement,
 )
 from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.rijal.identity_links import same_person_clusters
 from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
 
 TABAQAT_VERSION = "tabaqat_c1"
@@ -82,51 +87,209 @@ MASUM_GENERATIONS: dict[str, int] = {
     _n("الحجة المهدي عجل الله فرجه"): 11,
 }
 
-# imam_raw (from tabaqah_membership metadata) -> Imam layer, matched by keyword
-# in specificity order so «الحسن العسكري» resolves before bare «الحسن».
-_IMAM_KEYWORDS: tuple[tuple[str, int], ...] = (
-    (_n("العسكري"), 10),
-    (_n("ابي محمد"), 10),
-    (_n("الهادي"), 9),
-    (_n("الجواد"), 8),
-    (_n("الرضا"), 7),
-    (_n("الكاظم"), 6),
-    (_n("الصادق"), 5),
-    (_n("الباقر"), 4),
-    (_n("السجاد"), 3),
-    (_n("زين العابدين"), 3),
-    (_n("علي بن الحسين"), 3),
-    (_n("الحسين"), 2),
-    (_n("الحسن"), 2),
-    (_n("امير المؤمنين"), 1),
-    (_n("علي"), 1),
-    (_n("رسول"), 0),
-    (_n("النبي"), 0),
-    (_n("الرسول"), 0),
+_IMAM_KEYWORDS: list[tuple[str, int]] = [
+    (_n(k), gen)
+    for k, gen in (
+        ("رسول الله", 0),
+        ("النبي", 0),
+        ("العسكري", 10),
+        ("أبي محمد", 10),
+        ("الهادي", 9),
+        ("أبي الحسن الثالث", 9),
+        ("الجواد", 8),
+        ("أبي جعفر الثاني", 8),
+        ("الرضا", 7),
+        ("أبي الحسن الرضا", 7),
+        ("الكاظم", 6),
+        ("موسى بن جعفر", 6),
+        ("أبي إبراهيم", 6),
+        ("أبي الحسن الأول", 6),
+        ("الصادق", 5),
+        ("جعفر بن محمد", 5),
+        ("أبي عبد الله", 5),
+        ("الباقر", 4),
+        ("محمد بن علي", 4),
+        ("أبي جعفر", 4),
+        ("السجاد", 3),
+        ("زين العابدين", 3),
+        ("علي بن الحسين", 3),
+        ("الحسين", 2),
+        ("الحسن", 2),
+        ("أمير المؤمنين", 1),
+        ("علي بن أبي طالب", 1),
+        ("علي", 1),
+    )
+]
+
+# Word-bounded Imam patterns in strict specificity order so honorifics like
+# `صلى الله عليه وآله` NEVER substring-match `علي`, and `أبي الحسن` without a
+# specific qualifier returns None rather than falling through to `الحسن` (layer 2).
+_IMAM_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = tuple(
+    (re.compile(_n(pat)), gen)
+    for pat, gen in (
+        (r"\b(?:رسول\s+الله|النبي|الرسول)\b", 0),
+        (r"\b(?:العسكري|ابي\s+محمد\s+العسكري|ابو\s+محمد\s+العسكري)\b", 10),
+        (r"\b(?:الهادي|ابي\s+الحسن\s+الثالث|ابو\s+الحسن\s+الثالث|علي\s+بن\s+محمد\s+الهادي)\b", 9),
+        (r"\b(?:الجواد|ابي\s+جعفر\s+الثاني|ابو\s+جعفر\s+الثاني|محمد\s+بن\s+علي\s+الجواد)\b", 8),
+        (r"\b(?:الرضا|ابي\s+الحسن\s+الرضا|ابو\s+الحسن\s+الرضا|ابي\s+الحسن\s+الثاني|علي\s+بن\s+موسي)\b", 7),
+        (r"\b(?:الكاظم|موسي\s+بن\s+جعفر|ابي\s+ابراهيم|ابو\s+ابراهيم|ابي\s+الحسن\s+الاول|العبد\s+الصالح)\b", 6),
+        (r"\b(?:الصادق|جعفر\s+بن\s+محمد|ابي\s+عبد\s+الله|ابو\s+عبد\s+الله)\b", 5),
+        (r"\b(?:الباقر|محمد\s+بن\s+علي\s+الباقر|ابي\s+جعفر|ابو\s+جعفر)\b", 4),
+        (r"\b(?:السجاد|زين\s+العابدين|علي\s+بن\s+الحسين)\b", 3),
+        (r"\b(?:الحسين\s+بن\s+علي|ابي\s+عبد\s+الله\s+الحسين|الحسين)\b", 2),
+        (r"\b(?:الحسن\s+بن\s+علي|الحسن)\b", 2),
+        (r"\b(?:امير\s+المؤمنين|امير\s+المومنين|علي\s+بن\s+ابي\s+طالب|علي)\b", 1),
+    )
 )
+_HONORIFIC_STRIP_FOR_IMAM_RE = re.compile(
+    _n(
+        r"\b(?:صلي\s+الله\s+عليه\s+و\s*اله(?:\s+و\s*سلم)?|صلوات\s+الله\s+عليه(?:م|ما)?|"
+        r"عليهما\s+السلام|عليهم\s+السلام|عليها\s+السلام|عليه\s+السلام)\b"
+    )
+)
+_COMPANION_QUOTE_RE = re.compile(
+    _n(
+        r"(?:من\s+(?:الطبقة\s+\S+\s+من\s+)?اصحاب|في\s+اصحاب|صحب|ادرك)\s+"
+        r"([^\n.،؛:]{3,65})"
+    )
+)
+_EARLY_DEATH_YEAR_RE = re.compile(_n(r"\b(?:مات|توفي|قتل|استشهد)\s+سنة\s*\(?\s*([0-9]{2,3})\s*\)?"))
 
 
-# «أبي الحسن» is a kunya shared by al-Kazim (6), al-Rida (7) and al-Hadi (9). On
-# its own it does not identify an Imam, and must NOT fall through to the bare
-# «الحسن» -> layer 2 keyword (which would be wrong). It only disambiguates when a
-# more specific honorific accompanies it.
+# «أبي الحسن» is a kunya shared by al-Kazim (6), al-Rida (7) and al-Hadi (9).
 _ABU_AL_HASAN = _n("ابي الحسن")
 _ABU_AL_HASAN_DISAMBIGUATORS = tuple(
-    _n(k) for k in ("العسكري", "ابي محمد", "الهادي", "الرضا", "الكاظم")
+    _n(k) for k in ("العسكري", "ابي محمد", "الهادي", "الرضا", "الكاظم", "الاول", "الثاني", "الثالث")
 )
 
 
 def imam_generation_from_raw(imam_raw: str | None) -> int | None:
     if not imam_raw:
         return None
-    norm = _n(imam_raw)
-    if _ABU_AL_HASAN in norm and not any(k in norm for k in _ABU_AL_HASAN_DISAMBIGUATORS):
-        # Ambiguous kunya with no disambiguator -> unanchorable, not layer 2.
+    norm = _HONORIFIC_STRIP_FOR_IMAM_RE.sub(" ", _n(imam_raw))
+    norm = " ".join(norm.split())
+    if not norm:
         return None
-    for keyword, generation in _IMAM_KEYWORDS:
-        if keyword in norm:
+    if _ABU_AL_HASAN in norm and not any(k in norm for k in _ABU_AL_HASAN_DISAMBIGUATORS):
+        return None
+    for rx, generation in _IMAM_PATTERNS:
+        if rx.search(norm):
             return generation
     return None
+
+
+_SUBJECT_ENTRY_LINK_TYPES = (
+    "is_subject",
+    "external_exact_subject",
+    "external_created_subject",
+    "external_full_form_subject",
+    "external_name_variant_subject",
+    "external_source_number_subject",
+    "namazi_subject",
+)
+_OTHER_PERSON_COMPANION_GUARD_RE = re.compile(
+    _n(
+        r"(?:علي\s+ان|لان|فان|وانما|غير\s+ان|بخلاف|وليس\s+ب|وليس\s+هو|المذكور\s+في\s+اصحاب)"
+        r"|غير\s+الذي\s+هو\s+(?:من|في)\s+اصحاب"
+        r"|لا\s+يعرف\s+غير\s+الذي\s+هو"
+    )
+)
+_EXPLICIT_NASAB_IN_QUOTE_RE = re.compile(r"([\u0621-\u064a]{2,}\s+" + _n("بن") + r"\s+[\u0621-\u064a]{2,})")
+
+
+def imam_generations_from_statement(
+    meta: dict | None,
+    quote_raw: str | None,
+    *,
+    subject_names_norm: set[str] | None = None,
+) -> list[int]:
+    """Extract anchored Imam layer(s) from structured `imam_raw` OR explicit companionship wording in `quote_raw`."""
+    found: list[int] = []
+    if isinstance(meta, dict) and meta.get("imam_raw"):
+        g = imam_generation_from_raw(str(meta["imam_raw"]))
+        if g is not None:
+            found.append(g)
+    if not found and quote_raw:
+        q_norm = _n(quote_raw)
+        for m in _COMPANION_QUOTE_RE.finditer(q_norm):
+            prefix_q = q_norm[: m.start()]
+            # Guard against subordinate/contrastive clauses describing a different person
+            # (e.g. stmt 5944 about Jundab inside 'Abd Allah b. al-Mughira's entry).
+            if _OTHER_PERSON_COMPANION_GUARD_RE.search(prefix_q[-160:]):
+                continue
+            if subject_names_norm:
+                nasabs = [nb.strip() for nb in _EXPLICIT_NASAB_IN_QUOTE_RE.findall(prefix_q)]
+                if nasabs and not any(
+                    any(nb in sn or sn in nb for sn in subject_names_norm if sn)
+                    for nb in nasabs
+                ):
+                    continue
+            g = imam_generation_from_raw(m.group(1))
+            if g is not None and g not in found:
+                found.append(g)
+    return found
+
+
+def reconcile_external_companion_identities(db: Session, *, commit: bool = True) -> int:
+    """Link `external_rijal` entries (e.g. Kashshi #86 `جابر بن عبد الله الأنصاري` 15940)
+    to their unique Mu'jam counterpart (`2016`) when the full external name + nisba
+    is attested verbatim inside the Mu'jam entry's opening alias or Kashshi citation."""
+    ext_persons = db.execute(
+        select(Person.id, Person.canonical_name_norm, Person.canonical_name_ar)
+        .where(Person.origin == "external_rijal", Person.kind == "individual")
+    ).all()
+    existing_same = {
+        (int(a), int(b))
+        for a, b in db.execute(
+            select(PersonRelation.person_id, PersonRelation.related_person_id).where(
+                PersonRelation.relation_kind == "same_person_as",
+                PersonRelation.related_person_id.isnot(None),
+            )
+        )
+    }
+    added = 0
+    for ext_pid, ext_norm, ext_ar in ext_persons:
+        toks = ext_norm.split()
+        # Require at least `ism + بن + father + nisba` (4+ tokens, last token `ال...`)
+        if len(toks) < 4 or toks[1] != _n("بن") or not toks[-1].startswith(_n("ال")):
+            continue
+        base_norm = " ".join(toks[:-1])
+        nisba_tok = toks[-1]
+        ism_tok = toks[0]
+        # Candidate Mu'jam persons with exact `base_norm` (e.g. `جابر بن عبد الله`)
+        cands = db.execute(
+            select(Person.id, RijalEntry.text_normalised)
+            .join(RijalEntry, RijalEntry.id == Person.primary_entry_id)
+            .where(
+                Person.origin == "mujam_entry",
+                Person.kind == "individual",
+                Person.canonical_name_norm == base_norm,
+            )
+        ).all()
+        matching_mujam_pids: list[int] = []
+        for m_pid, e_txt in cands:
+            et = e_txt or ""
+            # Require either full `جابر بن عبد الله الأنصاري` OR opening alias `جابر الأنصاري`
+            if ext_norm in et or f"{ism_tok} {nisba_tok}" in et[:260]:
+                matching_mujam_pids.append(int(m_pid))
+        if len(matching_mujam_pids) == 1:
+            target_pid = matching_mujam_pids[0]
+            if (int(ext_pid), target_pid) not in existing_same and (target_pid, int(ext_pid)) not in existing_same:
+                db.add(
+                    PersonRelation(
+                        person_id=int(ext_pid),
+                        related_person_id=target_pid,
+                        relation_kind="same_person_as",
+                        related_name_norm=ext_norm,
+                        source_note=f"external_mujam_nisba_reconciler_v5: Matched {ext_ar} to unique Mu'jam entry {target_pid} attesting {nisba_tok}.",
+                        confidence=95,
+                    )
+                )
+                existing_same.add((int(ext_pid), target_pid))
+                added += 1
+    if commit and added:
+        db.commit()
+    return added
 
 
 class Interval:
@@ -186,26 +349,93 @@ def build_tabaqat(
             anchored.add(pid)
             evidence[pid].append(f"Fixed Imam layer {gen}.")
 
-    # 2. Imam-companionship anchors. A companion of an Imam at layer G narrates
-    #    from him, so sits at layer G+1 (soft width +/-1).
+    # 2. Imam-companionship & early death-year anchors. A companion of an Imam at
+    #    layer G narrates from him, so sits at layer G+1 (soft width +/-1).
     imam_layers_by_person: dict[int, list[int]] = defaultdict(list)
     stmt_rows = db.execute(
-        select(RijalStatement.entry_id, RijalStatement.metadata_json)
-        .where(RijalStatement.statement_type == "tabaqah_membership")
+        select(
+            RijalStatement.entry_id,
+            RijalStatement.metadata_json,
+            RijalStatement.quote_raw,
+        ).where(RijalStatement.statement_type == "tabaqah_membership")
     ).all()
-    entry_to_pid = {}
+    pid_to_name_norm: dict[int, str] = {
+        int(pid): str(name_norm or "") for pid, name_norm, _, _ in person_rows
+    }
+    entry_to_pids: dict[int, set[int]] = defaultdict(set)
     for pid, entry_id in db.execute(
         select(Person.id, Person.primary_entry_id).where(Person.primary_entry_id.isnot(None))
     ):
-        entry_to_pid[entry_id] = pid
-    for entry_id, meta in stmt_rows:
-        pid = entry_to_pid.get(entry_id)
-        if pid is None or pid in anchored and method.get(pid) == "imam_fixed":
+        entry_to_pids[int(entry_id)].add(int(pid))
+    for pid, entry_id in db.execute(
+        select(PersonEntryLink.person_id, PersonEntryLink.entry_id).where(
+            PersonEntryLink.link_type.in_(_SUBJECT_ENTRY_LINK_TYPES)
+        )
+    ):
+        entry_to_pids[int(entry_id)].add(int(pid))
+
+    for entry_id, meta, quote_raw in stmt_rows:
+        pids = entry_to_pids.get(int(entry_id))
+        if not pids:
             continue
-        imam_raw = (meta or {}).get("imam_raw") if isinstance(meta, dict) else None
-        gen = imam_generation_from_raw(imam_raw)
-        if gen is not None:
-            imam_layers_by_person[pid].append(gen)
+        for pid in pids:
+            if pid in anchored and method.get(pid) == "imam_fixed":
+                continue
+            subj_norms = {pid_to_name_norm.get(pid, "")} - {""}
+            gens = imam_generations_from_statement(
+                meta if isinstance(meta, dict) else None,
+                quote_raw,
+                subject_names_norm=subj_norms or None,
+            )
+            if gens:
+                imam_layers_by_person[pid].extend(gens)
+
+    # Supplement unanchored entries that record an explicit 1st-century death year
+    # (e.g. `مات بالمدينة سنة (78)` for Jabir b. 'Abd Allah).
+    early_death_rows = db.execute(
+        select(RijalEntry.id, RijalEntry.text_normalised).where(
+            RijalEntry.text_normalised.like(f"%{_n('سنة')}%")
+        )
+    ).all()
+    for entry_id, text_norm in early_death_rows:
+        pids = entry_to_pids.get(int(entry_id))
+        if not pids or not text_norm:
+            continue
+        m_yr = _EARLY_DEATH_YEAR_RE.search(text_norm[:1200])
+        if not m_yr:
+            continue
+        yr = int(m_yr.group(1))
+        if yr < 1 or yr > 110:
+            continue
+        inferred_imam_layers = [0] if yr <= 65 else [1, 2]
+        for pid in pids:
+            if (pid in anchored and method.get(pid) == "imam_fixed") or pid in imam_layers_by_person:
+                continue
+            imam_layers_by_person[pid].extend(inferred_imam_layers)
+            evidence[pid].append(f"Early death year {yr} AH.")
+
+    # Propagate biographical anchors across same_person_as identity clusters so
+    # external_rijal and mujam_entry records for the same person share anchors.
+    clusters = same_person_clusters(db)
+    seen_clusters: set[frozenset[int]] = set()
+    for members in clusters.values():
+        key = frozenset(int(m) for m in members)
+        if len(key) < 2 or key in seen_clusters:
+            continue
+        seen_clusters.add(key)
+        merged_layers: list[int] = []
+        for m_pid in sorted(key):
+            if method.get(m_pid) == "imam_fixed":
+                continue
+            merged_layers.extend(imam_layers_by_person.get(m_pid, ()))
+        if merged_layers:
+            dedup_layers = sorted(set(merged_layers))
+            for m_pid in sorted(key):
+                if method.get(m_pid) == "imam_fixed":
+                    continue
+                if not imam_layers_by_person.get(m_pid):
+                    evidence[m_pid].append("Inherited anchor via same_person_as identity link.")
+                imam_layers_by_person[m_pid] = list(dedup_layers)
 
     for pid, layers in imam_layers_by_person.items():
         lo = min(layers) + 1 - 1
@@ -249,13 +479,13 @@ def build_tabaqat(
                 # (seen in >= 2 chains); a lone edge is likely a misresolution
                 # on one side, not a generation conflict for both persons.
                 if edge_evidence[(s, t)] >= 2:
-                    # A fixed-Imam layer is ground truth — an edge that
-                    # contradicts it is the suspect, not the Imam. Only demote
-                    # the non-fixed endpoint(s), so an Imam is never lost from
-                    # the anchor set (the al-Husayn/«أبو عبد الله» failure mode).
-                    if method.get(s) != "imam_fixed":
+                    # Fixed Imam layers and explicit classical companionship
+                    # anchors are ground truth — a late mursal edge (`X عن جابر`
+                    # skipping intermediaries) must not demote a Companion to
+                    # `conflict`. Only demote unanchored endpoints.
+                    if method.get(s) not in ("imam_fixed", "ashab_anchor"):
                         conflicts.add(s)
-                    if method.get(t) != "imam_fixed":
+                    if method.get(t) not in ("imam_fixed", "ashab_anchor"):
                         conflicts.add(t)
                 continue
             if si.tighten(ti.lo + 1, ti.hi + 1):
@@ -495,19 +725,31 @@ def _resolved_person_by_node(db: Session, book_ids: list[int]) -> dict[int, int]
     return {node_id: pid for node_id, pid in rows}
 
 
+_UNSPLIT_GAP_TOKEN_RE = re.compile(
+    _n(r"(?:\bعمن\b|\bرفعه\b|\bيرفعه\b|\bمرفوعا\b|\bمرسلا\b|\bمضطربا\b)")
+)
+
+
 def _chain_position_persons(
     db: Session, book_ids: list[int], resolved_by_node: dict[int, int]
 ) -> list[list[tuple[int, int]]]:
-    """Per chain, the sorted (position, person_id) of its resolved nodes."""
+    """Per chain, the sorted (position, person_id) of its resolved nodes.
+
+    Nodes whose raw surface still carries an unsplit gap/anonymizer marker
+    (`عمن`, `رفعه`, `مرسلا`) are excluded so adjacent positions across a gap
+    never form a spurious direct student->teacher constraint.
+    """
     rows = db.execute(
-        select(ChainNode.chain_id, ChainNode.position, ChainNode.id)
+        select(ChainNode.chain_id, ChainNode.position, ChainNode.id, ChainNode.raw_token)
         .join(Chain, Chain.id == ChainNode.chain_id)
         .join(Hadith, Hadith.id == Chain.hadith_id)
         .where(Hadith.book_id.in_(book_ids))
         .order_by(ChainNode.chain_id, ChainNode.position)
     ).all()
     by_chain: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for chain_id, position, node_id in rows:
+    for chain_id, position, node_id, raw_token in rows:
+        if raw_token and _UNSPLIT_GAP_TOKEN_RE.search(_n(raw_token)):
+            continue
         pid = resolved_by_node.get(node_id)
         if pid is not None:
             by_chain[chain_id].append((position, pid))

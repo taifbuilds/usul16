@@ -83,7 +83,7 @@ export const TOOLS = {
   reconstruct_isnad_variants: ["witness_ids", "seed_uid"],
   test_rijal_principle: ["subject", "proposition", "max_examples_per_category"],
   lookup_chain_name: ["name", "limit"],
-  get_narrator_dossier: ["person_id", "name", "max_matches", "include_occurrences_limit", "verbose"],
+  get_narrator_dossier: ["person_id", "name", "max_matches", "include_occurrences_limit", "statement_offset", "statement_limit", "verbose"],
   search_reference_texts: ["query", "source_book_ids", "tiers", "sprints", "actions", "include_mujam", "phrase", "limit"],
   search_library: ["query", "limit", "include_quarantined"],
   get_page: ["page", "volume", "source_book_id", "book_id"],

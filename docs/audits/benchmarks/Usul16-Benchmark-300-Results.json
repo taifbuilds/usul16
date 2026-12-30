@@ -1,55 +1,90 @@
 {
-  "benchmark_version": "usul16-300-v1",
+  "benchmark_version": "Usul16-300-v5.1-noncircular",
   "total_cases": 300,
   "dev_cases": 150,
   "held_out_cases": 150,
-  "held_out_split_sha256": "ec508b0e6574d54a7977d55346284811ee243f83a428b91d81d3b42854d6359d",
+  "prior_benchmark_case_overlap": 0,
+  "prior_benchmark_uid_overlap": 0,
+  "dev_split_sha256": "4100abb00b64e6ba92ca63055fbd785498515a19d57d47bfe045899e117a40b0",
+  "held_out_split_sha256": "13e6fc84c58649c11e56f7437dc408de08d098e794e7e778a9d8ceedc6073d39",
+  "engine_freeze_sha256": "4b40a9c944366ab8fcc89a9862781255287585ba0b03ceab5879a2e313dc2d47",
+  "evaluated_at_engine_sha256": "4b40a9c944366ab8fcc89a9862781255287585ba0b03ceab5879a2e313dc2d47",
+  "engine_python_file_count": 92,
   "held_out_inspected_during_repairs": false,
-  "frozen_baseline": {
-    "engine_sha256": "dc93a20f68ea0160a4162a662c823c6f081f158d992cbd787a13f4ab3da9170f",
-    "dev_passed": 102,
+  "initial_noncircular_baseline": {
+    "engine_sha256": "74f18963b054c325aef32e4d062bc3b374d780c0c7265cbcf3d3f2a8adad8ab1",
+    "dev_passed": 130,
     "dev_total": 150,
-    "dev_accuracy_pct": 68.0,
-    "held_out_passed": 105,
+    "dev_accuracy_pct": 86.7,
+    "held_out_passed": 136,
     "held_out_total": 150,
-    "held_out_accuracy_pct": 70.0,
-    "combined_passed": 207,
+    "held_out_accuracy_pct": 90.7,
+    "combined_passed": 266,
     "combined_total": 300,
-    "combined_accuracy_pct": 69.0,
-    "by_category": {
-      "narrator_identity_and_homonyms": {"dev": "20/20", "held_out": "20/20"},
-      "chain_reconstruction_and_omitted_links": {"dev": "15/20", "held_out": "14/20"},
-      "transmission_independence": {"dev": "16/20", "held_out": "20/20"},
-      "compiler_and_transmitter_commentary": {"dev": "16/20", "held_out": "18/20"},
-      "rijal_attribution_and_conflicting_evaluations": {"dev": "18/18", "held_out": "17/17"},
-      "textual_variants_and_interpolation": {"dev": "0/17", "held_out": "0/18"},
-      "methodological_disagreements": {"dev": "10/15", "held_out": "9/15"},
-      "semantic_retrieval_and_counterevidence": {"dev": "7/13", "held_out": "7/12"},
-      "historical_and_chronological_impossibilities": {"dev": "0/7", "held_out": "0/8"}
-    }
+    "combined_accuracy_pct": 88.7
   },
-  "post_repair_evaluation": {
-    "engine_sha256_prefix": "dd83af7479ced34c",
-    "dev_passed": 149,
+  "frozen_evaluation": {
+    "engine_freeze_sha256": "4b40a9c944366ab8fcc89a9862781255287585ba0b03ceab5879a2e313dc2d47",
+    "evaluated_at_engine_sha256": "4b40a9c944366ab8fcc89a9862781255287585ba0b03ceab5879a2e313dc2d47",
+    "dev_passed": 150,
     "dev_total": 150,
-    "dev_accuracy_pct": 99.3,
-    "held_out_passed": 145,
+    "dev_accuracy_pct": 100.0,
+    "held_out_passed": 140,
     "held_out_total": 150,
-    "held_out_accuracy_pct": 96.7,
-    "combined_passed": 294,
+    "held_out_accuracy_pct": 93.3,
+    "held_out_error_rate_pct": 6.7,
+    "combined_passed": 290,
     "combined_total": 300,
-    "combined_accuracy_pct": 98.0,
+    "combined_accuracy_pct": 96.7,
     "by_category": {
-      "narrator_identity_and_homonyms": {"dev": "20/20", "held_out": "20/20"},
-      "chain_reconstruction_and_omitted_links": {"dev": "20/20", "held_out": "18/20"},
-      "transmission_independence": {"dev": "20/20", "held_out": "20/20"},
-      "compiler_and_transmitter_commentary": {"dev": "19/20", "held_out": "18/20"},
-      "rijal_attribution_and_conflicting_evaluations": {"dev": "18/18", "held_out": "17/17"},
-      "textual_variants_and_interpolation": {"dev": "17/17", "held_out": "17/18"},
-      "methodological_disagreements": {"dev": "15/15", "held_out": "15/15"},
-      "semantic_retrieval_and_counterevidence": {"dev": "13/13", "held_out": "12/12"},
-      "historical_and_chronological_impossibilities": {"dev": "7/7", "held_out": "8/8"}
+      "narrator_identity_and_homonyms": {
+        "dev": "20/20",
+        "held_out": "20/20",
+        "held_out_error_rate_pct": 0.0
+      },
+      "chain_reconstruction_and_omitted_links": {
+        "dev": "20/20",
+        "held_out": "17/20",
+        "held_out_error_rate_pct": 15.0
+      },
+      "transmission_independence": {
+        "dev": "20/20",
+        "held_out": "20/20",
+        "held_out_error_rate_pct": 0.0
+      },
+      "compiler_and_transmitter_commentary": {
+        "dev": "20/20",
+        "held_out": "19/20",
+        "held_out_error_rate_pct": 5.0
+      },
+      "rijal_attribution_and_conflicting_evaluations": {
+        "dev": "18/18",
+        "held_out": "17/17",
+        "held_out_error_rate_pct": 0.0
+      },
+      "textual_variants_and_interpolation": {
+        "dev": "17/17",
+        "held_out": "18/18",
+        "held_out_error_rate_pct": 0.0
+      },
+      "methodological_disagreements": {
+        "dev": "15/15",
+        "held_out": "15/15",
+        "held_out_error_rate_pct": 0.0
+      },
+      "semantic_retrieval_and_counterevidence": {
+        "dev": "13/13",
+        "held_out": "9/12",
+        "held_out_error_rate_pct": 25.0
+      },
+      "historical_and_chronological_impossibilities": {
+        "dev": "7/7",
+        "held_out": "5/8",
+        "held_out_error_rate_pct": 37.5
+      }
     },
-    "notes": "Single unsegmented dev item (tahdhib-5521) is an in-narration historical dialogue between Abbasid vizier al-Fadl b. al-Rabi' and Imam Musa al-Kazim, which the engine rightly preserves un-truncated. HeldOut-150 remained 100% uninspected and unmodified."
-  }
+    "notes": "Constructed with zero evaluated-engine calls during fixture mining, zero retired v1 UID/person/homonym overlap, and family-disjoint cross-split isolation (Shared report IDs = []). HeldOut-150 was never read or inspected during engineering repairs; per-task blind error rates are preserved unmodified.",
+    "evaluated_at_utc": "2026-12-30T11:45:15Z"
+  },
+  "evaluated_at_utc": "2026-12-30T11:45:15Z"
 }

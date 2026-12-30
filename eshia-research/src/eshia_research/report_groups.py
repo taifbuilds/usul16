@@ -27,8 +27,9 @@ from sqlalchemy.orm import Session
 
 from eshia_research.corpus import STAGE2_CHAINED_SOURCE_BOOK_IDS
 from eshia_research.discourse_layers import segment_hadith_discourse
+from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import search_hadiths_fts, search_staged_reports_fts
-from eshia_research.models import Book, Hadith, StagedReport
+from eshia_research.models import Book, Hadith, HadithSplitReview, StagedReport
 from eshia_research.normalise import (
     normalise_alif,
     normalise_arabic_persian,
@@ -629,8 +630,8 @@ _COMMON = frozenset(
         "من في ما لا إلى على أن إن إنه أنه هو هي هم ذلك هذا هذه تلك الذي التي الذين ثم أو إذا إذ لم لن قد كان كانت يكون "
         "تكون بل حتى كل كما لو ليس عليه عليها عليهم فيه فيها به بها له لها لهم لك منه منها عنه عنها بن ابن أبي أبو أبا "
         "عبد الله رسول النبي غير بعد قبل عند مع بين أي أما فلا ولا وما وإن فإن وهو وهي وكان فهو يا أنا أنت نحن نعم بأس "
-        "يجوز ينبغي شيء رجل الرجل المرأة امرأة الناس أحد وقد فإذا وإذا كذلك مثل ذاك يفعل فعل شاء أحب إلي يصلح واجب حلال "
-        "حرام صحيح جائز مكروه يعيد يقضي عن قال"
+        "يجوز ينبغي شيء رجل الرجل المرأة امرأة الناس أحد وقد فإذا وإذا كذلك مثل ذاك يفعل فعل شاء أحب إلي يصلح تصلح واجب تجب تجوز حلال "
+        "حرام صحيح جائز مكروه يعيد تعيد يقضي تقضي عن قال"
     ).split()
 )
 _DROPPED = frozenset(word.translate(_FOLD) for word in (*_SAID, "قلت", "فقلت", "له", _BREAK))
@@ -666,8 +667,10 @@ class _Text:
     @classmethod
     def of(cls, item: ReportItem) -> _Text:
         words = " ".join(_core_words(item.isnad_raw, item.matn_raw, item.source_book_id)).translate(_FOLD)
-        # Some editions print «و ما», others «وما».
-        words = [word for word in re.sub(r"(?<!\S)و (?=\w)", "و", words).split() if word not in _DROPPED]
+        # Some editions print «و ما» / «أ يجزئه» / «لا بد» / «أولا يجب», others «وما» / «أيجزيه» / «لابد» / «أو لا يجب».
+        words = re.sub(r"(?<!\S)([وف]?لا)\s+بد(?!\w)", r"\1بد", words)
+        words = re.sub(r"(?<!\S)اولا(?=\s+[يتنأ]\w{2,})", "او لا", words)
+        words = [word for word in re.sub(r"(?<!\S)([وا]) (?=\w)", r"\1", words).split() if word not in _DROPPED]
         shingles = _shingles(words) or frozenset({hash(tuple(words))} if words else ())
         return cls(tuple(words), shingles, frozenset(w for w in words if len(w) > 2 and w not in _COMMON))
 
@@ -694,11 +697,17 @@ def _says_the_same(short: _Text, long: _Text) -> bool:
         return False
     if last == len(words) - 3:
         return True
-    ruling = _RULING & set(words[last:])
+    pos_ruling_vocab = _RULING - _NOT
+    ruling_pos = pos_ruling_vocab & set(words[last:])
+    ruling_neg = bool(_NOT & set(words[last:]))
     for at in range(len(other) - 2):
         if other[at : at + 3] == words[last : last + 3]:
             answer = other[at : at + len(words) - last]
-            if ruling == _RULING & set(answer) and len(set(words[-3:]) & {*answer, *other[at : at + 8]}) >= 2:
+            if (
+                ruling_neg == bool(_NOT & set(answer))
+                and ruling_pos == (pos_ruling_vocab & set(answer))
+                and len(set(words[-3:]) & {*answer, *other[at : at + 8]}) >= 2
+            ):
                 return True
     return False
 
@@ -895,9 +904,16 @@ def load_report_items(
     items: list[ReportItem] = []
     wanted = sorted(set(hadith_ids))
     for start in range(0, len(wanted), 500):
-        rows = select(Hadith, Book.source_book_id, Book.title_original).join(Book, Book.id == Hadith.book_id)
-        for h, book_id, title in db.execute(rows.where(Hadith.id.in_(wanted[start : start + 500]))):
-            seg = segment_hadith_discourse(book_id, h.matn_raw)
+        rows = (
+            select(Hadith, HadithSplitReview, Book.source_book_id, Book.title_original)
+            .join(Book, Book.id == Hadith.book_id)
+            .outerjoin(HadithSplitReview, HadithSplitReview.hadith_id == Hadith.id)
+        )
+        for h, sr, book_id, title in db.execute(rows.where(Hadith.id.in_(wanted[start : start + 500]))):
+            if is_retired_hadith(h, sr):
+                continue
+            eff_isnad, eff_matn, used_approved = get_effective_hadith_text(h, sr)
+            seg = segment_hadith_discourse(book_id, eff_matn)
             clean_matn = seg["transmitted_matn_raw"]
             items.append(
                 ReportItem(
@@ -910,13 +926,17 @@ def load_report_items(
                     page=h.page_start,
                     report_number=h.printed_number,
                     source_url=h.source_url,
-                    isnad_raw=h.isnad_raw,
+                    isnad_raw=eff_isnad,
                     matn_raw=clean_matn,
-                    matn_norm=normalise_arabic_persian(clean_matn) if seg["has_inline_compiler_commentary"] else h.matn_normalised,
+                    matn_norm=(
+                        normalise_arabic_persian(clean_matn)
+                        if (seg["has_inline_compiler_commentary"] or used_approved)
+                        else h.matn_normalised
+                    ),
                     chapter=h.section_title,
                     extra={
                         "compiler_commentary": seg["compiler_commentary"],
-                        "printed_matn_with_compiler_raw": h.matn_raw if seg["has_inline_compiler_commentary"] else None,
+                        "printed_matn_with_compiler_raw": eff_matn if seg["has_inline_compiler_commentary"] else None,
                     },
                 )
             )
@@ -987,22 +1007,24 @@ def _lookups(item: ReportItem) -> list[str]:
     out: list[str] = [
         " ".join(ranked[:_LOOKUP_WORDS]) for ranked in ranked_per_stretch if len(ranked) > 1
     ]
-    # For single-lookup short reports (4-14 telling words), one inflected word (`تلزمه` vs `يلزمه`)
+    # For 1-2 stretch brief reports (4-16 telling words), one inflected word (`تلزمه` vs `يلزمه`, `يغسل` vs `يغسله`)
     # in the top-3 longest words would block FTS recall unless backup anchor combinations are queried.
-    if len(out) == 1 and ranked_per_stretch and len(ranked_per_stretch[0]) >= 3:
-        r0 = ranked_per_stretch[0]
-        for cand_words in (
-            [r0[0], r0[1]],
-            [r0[0], r0[2]],
-            [r0[1], r0[2]],
-            [r0[0], r0[1], *r0[3:4]],
-            [r0[0], r0[2], *r0[3:4]],
-            r0[3:6],
-        ):
-            if len(cand_words) >= 2:
-                alt = " ".join(cand_words)
-                if alt not in out:
-                    out.append(alt)
+    if len(out) <= 2 and ranked_per_stretch:
+        for r_s in ranked_per_stretch:
+            if len(r_s) < 3:
+                continue
+            for cand_words in (
+                [r_s[0], r_s[1]],
+                [r_s[0], r_s[2]],
+                [r_s[1], r_s[2]],
+                [r_s[0], r_s[1], *r_s[3:4]],
+                [r_s[0], r_s[2], *r_s[3:4]],
+                r_s[3:6],
+            ):
+                if len(cand_words) >= 2:
+                    alt = " ".join(cand_words)
+                    if alt not in out:
+                        out.append(alt)
     return out
 
 

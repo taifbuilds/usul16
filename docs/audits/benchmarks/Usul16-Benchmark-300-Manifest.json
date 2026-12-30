@@ -1,12 +1,14 @@
 {
-  "benchmark_version": "Usul16-300-v1",
+  "benchmark_version": "Usul16-300-v5.1-noncircular",
   "total_cases": 300,
   "dev_cases": 150,
   "held_out_cases": 150,
-  "engine_freeze_sha256": "dc93a20f68ea0160a4162a662c823c6f081f158d992cbd787a13f4ab3da9170f",
-  "engine_python_file_count": 90,
-  "dev_split_sha256": "8c14aefafa2d974318cd3f4ed17fbe5e1c46228381134275bb1bbc136f940dbf",
-  "held_out_split_sha256": "ec508b0e6574d54a7977d55346284811ee243f83a428b91d81d3b42854d6359d",
+  "prior_benchmark_case_overlap": 0,
+  "prior_benchmark_uid_overlap": 0,
+  "engine_freeze_sha256": "4b40a9c944366ab8fcc89a9862781255287585ba0b03ceab5879a2e313dc2d47",
+  "engine_python_file_count": 92,
+  "dev_split_sha256": "4100abb00b64e6ba92ca63055fbd785498515a19d57d47bfe045899e117a40b0",
+  "held_out_split_sha256": "13e6fc84c58649c11e56f7437dc408de08d098e794e7e778a9d8ceedc6073d39",
   "categories": {
     "narrator_identity_and_homonyms": {
       "total": 40,

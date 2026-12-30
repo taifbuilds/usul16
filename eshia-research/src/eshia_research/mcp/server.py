@@ -358,6 +358,8 @@ def get_narrator_dossier(
     name: str | None = None,
     max_matches: int = 10,
     include_occurrences_limit: int = 15,
+    statement_offset: int = 0,
+    statement_limit: int = 60,
     verbose: bool = False,
     *,
     db: Session | None = None,
@@ -374,6 +376,8 @@ def get_narrator_dossier(
             name=name,
             max_matches=max_matches,
             include_occurrences_limit=include_occurrences_limit,
+            statement_offset=statement_offset,
+            statement_limit=statement_limit,
             verbose=verbose,
         )
 

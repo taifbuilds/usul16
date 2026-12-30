@@ -267,21 +267,33 @@ def _hadiths_fts_has_compiler_col(db: Session) -> bool:
 def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
     has_udf = _register_sqlite_norm_udf(db)
     sec_expr = "norm_ar(COALESCE(h.section_title, ''))" if has_udf else "COALESCE(h.section_title, '')"
+    eff_matn_raw_sql = (
+        "CASE WHEN sr.review_status = 'approved' AND sr.approved_matn_raw IS NOT NULL "
+        "THEN sr.approved_matn_raw ELSE COALESCE(h.matn_raw, h.full_text_raw, '') END"
+    )
+    eff_isnad_norm_sql = (
+        "CASE WHEN sr.review_status = 'approved' "
+        "THEN norm_ar(COALESCE(sr.approved_isnad_raw, '')) "
+        "ELSE COALESCE(h.isnad_normalised, '') END"
+        if has_udf
+        else "CASE WHEN sr.review_status = 'approved' THEN COALESCE(sr.approved_isnad_raw, '') ELSE COALESCE(h.isnad_normalised, '') END"
+    )
     matn_expr = (
-        "transmitted_matn_norm_ar(b.source_book_id, COALESCE(h.matn_raw, h.full_text_raw, ''))"
+        f"transmitted_matn_norm_ar(b.source_book_id, {eff_matn_raw_sql})"
         if has_udf
         else "COALESCE(h.matn_normalised, h.full_text_normalised, '')"
     )
     comp_expr = (
-        "compiler_commentary_norm_ar(b.source_book_id, COALESCE(h.matn_raw, ''))"
+        f"compiler_commentary_norm_ar(b.source_book_id, {eff_matn_raw_sql})"
         if has_udf
         else "''"
     )
-    db.execute(text(f"DROP TABLE IF EXISTS {FTS_HADITHS_TABLE}"))
+    shadow = f"{FTS_HADITHS_TABLE}__building"
+    db.execute(text(f"DROP TABLE IF EXISTS {shadow}"))
     db.execute(
         text(
             f"""
-            CREATE VIRTUAL TABLE {FTS_HADITHS_TABLE} USING fts5(
+            CREATE VIRTUAL TABLE {shadow} USING fts5(
                 hadith_id UNINDEXED,
                 public_id UNINDEXED,
                 source_book_id UNINDEXED,
@@ -294,30 +306,58 @@ def _recreate_hadiths_fts(db: Session, *, batch_size: int = 5000) -> int:
             """
         )
     )
-    db.execute(
-        text(
-            f"""
-            INSERT INTO {FTS_HADITHS_TABLE} (
-                hadith_id, public_id, source_book_id, isnad_norm, matn_norm, section_norm, compiler_norm
+    try:
+        db.execute(
+            text(
+                f"""
+                INSERT INTO {shadow} (
+                    hadith_id, public_id, source_book_id, isnad_norm, matn_norm, section_norm, compiler_norm
+                )
+                SELECT
+                    h.id,
+                    h.public_id,
+                    b.source_book_id,
+                    {eff_isnad_norm_sql},
+                    {matn_expr},
+                    {sec_expr},
+                    {comp_expr}
+                FROM hadiths h
+                JOIN books b ON b.id = h.book_id
+                LEFT JOIN hadith_split_reviews sr ON sr.hadith_id = h.id
+                WHERE COALESCE(h.review_status, '') != :rejected
+                  AND COALESCE(sr.review_status, '') != 'rejected'
+                """
+            ),
+            {"rejected": _REJECTED_HADITH_STATUS},
+        )
+        eligible_count = int(
+            db.execute(
+                text(
+                    """
+                    SELECT count(*)
+                    FROM hadiths h
+                    JOIN books b ON b.id = h.book_id
+                    LEFT JOIN hadith_split_reviews sr ON sr.hadith_id = h.id
+                    WHERE COALESCE(h.review_status, '') != :rejected
+                      AND COALESCE(sr.review_status, '') != 'rejected'
+                    """
+                ),
+                {"rejected": _REJECTED_HADITH_STATUS},
+            ).scalar()
+            or 0
+        )
+        count = int(
+            db.execute(text(f"SELECT count(*) FROM {shadow}")).scalar() or 0
+        )
+        if (eligible_count > 0 and count <= 0) or count != eligible_count:
+            raise RuntimeError(
+                f"Shadow FTS rebuild row-count mismatch: shadow={count}, eligible={eligible_count}; aborting swap."
             )
-            SELECT
-                h.id,
-                h.public_id,
-                b.source_book_id,
-                COALESCE(h.isnad_normalised, ''),
-                {matn_expr},
-                {sec_expr},
-                {comp_expr}
-            FROM hadiths h
-            JOIN books b ON b.id = h.book_id
-            WHERE COALESCE(h.review_status, '') != :rejected
-            """
-        ),
-        {"rejected": _REJECTED_HADITH_STATUS},
-    )
-    count = int(
-        db.execute(text(f"SELECT count(*) FROM {FTS_HADITHS_TABLE}")).scalar() or 0
-    )
+        db.execute(text(f"DROP TABLE IF EXISTS {FTS_HADITHS_TABLE}"))
+        db.execute(text(f"ALTER TABLE {shadow} RENAME TO {FTS_HADITHS_TABLE}"))
+    except Exception:
+        db.execute(text(f"DROP TABLE IF EXISTS {shadow}"))
+        raise
     _ = batch_size
     return count
 

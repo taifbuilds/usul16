@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import json
 import logging
+import sys
 import threading
 import zlib
 from collections import OrderedDict
@@ -153,15 +154,30 @@ def query_topic_hadiths(
 
 
 def _full_topic(**arguments: Any) -> dict[str, Any]:
-    return server.query_topic_hadiths(**arguments, max_groups_returned=2000)
+    return server.query_topic_hadiths(**arguments, max_groups_returned=sys.maxsize)
 
 
 def _topic_page(result: dict[str, Any], *, group_offset: int, max_groups_returned: int) -> dict[str, Any]:
     if result.get("status") != "ok":
         return result
-    page = result["hadith_groups"][group_offset : group_offset + max_groups_returned]
-    result["coverage_ledger"]["deduplication"].update(group_offset=group_offset, groups_returned=len(page))
-    return {**result, "hadith_groups": page}
+    all_groups = result["hadith_groups"]
+    page = list(all_groups[group_offset : group_offset + max_groups_returned])
+    next_offset = (
+        group_offset + len(page)
+        if (group_offset + len(page)) < len(all_groups)
+        else None
+    )
+    dedup = {
+        **result["coverage_ledger"]["deduplication"],
+        "group_offset": group_offset,
+        "groups_returned": len(page),
+        "next_group_offset": next_offset,
+    }
+    return {
+        **result,
+        "coverage_ledger": {**result["coverage_ledger"], "deduplication": dedup},
+        "hadith_groups": page,
+    }
 
 
 def list_corpus_books(
@@ -348,6 +364,12 @@ def get_narrator_dossier(
     include_occurrences_limit: Annotated[
         int, Field(ge=0, le=100, description="How many of his places in the chains to list.")
     ] = 15,
+    statement_offset: Annotated[
+        int, Field(ge=0, description="Zero-based offset into `statements_side_by_side` for paging large dossiers.")
+    ] = 0,
+    statement_limit: Annotated[
+        int, Field(ge=1, le=200, description="Maximum `statements_side_by_side` rows returned on this page.")
+    ] = 60,
     verbose: Annotated[bool, Field(description="Longer Mu'jam text and every external witness. Several times larger.")] = False,
 ) -> dict[str, Any]:
     """Everything the rijal books say of one narrator, side by side and verbatim: al-Najashi, al-Tusi (Rijal and Fihrist), al-Kashshi, Ibn al-Ghada'iri (disputed attribution), al-'Allama al-Hilli and al-Khu'i's Mu'jam, with his generation, other names, kin and places in the chains. Report conflicting verdicts as conflicting. An absent verdict means only that these books hold none."""
@@ -356,6 +378,8 @@ def get_narrator_dossier(
         name=name,
         max_matches=max_matches,
         include_occurrences_limit=include_occurrences_limit,
+        statement_offset=statement_offset,
+        statement_limit=statement_limit,
         verbose=verbose,
     )
 
@@ -712,11 +736,34 @@ def fit(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
         shortened.setdefault(path, {"kept": 0, "of": len(items)})["kept"] = keep
         del items[keep:]
         size = len(_dump(result))
+
+    # Synchronize pagination cursors whenever top-level paged lists are shortened
+    # so advancing by `next_group_offset` / `next_statement_offset` never skips records.
+    if "hadith_groups" in shortened and isinstance(result.get("coverage_ledger"), dict):
+        dedup = result["coverage_ledger"].get("deduplication")
+        if isinstance(dedup, dict):
+            kept_cnt = len(result.get("hadith_groups") or [])
+            cur_off = int(dedup.get("group_offset") or 0)
+            total_u = int(dedup.get("unique_hadith_groups") or (cur_off + shortened["hadith_groups"]["of"]))
+            dedup["groups_returned"] = kept_cnt
+            dedup["next_group_offset"] = (
+                cur_off + kept_cnt if (cur_off + kept_cnt) < total_u else None
+            )
+    if "statements_side_by_side" in shortened and isinstance(result.get("statements_pagination"), dict):
+        spag = result["statements_pagination"]
+        kept_st = len(result.get("statements_side_by_side") or [])
+        st_off = int(spag.get("statement_offset") or 0)
+        st_tot = int(spag.get("total_statements") or (st_off + shortened["statements_side_by_side"]["of"]))
+        spag["returned_statements"] = kept_st
+        spag["next_statement_offset"] = (
+            st_off + kept_st if (st_off + kept_st) < st_tot else None
+        )
+
     return {
         "shortened": {
             "note": (
                 "The answer was too long for one message, so these lists were cut from the end. Counts elsewhere "
-                "describe the full result. Ask for a further page or narrow the call to see the rest."
+                "describe the full result, and pagination `next_*_offset` fields reflect what was actually returned."
             ),
             "lists": dict(sorted(shortened.items(), key=lambda entry: -entry[1]["of"])[:20]),
         },
