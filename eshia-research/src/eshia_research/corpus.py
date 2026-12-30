@@ -273,6 +273,41 @@ SUNNI_RIJAL_SOURCE_BOOK_IDS = (
     "40173",  # al-Isaba (Ibn Hajar)
 )
 
+BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"
+
+# All 102 segmented Stage-2 hadith & classical report collections in `staged_reports`
+# (45 Tier 1B/1C chained classical collections + 57 segmented collections/compendia).
+SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS: tuple[str, ...] = (
+    "10050", "10107", "10112", "10267", "10412", "10414", "10419", "10565",
+    "11001", "11012", "11013", "11015", "11025", "12008", "12013", "12015",
+    "12024", "12538", "13244", "14032", "15015", "15032", "15033", "15035",
+    "15046", "15047", "15052", "15056", "15078", "15084", "15101", "15102",
+    "15107", "15126", "15136", "15139", "15151", "15165", "15191", "15197",
+    "15213", "15220", "15224", "15226", "15235", "15249", "15253", "15254",
+    "15255", "15257", "15269", "15339", "16007", "16013", "16028", "16045",
+    "16054", "16063", "16066", "27013", "27025", "27033", "27035", "27036",
+    "27040", "27041", "27045", "27046", "27047", "27049", "27083", "27170",
+    "27186", "27197", "27725", "27788", "70349", "71401", "71404", "71405",
+    "71423", "71525", "71542", "71546", "71551", "71561", "71576", "71659",
+    "71660", "71664", "86022", "86423", "86532", "86593", "86666", "86698",
+    "86805", "86827", "86840", "86907", "ab:4860", "sayyari:qiraat",
+)
+
+ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS: tuple[str, ...] = (
+    *CANONICAL_FOUR_BOOK_SOURCE_IDS,
+    BIHAR_DAR_IHYA_SOURCE_BOOK_ID,
+    *SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS,
+)
+
+_SEGMENTED_STAGED_SET = frozenset(SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS)
+
+# Non-hadith reference books (rijal spine, kalam/usul treatises, qira'at grammars)
+# remain isolated from the public hadith library catalogue, whereas all 107
+# segmented hadith collections are published with clickable chains & lineage.
+NON_PUBLIC_STAGED_REFERENCE_SOURCE_BOOK_IDS: tuple[str, ...] = tuple(
+    sid for sid in STAGED_AUDIT_SOURCE_BOOK_IDS if sid not in _SEGMENTED_STAGED_SET
+)
+
 # Every source id hidden from readers, for whatever reason. The catalogue, the
 # book pages, search and the stat tiles must all agree: a book the catalogue
 # refuses to list should not be reachable by searching for it either.
@@ -280,11 +315,9 @@ HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS = (
     *CATALOG_EXCLUDED_SOURCE_BOOK_IDS,
     *UNPUBLISHED_SOURCE_BOOK_IDS,
     *EXTERNAL_RIJAL_SOURCE_BOOK_IDS,
-    *STAGED_AUDIT_SOURCE_BOOK_IDS,
+    *NON_PUBLIC_STAGED_REFERENCE_SOURCE_BOOK_IDS,
     *SUNNI_RIJAL_SOURCE_BOOK_IDS,
 )
-
-BIHAR_DAR_IHYA_SOURCE_BOOK_ID = "71860"
 
 # Quarantined works excluded by default from audit_claim_cluster, MCP search_library,
 # and full-corpus forensic sweeps unless `include_quarantined=True` is explicitly set.

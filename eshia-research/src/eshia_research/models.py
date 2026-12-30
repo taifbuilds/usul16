@@ -1459,3 +1459,114 @@ class StagedChainNode(Base):
 
     staged_chain: Mapped["StagedChain"] = relationship(back_populates="nodes")
     resolved_person: Mapped["Person | None"] = relationship()
+
+
+class StagedChainProvenance(Base):
+    """Additive v6 metadata sidecar for `StagedChain` preserving zero ALTER drift."""
+
+    __tablename__ = "staged_chain_provenance"
+
+    staged_chain_id: Mapped[int] = mapped_column(
+        ForeignKey("staged_chains.id", ondelete="CASCADE"), primary_key=True
+    )
+    route_group_id: Mapped[int] = mapped_column(Integer, default=0)
+    parser_version: Mapped[str] = mapped_column(String(32), default="isnad_v6")
+    flags: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    declared_sigla_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class ReportRegistry(Base):
+    """Unified v6 registry of all 351,596 segmented reports across `hadiths` & `staged_reports`."""
+
+    __tablename__ = "report_registry"
+    __table_args__ = (
+        UniqueConstraint("store", "record_id", name="uq_report_registry_store_record"),
+        Index("ix_report_registry_book_seq", "book_id", "volume", "page_start"),
+    )
+
+    public_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    store: Mapped[str] = mapped_column(String(16), index=True)  # hadith | staged
+    record_id: Mapped[int] = mapped_column(Integer, index=True)
+    book_id: Mapped[int] = mapped_column(ForeignKey("books.id"), index=True)
+    source_book_id: Mapped[str] = mapped_column(String(64), index=True)
+    tier: Mapped[str] = mapped_column(String(16), index=True)
+    layer: Mapped[str] = mapped_column(String(32), default="primary_text", index=True)
+    compiler_death_ah: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    volume: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page_start: Mapped[int] = mapped_column(Integer)
+    page_end: Mapped[int] = mapped_column(Integer)
+    printed_number: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    is_retired: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    redirect_public_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    is_primary_eligible: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    # chained | context_attributed | no_printed_chain | editorial | retired
+    chain_disposition: Mapped[str] = mapped_column(String(32), default="no_printed_chain", index=True)
+    declared_sigla_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class ReportContextAssertion(Base):
+    """Auditable context-derived assertions kept separate from literal printed `ChainNode`s.
+
+    Covers:
+    - Terminal Ma'sum interlocutor/speaker extracted from opening dialogue frame of `matn_raw`
+      (`heard_from`, `addressed_to`, `reported_action`, `quoted_speaker`, `previous_imam`).
+    - Cross-report ta'liq back-references (`عنه` -> `inherited_prefix`, `بهذا الإسناد` -> `inherited_chain`).
+    - Inherited source siglum (`ومنه` in Bihar -> `inherited_source_book`).
+    """
+
+    __tablename__ = "report_context_assertions"
+    __table_args__ = (
+        Index("ix_context_assertions_uid_chain", "report_uid", "chain_number"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    report_uid: Mapped[str] = mapped_column(String(128), index=True)
+    chain_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    node_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    route_origin: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    assertion_kind: Mapped[str] = mapped_column(String(32), index=True)
+    evidence_field: Mapped[str] = mapped_column(String(32))
+    span_start: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    span_end: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evidence_raw: Mapped[str | None] = mapped_column(Text, nullable=True)
+    antecedent_uid: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    antecedent_chain_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    person_id: Mapped[int | None] = mapped_column(
+        ForeignKey("persons.id"), nullable=True, index=True
+    )
+    candidate_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    inherited_person_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    resolved_source_book_ids_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    rule_id: Mapped[str] = mapped_column(String(64))
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    status: Mapped[str] = mapped_column(String(32), default="resolved", index=True)
+    parser_version: Mapped[str] = mapped_column(String(32), default="context_v6")
+
+
+class ReportLineageLink(Base):
+    """Cross-book quotation, primary parallel, and internal repeat edges across 351,596 reports.
+
+    - `quotes_source`: directed edge `src_uid` (quoting compendium/work) -> `dst_uid` (quoted earlier source).
+    - `parallel_primary`: canonically ordered (`src_uid < dst_uid`) edge between two primary-eligible works.
+    - `internal_repeat`: canonically ordered (`src_uid < dst_uid`) duplicate/repeat within the same book.
+    """
+
+    __tablename__ = "report_lineage_links"
+    __table_args__ = (
+        Index("ix_lineage_out", "src_uid", "kind", "score"),
+        Index("ix_lineage_in", "dst_uid", "kind", "score"),
+        Index("ix_lineage_book_out", "src_book_id", "kind", "dst_book_id"),
+        Index("ix_lineage_book_in", "dst_book_id", "kind", "src_book_id"),
+    )
+
+    src_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    dst_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    score: Mapped[int] = mapped_column(Integer, index=True)  # 0..1000
+    containment: Mapped[float] = mapped_column(Float, default=0.0)
+    match_method: Mapped[str] = mapped_column(String(64))
+    src_book_id: Mapped[int] = mapped_column(Integer, index=True)
+    dst_book_id: Mapped[int] = mapped_column(Integer, index=True)
+    evidence_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    build_id: Mapped[int] = mapped_column(Integer, default=1)
+

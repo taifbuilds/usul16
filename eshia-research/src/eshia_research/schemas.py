@@ -52,6 +52,13 @@ class BookRead(BaseModel):
     has_content: bool
     created_at: dt.datetime
     updated_at: dt.datetime
+    segmented_hadith_count: int = 0
+    chained_hadith_count: int = 0
+    resolved_node_count: int = 0
+    total_human_node_count: int = 0
+    incoming_quote_count: int = 0
+    outgoing_quote_count: int = 0
+    corpus_tier: str | None = None
 
 
 class BookSummary(BaseModel):
@@ -65,6 +72,11 @@ class BookSummary(BaseModel):
     source_url: str
     volume_count: int | None
     has_content: bool
+    segmented_hadith_count: int = 0
+    chained_hadith_count: int = 0
+    incoming_quote_count: int = 0
+    outgoing_quote_count: int = 0
+    corpus_tier: str | None = None
 
 
 class PageIndexEntry(BaseModel):
@@ -226,6 +238,79 @@ class ThaqalaynChapterSummary(BaseModel):
     number_max: int | None = None
 
 
+class LineagePeerSummaryRead(BaseModel):
+    public_id: str
+    book_id: int
+    source_book_id: str
+    book_title_ar: str
+    volume_start: int | None = None
+    page_start: int
+    page_end: int
+    printed_number: str | None = None
+    kind: Literal["quotes_source", "quoted_by", "parallel_primary", "internal_repeat"]
+    score: int
+    containment: float
+    match_method: str
+    cited_siglum: str | None = None
+    matn_excerpt_ar: str | None = None
+
+
+class HadithLineageSummaryRead(BaseModel):
+    quoted_from_count: int = 0
+    quoted_in_count: int = 0
+    parallel_primary_count: int = 0
+    internal_repeat_count: int = 0
+    quoted_from_top: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    quoted_in_top: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    parallels_top: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    unresolved_cited_sources: list[str] = Field(default_factory=list)
+
+
+class HadithLineageRead(BaseModel):
+    public_id: str
+    is_derivative_compendium: bool = False
+    declared_sources: list[str] = Field(default_factory=list)
+    quoted_from: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    quoted_in: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    parallel_primary: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    internal_repeats: list[LineagePeerSummaryRead] = Field(default_factory=list)
+    quoted_from_total: int = 0
+    quoted_in_total: int = 0
+    parallel_primary_total: int = 0
+    internal_repeats_total: int = 0
+
+
+class BookLineagePeerBookCountRead(BaseModel):
+    book_id: int
+    source_book_id: str
+    title_original: str
+    link_count: int
+
+
+class BookHadithStatsRead(BaseModel):
+    book_id: int
+    source_book_id: str
+    title_original: str
+    corpus_tier: str
+    is_derivative_compendium: bool = False
+    segmented_hadith_count: int = 0
+    chained_hadith_count: int = 0
+    context_attributed_count: int = 0
+    no_printed_chain_count: int = 0
+    total_chains_count: int = 0
+    total_human_nodes: int = 0
+    resolved_human_nodes: int = 0
+    ambiguous_human_nodes: int = 0
+    unresolved_human_nodes: int = 0
+    quoted_from_total: int = 0
+    quoted_in_total: int = 0
+    parallel_primary_total: int = 0
+    internal_repeat_total: int = 0
+    top_quoted_sources: list[BookLineagePeerBookCountRead] = Field(default_factory=list)
+    top_quoting_collections: list[BookLineagePeerBookCountRead] = Field(default_factory=list)
+    top_parallel_collections: list[BookLineagePeerBookCountRead] = Field(default_factory=list)
+
+
 class HadithRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -245,6 +330,7 @@ class HadithRead(BaseModel):
     full_text_raw: str
     isnad_raw: str | None
     matn_raw: str
+    matn_clean: str | None = None
     footnotes_json: list[HadithFootnote] | None = Field(
         default=None, serialization_alias="footnotes"
     )
@@ -257,12 +343,16 @@ class HadithRead(BaseModel):
     gradings: list[HadithGradingRead] | None = None
     topics: list[HadithTopicRead] = Field(default_factory=list)
     commentaries: list[HadithCommentarySummaryRead] = Field(default_factory=list)
+    declared_sources: list[str] = Field(default_factory=list)
+    is_derivative_compendium: bool = False
+    lineage_summary: HadithLineageSummaryRead | None = None
 
 
 class NarratorSummaryRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    profile_id: str | None = None
     canonical_name_ar: str
     canonical_name_en: str | None
     kunya: str | None
@@ -286,12 +376,13 @@ class ChainNodeCandidateRead(BaseModel):
 class PersonRef(BaseModel):
     """A resolved historical person (Tamyiz Engine), with its generation.
 
-    `narrator_id` points at the underlying Mu'jam narrator entry when the
-    person was seeded from one, so the UI can reuse the existing narrator page.
-    Latent (nasab-only) and Ma'sum persons have no narrator_id.
+    `profile_id` (`p-{id}`) always links to a canonical Person profile on
+    `/narrators/p-{id}`, covering all 28,560 Persons including the 14 Ma'sumin
+    and non-Mu'jam entries. `narrator_id` is retained when mapped.
     """
 
     id: int
+    profile_id: str | None = None
     canonical_name_ar: str
     kind: str
     narrator_id: int | None = None
@@ -455,6 +546,22 @@ class ChainNodeRead(BaseModel):
     person_resolution: NodePersonResolution | None = None
 
 
+class ContextAssertionRead(BaseModel):
+    assertion_kind: str
+    evidence_field: str
+    evidence_raw: str | None = None
+    node_position: int | None = None
+    antecedent_uid: str | None = None
+    antecedent_chain_number: int | None = None
+    person: PersonRef | None = None
+    candidates: list[PersonRef] = Field(default_factory=list)
+    inherited_persons: list[PersonRef] = Field(default_factory=list)
+    resolved_source_book_ids: list[str] = Field(default_factory=list)
+    rule_id: str
+    confidence: float = 1.0
+    status: str = "resolved"
+
+
 class ChainRead(BaseModel):
     id: int
     chain_number: int
@@ -464,12 +571,16 @@ class ChainRead(BaseModel):
     flags: str | None
     review_status: str
     nodes: list[ChainNodeRead]
+    context_assertions: list[ContextAssertionRead] = Field(default_factory=list)
 
 
 class HadithChainsRead(BaseModel):
     hadith_id: int
     public_id: str
     chains: list[ChainRead]
+    report_context_assertions: list[ContextAssertionRead] = Field(default_factory=list)
+    declared_sources: list[str] = Field(default_factory=list)
+    is_derivative_compendium: bool = False
 
 
 class NarratorAliasRead(BaseModel):
@@ -599,6 +710,11 @@ class NarratorTransmissionEdgesRead(BaseModel):
 
 
 class NarratorDetailRead(NarratorSummaryRead):
+    person_id: int | None = None
+    person_kind: str | None = None
+    person_origin: str | None = None
+    primary_appearances_total: int = 0
+    secondary_appearances_total: int = 0
     aliases: list[NarratorAliasRead]
     rijal_entries: list[RijalEntryRead]
     statements: list[RijalStatementRead]

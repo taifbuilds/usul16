@@ -126,11 +126,15 @@ def _seed_person(
 
 
 def test_sprint3_books_hidden_from_public_and_ayyashi_excluded_from_stage2():
+    from eshia_research.corpus import ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS
+
     assert len(SPRINT3_TIER1B_SOURCE_BOOK_IDS) == 21
     assert len(STAGE2_CHAINED_SOURCE_BOOK_IDS) == 45
     assert "12013" not in STAGE2_CHAINED_SOURCE_BOOK_IDS
+    assert len(ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS) == 107
     for sid in SPRINT3_TIER1B_SOURCE_BOOK_IDS:
-        assert sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+        assert sid in ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS
+        assert sid not in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
 
 
 def test_quarantine_excluded_by_default_in_search_library_and_audit_cluster():

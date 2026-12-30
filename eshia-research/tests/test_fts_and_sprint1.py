@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from eshia_research.corpus import (
     HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS,
+    NON_PUBLIC_STAGED_REFERENCE_SOURCE_BOOK_IDS,
+    SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS,
     SPRINT1_KALAM_USUL_SOURCE_BOOK_IDS,
     SPRINT1_RIJAL_SPINE_SOURCE_BOOK_IDS,
     SPRINT2_AUDIT_SOURCE_BOOK_IDS,
@@ -206,15 +208,17 @@ def fts_db() -> Session:
 
 
 def test_sprint1_books_are_excluded_from_public_catalog(fts_db: Session) -> None:
-    for sid in STAGED_AUDIT_SOURCE_BOOK_IDS:
+    for sid in NON_PUBLIC_STAGED_REFERENCE_SOURCE_BOOK_IDS:
         assert sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+    for sid in SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS:
+        assert sid not in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
 
     public_books = list(fts_db.scalars(select(Book).where(*public_catalog_filters())))
     assert [b.source_book_id for b in public_books] == ["11005"]
 
     # Public search must not leak staged Sprint 1 reference books
     hits = search_pages(fts_db, "بصائر الدرجات")
-    assert all(h.book.source_book_id not in STAGED_AUDIT_SOURCE_BOOK_IDS for h in hits)
+    assert all(h.book.source_book_id not in NON_PUBLIC_STAGED_REFERENCE_SOURCE_BOOK_IDS for h in hits)
     assert len(hits) == 0
 
 
@@ -277,7 +281,11 @@ def test_manifest_selection_and_crawler_safety_guards() -> None:
     for forbidden in ("86543", "10890", "12021", "14035", "86650", "27044", "12021"):
         assert forbidden not in s2_ids
     assert all(r["action"] != "HOLD" for r in s2)
-    assert all(sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS for sid in SPRINT2_AUDIT_SOURCE_BOOK_IDS)
+    assert all(
+        sid in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+        for sid in SPRINT2_AUDIT_SOURCE_BOOK_IDS
+        if sid not in SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS
+    )
 
     # Unit 0 discovery from select + hrefs
     sample_html = """
