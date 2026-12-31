@@ -37,6 +37,7 @@ from eshia_research.fts import (
     search_hadiths_fts,
     search_pages_fts,
 )
+from eshia_research.witness_eligibility import is_primary_witness_eligible
 from eshia_research.models import (
     Book,
     BookAuthor,
@@ -1175,14 +1176,17 @@ def _build_hadith_methodology_comparison(
             if nd.get("node_type") == "imam":
                 continue
             tnorm = " ".join(normalise_arabic_persian(nd.get("raw_token") or "").split())
-            if idx <= 1 and tnorm in (
-                normalise_arabic_persian("عدة من أصحابنا"),
-                normalise_arabic_persian("عنه"),
-                normalise_arabic_persian("وعنه"),
+            if (
+                idx <= 1
+                and tnorm == normalise_arabic_persian("عدة من أصحابنا")
+                and any(
+                    isinstance(r, dict) and r.get("status") == "via_collective"
+                    for r in (nd.get("ranked_resolutions") or [])
+                )
             ):
                 continue
             eff_status = (nd.get("effective_resolution") or {}).get("status")
-            if eff_status in ("ambiguous", "kept_ambiguous", "unresolved"):
+            if eff_status in ("ambiguous", "kept_ambiguous", "unresolved", "missing_rank1"):
                 ambiguous_nodes.append(nd.get("raw_token") or "")
 
     recorded_judgments = [
@@ -1451,8 +1455,24 @@ def get_hadith_dossier(
                 )
             )
 
+    from sqlalchemy import inspect as sa_inspect
+    from eshia_research.models import ReportContextAssertion
+
+    inherited_ctx_chain_numbers: set[int | None] = set()
+    if sa_inspect(db.connection()).has_table("report_context_assertions"):
+        for cnum_ctx in db.scalars(
+            select(ReportContextAssertion.chain_number).where(
+                ReportContextAssertion.report_uid == hadith.public_id,
+                ReportContextAssertion.assertion_kind.in_(("inherited_prefix", "inherited_chain")),
+            )
+        ):
+            inherited_ctx_chain_numbers.add(int(cnum_ctx) if cnum_ctx is not None else None)
+
     chain_payloads: list[dict[str, Any]] = []
     for chain in chains:
+        chain_has_ctx_backref = (
+            None in inherited_ctx_chain_numbers or chain.chain_number in inherited_ctx_chain_numbers
+        )
         nodes_payload: list[dict[str, Any]] = []
         for node in sorted(chain.nodes, key=lambda n: n.position):
             ranked = resolutions_by_node.get(node.id, [])
@@ -1493,6 +1513,7 @@ def get_hadith_dossier(
                     "transmission_phrase": node.transmission_phrase,
                     "node_type": node.node_type,
                     "relation_kind": node.relation_kind,
+                    "has_context_antecedent": bool(node.position == 0 and chain_has_ctx_backref),
                     "legacy_canonical_narrator_id": node.canonical_narrator_id,
                     "legacy_resolution_method": node.resolution_method,
                     "effective_resolution": {
@@ -2260,6 +2281,7 @@ def get_narrator_dossier(
             {
                 "source_book_id": source_book_id,
                 "book_title_ar": book_title,
+                "primary_witness_eligible": is_primary_witness_eligible(source_book_id=source_book_id, store="hadith"),
                 "confident_hadiths": 0,
                 "ambiguous_rank1_hadiths": 0,
                 "status_breakdown": {},
@@ -2683,8 +2705,15 @@ def audit_claim_cluster(
             "common_links": [],
         }
 
+    quarantine = quarantined_source_book_ids()
+    primary = [
+        h for h in hadiths if is_primary_witness_eligible(
+            source_book_id=h.book.source_book_id, store="hadith",
+            is_quarantined=h.book.source_book_id in quarantine,
+        )
+    ]
+    primary_ids = {h.id for h in primary}
     hadith_ids = [h.id for h in hadiths]
-    hadith_by_id = {h.id: h for h in hadiths}
 
     chains = list(
         db.scalars(
@@ -2818,14 +2847,15 @@ def audit_claim_cluster(
 
     for h in hadiths:
         h_chains = chains_by_hadith.get(h.id, [])
-        if h_chains:
+        eligible = h.id in primary_ids
+        if eligible and h_chains:
             hadiths_with_chains += 1
 
         chain_summaries: list[dict[str, Any]] = []
         for chain in h_chains:
-            total_chains += 1
+            total_chains += int(eligible)
             ordered_nodes = sorted(chain.nodes, key=lambda n: n.position)
-            total_nodes += len(ordered_nodes)
+            total_nodes += len(ordered_nodes) if eligible else 0
 
             resolved_seq: list[tuple[int, int, bool]] = []  # (position, root_pid, is_masum)
             chain_has_gap = not assess_chain_topology([chain]).is_formally_connected
@@ -2835,12 +2865,13 @@ def audit_claim_cluster(
                 pid, status, confident = eff_by_node.get(node.id, (None, "missing_rank1", False))
                 root_pid = _cluster_root(pid, clusters)
                 if root_pid is not None:
-                    resolved_nodes += 1
+                    resolved_nodes += int(eligible)
                     is_masum = _cluster_is_masum(root_pid)
-                    resolved_seq.append((node.position, root_pid, is_masum))
-                    if is_masum:
+                    if eligible:
+                        resolved_seq.append((node.position, root_pid, is_masum))
+                    if eligible and is_masum:
                         masum_hadiths[root_pid].add(h.public_id)
-                    else:
+                    elif eligible:
                         narrator_hadiths[root_pid].add(h.public_id)
                         narrator_books[root_pid].add(h.book.source_book_id)
                         narrator_chains[root_pid].add(chain.id)
@@ -2874,10 +2905,10 @@ def audit_claim_cluster(
             if non_masum_sig:
                 signature_to_reports[non_masum_sig].append(h.public_id)
 
-            if chain_has_gap:
+            if eligible and chain_has_gap:
                 chains_with_unresolved_gaps += 1
             m_info = mashyakha_counts.get(chain.id, {"total": 0, "proposed_or_approved": 0})
-            if m_info["total"] > 0:
+            if eligible and m_info["total"] > 0:
                 chains_with_mashyakha += 1
 
             chain_summaries.append(
@@ -2895,6 +2926,7 @@ def audit_claim_cluster(
 
         reports_payload.append(
             {
+                "primary_witness_eligible": eligible,
                 "public_id": h.public_id,
                 "source_book_id": h.book.source_book_id,
                 "book_title_ar": h.book.title_original,
@@ -2948,7 +2980,7 @@ def audit_claim_cluster(
     )
 
     # Connected components of reports that share >=1 resolved non-masum narrator
-    rep_parent: dict[str, str] = {h.public_id: h.public_id for h in hadiths}
+    rep_parent: dict[str, str] = {h.public_id: h.public_id for h in primary}
 
     def rep_find(x: str) -> str:
         while rep_parent[x] != x:
@@ -2967,7 +2999,7 @@ def audit_claim_cluster(
             rep_union(pid_list[0], pid_list[i])
 
     comp_groups: dict[str, list[str]] = defaultdict(list)
-    for h in hadiths:
+    for h in primary:
         comp_groups[rep_find(h.public_id)].append(h.public_id)
 
     route_components: list[dict[str, Any]] = []
@@ -3027,9 +3059,9 @@ def audit_claim_cluster(
     ]
 
     caveats: list[str] = []
-    if hadiths_with_chains < len(hadiths):
+    if hadiths_with_chains < len(primary):
         caveats.append(
-            f"{len(hadiths) - hadiths_with_chains} of {len(hadiths)} reports have no parsed chain rows."
+            f"{len(primary) - hadiths_with_chains} of {len(primary)} reports have no parsed chain rows."
         )
     if chains_with_unresolved_gaps > 0:
         caveats.append(
@@ -3059,7 +3091,7 @@ def audit_claim_cluster(
         "quarantined_excluded_count": quarantined_excluded_count,
         "retrieval_mode": retrieval_mode,
         "summary": {
-            "report_count": len(hadiths),
+            "report_count": len(primary),
             "reports_with_chains": hadiths_with_chains,
             "total_chains": total_chains,
             "total_chain_nodes": total_nodes,
@@ -3069,7 +3101,7 @@ def audit_claim_cluster(
             "distinct_route_components": len(route_components),
             "distinct_common_links": len(common_links),
             "books_represented": dict(
-                sorted(Counter(h.book.source_book_id for h in hadiths).items())
+                sorted(Counter(h.book.source_book_id for h in primary).items())
             ),
         },
         "caveats": caveats,
@@ -3077,5 +3109,6 @@ def audit_claim_cluster(
         "route_components": route_components,
         "shared_chain_signatures": shared_chain_signatures,
         "masum_endpoints": masum_endpoints,
+        "secondary_reports": [r for r in reports_payload if not r["primary_witness_eligible"]],
         "reports": reports_payload,
     }

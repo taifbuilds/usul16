@@ -25,7 +25,7 @@ from pydantic import BeforeValidator, Field
 from eshia_research.config import get_settings
 from eshia_research.forensic_sweep import SWEEP_PRESETS
 from eshia_research.mcp import server
-from eshia_research.mcp.corpus_tools import KEY_BOOKS
+from eshia_research.mcp.corpus_tools import KEY_BOOKS, report_links
 
 logger = logging.getLogger(__name__)
 
@@ -239,10 +239,11 @@ def get_hadith_dossier(
     ] = False,
 ) -> dict[str, Any]:
     """Full dossier of one Four Books or Bihar report: raw and effective isnad and matn, chain nodes with ranked narrator identifications and their reasons, Mashyakha routes (how al-Saduq and al-Tusi complete shortened chains), gradings, topics, translations, and aligned commentary (Mir'at al-'Uqul, al-Mazandarani). Gradings are later scholars' judgements: name whose they are."""
-    return server.get_hadith_dossier(public_id, include_unmatched_commentaries) or {
-        "status": "not_found",
-        "public_id": public_id,
-    }
+    dossier = server.get_hadith_dossier(public_id, include_unmatched_commentaries)
+    if not dossier:
+        return {"status": "not_found", "public_id": public_id}
+    with server.readonly_session() as session:
+        return dossier | report_links(session, public_id.strip())
 
 
 def compute_witness_ledger(

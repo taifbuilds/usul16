@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type ReactNode, type SyntheticEvent } from "react";
 import type {
   ChainNodeRead,
   ChainRead,
+  ContextAssertionRead,
   HadithChainsRead,
   HadithCommentarySummaryRead,
   HadithFootnote,
@@ -14,6 +15,7 @@ import type {
 } from "@/lib/api/types";
 import { getHadithChains } from "@/lib/api/books";
 import { formatArabicText } from "@/lib/arabic";
+import { COLLECTION_NAMES } from "@/lib/corpus-maturity";
 import { INLINE_RE, normaliseMarker } from "@/lib/inline";
 import { isPublicHumanTranslation } from "@/lib/translationPublication";
 import { ApparatusShelf } from "@/components/reader/ApparatusShelf";
@@ -56,6 +58,42 @@ function useDismissNarratorPopovers(): void {
       document.removeEventListener("keydown", onKeyDown);
     };
   }, []);
+}
+
+/** An opened card hangs from its narrator's right edge; slide it back on screen
+ * when that narrator stands too near either side of a narrow page. */
+function keepCardInView(event: SyntheticEvent<HTMLDetailsElement>): void {
+  const card = event.currentTarget.querySelector<HTMLElement>(":scope > div");
+  if (!event.currentTarget.open || !card) return;
+  card.style.translate = "";
+  const { left, right } = card.getBoundingClientRect();
+  const margin = 12;
+  const edge = document.documentElement.clientWidth - margin;
+  const shift = left < margin ? margin - left : Math.min(0, edge - right);
+  if (shift) card.style.translate = `${shift}px`;
+}
+
+function NarratorPopover({
+  title,
+  className,
+  summary,
+  children,
+}: {
+  title: string;
+  className: string;
+  summary: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <details name={NARRATOR_POPOVER_GROUP} onToggle={keepCardInView} className="relative inline-block">
+      <summary className={`cursor-pointer list-none ${className}`} title={title}>
+        {summary}
+      </summary>
+      <div className="absolute right-0 z-20 mt-2 w-80 max-w-[calc(100vw-1.5rem)] rounded-lg border border-border bg-surface p-3 text-sm shadow-lg">
+        {children}
+      </div>
+    </details>
+  );
 }
 
 type Segment =
@@ -140,7 +178,8 @@ function chipClass(node: ChainNodeRead): string {
 }
 
 function personHref(person: PersonRef | null): string | null {
-  return person?.narrator_id ? `/narrators/${person.narrator_id}` : null;
+  const profile = person?.profile_id ?? person?.narrator_id;
+  return profile ? `/narrators/${encodeURIComponent(profile)}` : null;
 }
 
 function generationLabel(person: PersonRef | null): string | null {
@@ -188,13 +227,13 @@ function PersonName({ person }: { person: PersonRef }) {
   );
 }
 
-function PersonResolutionPopover({ node }: { node: ChainNodeRead }) {
+function PersonIdentity({ node }: { node: ChainNodeRead }) {
   const resolution = node.person_resolution;
   if (!resolution) return null;
   const candidates = resolution.candidates.slice(0, 6);
 
   return (
-    <div className="absolute right-0 z-20 mt-2 w-80 rounded-lg border border-border bg-surface p-3 text-sm shadow-lg">
+    <>
       <p className="mb-2 text-xs font-medium text-muted">Person identity</p>
       {resolution.resolved_person ? (
         <div className="mb-2">
@@ -225,7 +264,29 @@ function PersonResolutionPopover({ node }: { node: ChainNodeRead }) {
           ))}
         </div>
       ) : null}
-    </div>
+    </>
+  );
+}
+
+function CandidateList({ node }: { node: ChainNodeRead }) {
+  return (
+    <>
+      <p className="mb-2 text-xs font-medium text-muted">Possible identities</p>
+      <div className="space-y-2">
+        {node.candidates.map((candidate) => (
+          <Link
+            key={`${node.id}-${candidate.narrator.id}`}
+            href={`/narrators/${candidate.narrator.id}`}
+            className="block rounded-md border border-border px-2.5 py-2 hover:border-accent hover:text-accent"
+          >
+            <span className="block">{formatArabicText(candidate.narrator.canonical_name_ar)}</span>
+            <span className="mt-0.5 block text-xs text-muted">
+              rank {candidate.rank} · score {candidate.score} · {candidate.match_type}
+            </span>
+          </Link>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -333,16 +394,18 @@ function ChainNodeChip({ node }: { node: ChainNodeRead }) {
     return (
       <span className="inline-flex items-center gap-1.5">
         {phrase ? <span className="text-muted/70">{phrase}</span> : null}
-        <details name={NARRATOR_POPOVER_GROUP} className="group relative inline-block">
-          <summary
-            className={`inline-flex min-h-6 cursor-pointer list-none items-center rounded-full border px-2.5 py-1 ${personChipClass(node)}`}
-            title={node.person_resolution.primary_dalil ?? personResolutionLabel(node)}
-          >
-            <span>{displayLabel}</span>
-            <span className="ms-1 text-[0.65em] opacity-70">{personResolutionLabel(node)}</span>
-          </summary>
-          <PersonResolutionPopover node={node} />
-        </details>
+        <NarratorPopover
+          title={node.person_resolution.primary_dalil ?? personResolutionLabel(node)}
+          className={`inline-flex min-h-6 items-center rounded-full border px-2.5 py-1 ${personChipClass(node)}`}
+          summary={
+            <>
+              <span>{displayLabel}</span>
+              <span className="ms-1 text-[0.65em] opacity-70">{personResolutionLabel(node)}</span>
+            </>
+          }
+        >
+          <PersonIdentity node={node} />
+        </NarratorPopover>
       </span>
     );
   }
@@ -367,32 +430,18 @@ function ChainNodeChip({ node }: { node: ChainNodeRead }) {
     return (
       <span className="inline-flex items-center gap-1.5">
         {phrase ? <span className="text-muted/70">{phrase}</span> : null}
-        <details name={NARRATOR_POPOVER_GROUP} className="group relative inline-block">
-          <summary
-            className={`inline-flex min-h-6 cursor-pointer list-none items-center rounded-full border px-2.5 py-1 ${chipClass(node)}`}
-            title={node.resolution_reason ?? "Multiple possible narrator identities"}
-          >
-            <span>{label}</span>
-            <span className="ms-1 text-[0.65em] opacity-70">ambiguous</span>
-          </summary>
-          <div className="absolute right-0 z-20 mt-2 w-72 rounded-lg border border-border bg-surface p-3 text-sm shadow-lg">
-            <p className="mb-2 text-xs font-medium text-muted">Possible identities</p>
-            <div className="space-y-2">
-              {node.candidates.map((candidate) => (
-                <Link
-                  key={`${node.id}-${candidate.narrator.id}`}
-                  href={`/narrators/${candidate.narrator.id}`}
-                  className="block rounded-md border border-border px-2.5 py-2 hover:border-accent hover:text-accent"
-                >
-                  <span className="block">{formatArabicText(candidate.narrator.canonical_name_ar)}</span>
-                  <span className="mt-0.5 block text-xs text-muted">
-                    rank {candidate.rank} · score {candidate.score} · {candidate.match_type}
-                  </span>
-                </Link>
-              ))}
-            </div>
-          </div>
-        </details>
+        <NarratorPopover
+          title={node.resolution_reason ?? "Multiple possible narrator identities"}
+          className={`inline-flex min-h-6 items-center rounded-full border px-2.5 py-1 ${chipClass(node)}`}
+          summary={
+            <>
+              <span>{label}</span>
+              <span className="ms-1 text-[0.65em] opacity-70">ambiguous</span>
+            </>
+          }
+        >
+          <CandidateList node={node} />
+        </NarratorPopover>
       </span>
     );
   }
@@ -437,15 +486,13 @@ function InlineIsnadNode({
     }
 
     return (
-      <details name={NARRATOR_POPOVER_GROUP} className="relative inline-block">
-        <summary
-          className={`inline cursor-pointer list-none ${className}`}
-          title={node.person_resolution.primary_dalil ?? personResolutionLabel(node)}
-        >
-          {renderDecoratedText(text, nodeKey)}
-        </summary>
-        <PersonResolutionPopover node={node} />
-      </details>
+      <NarratorPopover
+        title={node.person_resolution.primary_dalil ?? personResolutionLabel(node)}
+        className={`inline ${className}`}
+        summary={renderDecoratedText(text, nodeKey)}
+      >
+        <PersonIdentity node={node} />
+      </NarratorPopover>
     );
   }
 
@@ -463,31 +510,13 @@ function InlineIsnadNode({
 
   if (node.candidates.length > 0) {
     return (
-      <details name={NARRATOR_POPOVER_GROUP} className="relative inline-block">
-        <summary
-          className={`inline cursor-pointer list-none ${className}`}
-          title={node.resolution_reason ?? "Multiple possible narrator identities"}
-        >
-          {renderDecoratedText(text, nodeKey)}
-        </summary>
-        <div className="absolute right-0 z-20 mt-2 w-72 rounded-lg border border-border bg-surface p-3 text-sm shadow-lg">
-          <p className="mb-2 text-xs font-medium text-muted">Possible identities</p>
-          <div className="space-y-2">
-            {node.candidates.map((candidate) => (
-              <Link
-                key={`${node.id}-${candidate.narrator.id}`}
-                href={`/narrators/${candidate.narrator.id}`}
-                className="block rounded-md border border-border px-2.5 py-2 hover:border-accent hover:text-accent"
-              >
-                <span className="block">{formatArabicText(candidate.narrator.canonical_name_ar)}</span>
-                <span className="mt-0.5 block text-xs text-muted">
-                  rank {candidate.rank} · score {candidate.score} · {candidate.match_type}
-                </span>
-              </Link>
-            ))}
-          </div>
-        </div>
-      </details>
+      <NarratorPopover
+        title={node.resolution_reason ?? "Multiple possible narrator identities"}
+        className={`inline ${className}`}
+        summary={renderDecoratedText(text, nodeKey)}
+      >
+        <CandidateList node={node} />
+      </NarratorPopover>
     );
   }
 
@@ -526,13 +555,77 @@ function ClickableIsnadText({ text, chain }: { text: string; chain: ChainRead | 
   return <>{nodes}</>;
 }
 
+const ASSERTION_LABELS: Record<string, string> = {
+  heard_from: "The text shows he heard this from",
+  addressed_to: "The text is addressed to",
+  reported_action: "The text reports an act of",
+  quoted_speaker: "The text quotes",
+  previous_imam: "The text refers back to",
+  inherited_prefix: "Its opening («عنه») carries on from",
+  inherited_chain: "Its chain («بهذا الإسناد») is that of",
+  inherited_source_book: "Its source («ومنه») is that of the entry before",
+};
+
+/** What the page establishes beyond the printed links. Set apart from the chips
+ * above it, so no one takes an inference for a name in the chain. */
+function ContextAssertions({ assertions }: { assertions: ContextAssertionRead[] }) {
+  if (!assertions.length) return null;
+  return (
+    <div dir="ltr" lang="en" className="border-t border-dashed border-border-strong pt-3 text-left font-sans text-sm">
+      <p className="font-semibold text-foreground">
+        Read from context <span className="font-normal text-muted">· not printed in the chain</span>
+      </p>
+      <ul className="mt-1 space-y-2">
+        {assertions.map((assertion, index) => {
+          const people = [assertion.person, ...assertion.inherited_persons].filter((person) => person !== null);
+          const shown = people.length ? people : assertion.candidates;
+          return (
+            <li key={`${assertion.rule_id}-${index}`} className="leading-7 text-muted">
+              {ASSERTION_LABELS[assertion.assertion_kind] ?? assertion.assertion_kind.replaceAll("_", " ")}{" "}
+              {!people.length && shown.length ? "one of " : ""}
+              {shown.map((person, at) => (
+                <Fragment key={person.id}>
+                  {at > 0 ? ", " : ""}
+                  <Link href={personHref(person) ?? "#"} className="text-accent hover:underline">
+                    <bdi dir="rtl" lang="ar" className="font-arabic text-lg">
+                      {formatArabicText(person.canonical_name_ar)}
+                    </bdi>
+                  </Link>
+                </Fragment>
+              ))}
+              {assertion.resolved_source_book_ids.map((source) => COLLECTION_NAMES[source] ?? source).join(", ")}
+              {assertion.antecedent_uid ? (
+                <>
+                  {shown.length || assertion.resolved_source_book_ids.length ? ", taken from " : ""}
+                  <Link
+                    href={`/hadith/${encodeURIComponent(assertion.antecedent_uid)}`}
+                    className="font-mono text-xs text-accent hover:underline"
+                  >
+                    {assertion.antecedent_uid}
+                  </Link>
+                </>
+              ) : null}
+              {assertion.status !== "resolved" ? " (not settled)" : ""}
+              {assertion.evidence_raw ? (
+                <bdi dir="rtl" lang="ar" className="ml-2 font-arabic text-base text-gold">
+                  «{formatArabicText(assertion.evidence_raw)}»
+                </bdi>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function ChainGraph({ chain }: { chain: ChainRead }) {
   const flags = chain.flags?.split(",").filter(Boolean) ?? [];
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
         <span>
-          Chain {chain.chain_number} · {chain.nodes.length} nodes · {chain.review_status}
+          Chain {chain.chain_number} · {chain.nodes.length} nodes · {chain.review_status.replaceAll("_", " ")}
         </span>
         {flags.length > 0 ? <span>parser flags: {flags.join(", ")}</span> : null}
       </div>
@@ -541,18 +634,21 @@ function ChainGraph({ chain }: { chain: ChainRead }) {
           <ChainNodeChip key={node.id} node={node} />
         ))}
       </div>
+      <ContextAssertions assertions={chain.context_assertions} />
     </div>
   );
 }
 
 function IsnadGraphPanel({
   publicId,
+  hasIsnad,
   chains,
   loading,
   error,
   onLoad,
 }: {
   publicId: string | null;
+  hasIsnad: boolean;
   chains: HadithChainsRead | null;
   loading: boolean;
   error: string | null;
@@ -568,13 +664,15 @@ function IsnadGraphPanel({
       }}
     >
       <summary className="cursor-pointer list-none text-sm font-medium text-accent hover:underline">
-        Show clickable narrator chain
+        {hasIsnad ? "Show clickable narrator chain" : "No printed chain · check what the context shows"}
       </summary>
       <div className="mt-3 rounded-lg border border-border bg-background/60 px-3 py-3">
         {loading ? <p className="text-sm text-muted">Loading narrator graph...</p> : null}
         {error ? <p className="text-sm text-muted">{error}</p> : null}
         {!loading && !error && chains?.chains.length === 0 ? (
-          <p className="text-sm text-muted">No parsed chain is available for this hadith yet.</p>
+          <p className="text-sm text-muted">
+            {hasIsnad ? "No parsed chain is available for this hadith yet." : "This report is printed without a chain."}
+          </p>
         ) : null}
         {chains?.chains.length ? (
           <div className="space-y-4">
@@ -583,6 +681,7 @@ function IsnadGraphPanel({
             ))}
           </div>
         ) : null}
+        <ContextAssertions assertions={chains?.report_context_assertions ?? []} />
       </div>
     </details>
   );
@@ -684,8 +783,19 @@ export function HadithBody({
       );
     });
 
+  const chainPanel = (
+    <IsnadGraphPanel
+      publicId={publicId ?? null}
+      hasIsnad={isnad !== null}
+      chains={chainData}
+      loading={chainLoading}
+      error={chainError}
+      onLoad={loadChains}
+    />
+  );
+
   return (
-    <div className="min-w-0 max-w-full overflow-hidden">
+    <div className="min-w-0 max-w-full break-words">
       {paragraphs.map((paragraph) => {
         const activeIndex =
           active && active.startsWith(`${paragraph.key}:`)
@@ -707,18 +817,15 @@ export function HadithBody({
                     renderSegments(paragraph.key, paragraph.segments)
                   )}
                 </div>
-                <IsnadGraphPanel
-                  publicId={publicId ?? null}
-                  chains={chainData}
-                  loading={chainLoading}
-                  error={chainError}
-                  onLoad={loadChains}
-                />
+                {chainPanel}
               </>
             ) : (
-              <p className="reader-matn text-justify text-2xl leading-[2.2]">
-                {renderSegments(paragraph.key, paragraph.segments)}
-              </p>
+              <>
+                {isnad ? null : chainPanel}
+                <p className="reader-matn text-justify text-2xl leading-[2.2]">
+                  {renderSegments(paragraph.key, paragraph.segments)}
+                </p>
+              </>
             )}
             {activeIndex !== null && notes[activeIndex] ? (
               <FootnoteInset footnote={notes[activeIndex]} onClose={() => setActive(null)} />

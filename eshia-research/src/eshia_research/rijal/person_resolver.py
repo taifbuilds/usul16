@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import delete, select, true
 from sqlalchemy.orm import Session
 
-from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
+from eshia_research.corpus import ALL_RIJAL_SPINE_SOURCE_BOOK_IDS, CANONICAL_FOUR_BOOK_SOURCE_IDS
 from eshia_research.models import (
     Book,
     Chain,
@@ -45,6 +45,7 @@ from eshia_research.models import (
     PersonRelation,
     PersonSurfaceForm,
     RijalEntry,
+    RijalOccurrence,
 )
 from eshia_research.normalise import normalise_arabic_persian
 from eshia_research.rijal.name_grammar import parse_name
@@ -115,6 +116,8 @@ class PersonLookup:
     # keyed_by_norm -> list of (member_name_ar, member_name_norm, member_person_id, citation, confidence)
     rosters: dict[str, list[tuple[str, str, int | None, str, int]]]
     verdicts: TitleVerdicts = field(default_factory=TitleVerdicts)
+    cluster_root: dict[int, int] = field(default_factory=dict)
+    canonical_ids: dict[str, list[int]] = field(default_factory=dict)
 
     def isnad_candidates(
         self, token_norm: str
@@ -392,12 +395,15 @@ def build_person_lookup(db: Session, *, include_namazi: bool = False) -> PersonL
     person_kind: dict[int, str] = {}
     person_name: dict[int, str] = {}
     person_name_ar: dict[int, str] = {}
-    for pid, kind, name_norm, name_ar in db.execute(
-        select(Person.id, Person.kind, Person.canonical_name_norm, Person.canonical_name_ar)
+    canonical_ids: dict[str, list[int]] = defaultdict(list)
+    for pid, kind, name_norm, name_ar, origin in db.execute(
+        select(Person.id, Person.kind, Person.canonical_name_norm, Person.canonical_name_ar, Person.origin)
     ):
         person_kind[pid] = kind
         person_name[pid] = name_norm
         person_name_ar[pid] = name_ar
+        if kind == "individual" and (include_namazi or origin != NAMAZI_ORIGIN):
+            canonical_ids[name_norm].append(pid)
 
     father_of: dict[int, tuple[int | None, str | None]] = {}
     for pid, related_pid, related_norm in db.execute(
@@ -439,7 +445,11 @@ def build_person_lookup(db: Session, *, include_namazi: bool = False) -> PersonL
         )
     )
 
+    from eshia_research.rijal.identity_links import same_person_clusters
+
     return PersonLookup(
+        canonical_ids=dict(canonical_ids),
+        cluster_root={pid: min(group) for pid, group in same_person_clusters(db).items()},
         verdicts=verdicts,
         form_index=dict(form_index),
         person_kind=person_kind,
@@ -448,6 +458,164 @@ def build_person_lookup(db: Session, *, include_namazi: bool = False) -> PersonL
         father_of=dict(father_of),
         rosters=dict(rosters),
     )
+
+
+
+_NISBAS = frozenset(_n(
+    "السراد الزراد القمي الكوفي البصري البغدادي المكي المدني الرازي النيسابوري "
+    "الأشعري الأسدي الهمداني الأزدي الطائي التميمي الخزاز العطار البجلي الصيرفي"
+).split())
+_APPOSITION = re.compile(_n(r"^(أبيه|جده|أخيه)\s+(.+)$"))
+
+
+@dataclass(frozen=True)
+class SurfaceResolution:
+    person_id: int | None
+    method: str
+    candidate_person_ids: tuple[int, ...] = ()
+
+    @property
+    def status(self) -> str:
+        if self.person_id is not None:
+            return "resolved"
+        return "ambiguous" if self.candidate_person_ids else "unresolved"
+
+
+def _root(lookup: PersonLookup, pid: int) -> int:
+    representative = lookup.verdicts.representative.get(pid, pid)
+    return lookup.cluster_root.get(representative, representative)
+
+
+def build_attested_edges(db: Session, lookup: PersonLookup) -> set[tuple[int, int]]:
+    """Directed (student, teacher) pairs. Only source-linked rijal evidence.
+
+    A PersonRelation has no book FK. Require a primary rijal entry and an
+    explicit source identifier in its note. Never infer edges from chains.
+    """
+    allowed = set()
+    for sbid, meta in db.execute(
+        select(Book.source_book_id, Book.metadata_json).where(
+            Book.source_book_id.in_((*ALL_RIJAL_SPINE_SOURCE_BOOK_IDS, "14036"))
+        )
+    ):
+        metadata = meta or {}
+        manifest = metadata.get("usul16_manifest") or {}
+        if "collection" not in {metadata.get("tier"), manifest.get("tier")}:
+            allowed.add(sbid)
+    edges: set[tuple[int, int]] = set()
+    directions = {"teacher", "student", "narrated_by", "narrates_from"}
+
+    def add(subject, other, direction):
+        a, b = _root(lookup, subject), _root(lookup, other)
+        if a != b:
+            edges.add((b, a) if direction in {"student", "narrated_by"} else (a, b))
+
+    for pid, other, direction, note, sbid in db.execute(
+        select(PersonRelation.person_id, PersonRelation.related_person_id,
+               PersonRelation.relation_kind, PersonRelation.source_note, Book.source_book_id)
+        .join(Person, Person.id == PersonRelation.person_id)
+        .join(RijalEntry, RijalEntry.id == Person.primary_entry_id)
+        .join(Book, Book.id == RijalEntry.book_id)
+        .where(Book.source_book_id.in_(allowed), PersonRelation.relation_kind.in_(directions))
+    ):
+        if other and re.findall(r"\b\d{5}\b", note or "") == [sbid] and "collection" not in note.lower():
+            add(pid, other, direction)
+    for pid, name, direction in db.execute(
+        select(Person.id, RijalOccurrence.related_name_normalised, RijalOccurrence.direction)
+        .select_from(RijalOccurrence)
+        .join(RijalEntry, RijalEntry.id == RijalOccurrence.entry_id)
+        .join(Book, Book.id == RijalEntry.book_id)
+        .join(Person, Person.primary_entry_id == RijalEntry.id)
+        .where(Book.source_book_id.in_(allowed), RijalOccurrence.direction.in_(directions))
+    ):
+        if not name:
+            continue
+        ranked, _, shared = lookup.isnad_candidates(name)
+        ids = {_root(lookup, p) for p, _, _ in ranked}
+        if not shared and len(ids) == 1:
+            add(pid, next(iter(ids)), direction)
+    return edges
+
+
+def resolve_surface_token(
+    lookup: PersonLookup, token_norm: str, *, prev_person_id: int | None = None,
+    next_token_norm: str | None = None, allow_nisba_strip: bool = True,
+    attested_edges: set[tuple[int, int]] | None = None,
+) -> SurfaceResolution:
+    """Read-only ranked resolver for literal and staged chain nodes."""
+    token = _n(token_norm)
+    app = _APPOSITION.match(token)
+    name = app[2] if app else token
+    ranked, _, shared = lookup.isnad_candidates(name)
+    method = "surface"
+    if not ranked:
+        ranked = [(p, "full", 1) for p in lookup.canonical_ids.get(name, ())]
+    if not ranked and not shared and allow_nisba_strip:
+        parsed = parse_name(name)
+        if (len(parsed.units) >= 2 and not parsed.is_ibn_form and not parsed.residue
+                and parsed.nisba_parts and set(parsed.nisba_parts) <= _NISBAS):
+            bare = _BARE_JOIN.join(parsed.units)
+            ranked, _, shared = lookup.isnad_candidates(bare)
+            if not ranked:
+                ranked = [(p, "full", 1) for p in lookup.canonical_ids.get(bare, ())]
+            method = "nisba_strip"
+    by_root = {}
+    for pid, _, _ in ranked:
+        by_root.setdefault(_root(lookup, pid), pid)
+    candidates = tuple(by_root.values())
+    if method == "nisba_strip" and (shared or len(by_root) != 1):
+        return SurfaceResolution(None, "shared_nasab", candidates)
+    if app:
+        if prev_person_id is None:
+            return SurfaceResolution(None, "unverified_kin")
+        prev = parse_name(lookup.person_name.get(prev_person_id, ""))
+        kin = app[1]
+        father, _ = lookup.father_of.get(prev_person_id, (None, None))
+        relative = father
+        depth = 1
+        if kin == _n("جده"):
+            depth = 2
+            relative = lookup.father_of.get(father, (None, None))[0]
+        if kin == _n("أخيه"):
+            relative = None
+        verified = []
+        for pid in candidates:
+            units = parse_name(lookup.person_name.get(pid, "")).units
+            if kin == _n("أخيه"):
+                other_father = lookup.father_of.get(pid, (None, None))[0]
+                match = (father and father == other_father) or (
+                    len(prev.units) >= 2 and prev.units[1:] == units[1:]
+                )
+            elif relative is not None:
+                match = _root(lookup, relative) == _root(lookup, pid)
+            else:
+                asserted = prev.units[depth:]
+                match = bool(asserted and units[:len(asserted)] == asserted)
+            if match and _root(lookup, prev_person_id) != _root(lookup, pid):
+                verified.append(pid)
+        if len(verified) == 1 and (not shared or relative is not None):
+            return SurfaceResolution(verified[0], "kin_apposition", candidates)
+        return SurfaceResolution(None, "unverified_kin", tuple(verified))
+
+    if not shared and len(by_root) == 1:
+        return SurfaceResolution(candidates[0], method, candidates)
+    if attested_edges and len(by_root) > 1:
+        previous = _root(lookup, prev_person_id) if prev_person_id else None
+        following = None
+        if next_token_norm:
+            nxt, _, ambiguous = lookup.isnad_candidates(_n(next_token_norm))
+            roots = {_root(lookup, p) for p, _, _ in nxt}
+            if len(roots) == 1 and not ambiguous:
+                following = next(iter(roots))
+        supported = [
+            p for root, p in by_root.items()
+            if (previous is not None or following is not None)
+            and (previous is None or (previous, root) in attested_edges)
+            and (following is None or (root, following) in attested_edges)
+        ]
+        if len(supported) == 1:
+            return SurfaceResolution(supported[0], "attested_rijal_edge", candidates)
+    return SurfaceResolution(None, "shared_title" if candidates else "no_surface_form", candidates)
 
 
 # A waw that begins the next member: «...العطار والحسن...». Split it when the
@@ -538,6 +706,7 @@ def rebuild_person_resolutions(
     source_book_ids=None,
     book_ids=None,
     include_needs_review: bool = False,
+    use_v6_fallbacks: bool = False,
     on_progress: ProgressCallback | None = None,
     commit: bool = True,
 ) -> PersonResolutionStats:
@@ -547,6 +716,7 @@ def rebuild_person_resolutions(
         return stats
 
     lookup = build_person_lookup(db)
+    edges = build_attested_edges(db, lookup) if use_v6_fallbacks else None
 
     # Clear this resolver version's rows for the selected books.
     hadith_ids_subq = select(Hadith.id).where(Hadith.book_id.in_(selected_book_ids))
@@ -705,6 +875,24 @@ def rebuild_person_resolutions(
                     None if shared_title
                     else lookup.decisive(cands, matched_form)
                 )
+                if use_v6_fallbacks and node_type == "named_narrator" and (
+                    decisive_pid is None or _APPOSITION.match(node.token_normalised)
+                ):
+                    resolution = resolve_surface_token(
+                        lookup, node.token_normalised, prev_person_id=prev_person,
+                        next_token_norm=nodes[pos+1].token_normalised if pos+1 < len(nodes) else None,
+                        attested_edges=edges,
+                    )
+                    decisive_pid = resolution.person_id
+                    if decisive_pid is not None:
+                        stats.resolved += 1
+                        emit(node.id, decisive_pid, 1, "resolved", resolution.method,
+                             f"{resolution.method} for «{node.token_normalised}».",
+                             {"candidates": list(resolution.candidate_person_ids)})
+                        prev_person = decisive_pid
+                        if pos == 0:
+                            opening_person_by_chain[chain_id] = prev_person
+                        continue
                 cands = cands if decisive_pid is not None else cands[:MAX_CANDIDATES]
                 if not cands:
                     stats.unresolved += 1

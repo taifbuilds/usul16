@@ -1,16 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type {
   NarratorBookAppearanceCountRead,
-  NarratorHadithAppearancePage,
   NarratorHadithAppearanceRead,
 } from "@/lib/api/types";
+import { getNarratorHadithAppearances } from "@/lib/api/books";
 import { formatArabicText } from "@/lib/arabic";
+import { COLLECTION_NAMES } from "@/lib/corpus-maturity";
 import { amiri } from "@/lib/fonts";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 const PAGE_SIZE = 30;
 
 function appearanceLocation(appearance: NarratorHadithAppearanceRead): string {
@@ -25,24 +25,6 @@ function appearanceLocation(appearance: NarratorHadithAppearanceRead): string {
   ]
     .filter(Boolean)
     .join(" / ");
-}
-
-async function fetchAppearances(params: {
-  narratorId: number;
-  sourceBookId: string | null;
-  skip: number;
-  limit: number;
-}): Promise<NarratorHadithAppearancePage> {
-  const query = new URLSearchParams();
-  if (params.sourceBookId) query.set("source_book_id", params.sourceBookId);
-  query.set("skip", String(params.skip));
-  query.set("limit", String(params.limit));
-  const response = await fetch(
-    `${API_BASE_URL}/narrators/${params.narratorId}/hadith-appearances?${query.toString()}`,
-    { signal: AbortSignal.timeout(15_000) }
-  );
-  if (!response.ok) throw new Error(response.statusText || "Could not load appearances");
-  return response.json() as Promise<NarratorHadithAppearancePage>;
 }
 
 function AppearanceCard({ appearance }: { appearance: NarratorHadithAppearanceRead }) {
@@ -88,12 +70,12 @@ function AppearanceCard({ appearance }: { appearance: NarratorHadithAppearanceRe
 }
 
 export function NarratorAppearancesClient({
-  narratorId,
+  profileId,
   counts,
   initialAppearances,
   initialTotal,
 }: {
-  narratorId: number;
+  profileId: string;
   counts: NarratorBookAppearanceCountRead[];
   initialAppearances: NarratorHadithAppearanceRead[];
   initialTotal: number;
@@ -104,45 +86,27 @@ export function NarratorAppearancesClient({
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
-  const selectedLabel = useMemo(() => {
-    if (!sourceBookId) return "all books";
-    return counts.find((count) => count.source_book_id === sourceBookId)?.title_original ?? sourceBookId;
-  }, [counts, sourceBookId]);
+  const selectedLabel = sourceBookId
+    ? (COLLECTION_NAMES[sourceBookId] ??
+      counts.find((count) => count.source_book_id === sourceBookId)?.title_original ??
+      sourceBookId)
+    : "all books";
 
-  async function loadFilter(nextSourceBookId: string | null) {
+  async function load(nextSourceBookId: string | null, shown: NarratorHadithAppearanceRead[]) {
     setLoading(true);
     setMessage(null);
     try {
-      const page = await fetchAppearances({
-        narratorId,
-        sourceBookId: nextSourceBookId,
-        skip: 0,
+      const page = await getNarratorHadithAppearances(profileId, {
+        sourceBookId: nextSourceBookId ?? undefined,
+        skip: shown.length,
         limit: PAGE_SIZE,
       });
+      if (!page) throw new Error("This profile is no longer available.");
       setSourceBookId(nextSourceBookId);
-      setAppearances(page.appearances);
+      setAppearances([...shown, ...page.appearances]);
       setTotal(page.total);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Could not load appearances");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function loadMore() {
-    setLoading(true);
-    setMessage(null);
-    try {
-      const page = await fetchAppearances({
-        narratorId,
-        sourceBookId,
-        skip: appearances.length,
-        limit: PAGE_SIZE,
-      });
-      setAppearances((current) => [...current, ...page.appearances]);
-      setTotal(page.total);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not load more appearances");
     } finally {
       setLoading(false);
     }
@@ -152,9 +116,9 @@ export function NarratorAppearancesClient({
     <section className="mt-8 space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Hadith appearances</h2>
+          <h2 className="font-serif text-2xl font-semibold text-foreground">Hadith appearances</h2>
           <p className="mt-1 text-sm text-muted">
-            Showing {appearances.length} of {total} resolved hadiths in {selectedLabel}.
+            Showing {appearances.length} of {total} resolved hadiths in {selectedLabel}, early works before later compendia.
           </p>
         </div>
       </div>
@@ -163,7 +127,7 @@ export function NarratorAppearancesClient({
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => void loadFilter(null)}
+            onClick={() => void load(null, [])}
             disabled={loading}
             className={`min-h-11 rounded-full border px-3 py-1 text-sm ${
               sourceBookId === null
@@ -177,7 +141,7 @@ export function NarratorAppearancesClient({
             <button
               key={count.source_book_id}
               type="button"
-              onClick={() => void loadFilter(count.source_book_id)}
+              onClick={() => void load(count.source_book_id, [])}
               disabled={loading}
               className={`min-h-11 rounded-full border px-3 py-1 text-sm ${
                 sourceBookId === count.source_book_id
@@ -185,7 +149,7 @@ export function NarratorAppearancesClient({
                   : "border-border text-muted hover:border-accent hover:text-accent"
               }`}
             >
-              {count.title_original}: {count.total}
+              {COLLECTION_NAMES[count.source_book_id] ?? count.title_original}: {count.total}
             </button>
           ))}
         </div>
@@ -194,7 +158,7 @@ export function NarratorAppearancesClient({
       {appearances.length ? (
         <div className="grid gap-3 lg:grid-cols-2">
           {appearances.map((appearance) => (
-            <AppearanceCard key={`${appearance.hadith_id}-${appearance.node_id}`} appearance={appearance} />
+            <AppearanceCard key={appearance.public_id} appearance={appearance} />
           ))}
         </div>
       ) : (
@@ -205,7 +169,7 @@ export function NarratorAppearancesClient({
         {appearances.length < total ? (
           <button
             type="button"
-            onClick={() => void loadMore()}
+            onClick={() => void load(sourceBookId, appearances)}
             disabled={loading}
             className="min-h-11 rounded-lg border border-border px-4 py-2 text-sm font-medium text-accent hover:border-accent disabled:opacity-50"
           >

@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import type { RijalEntryRead } from "@/lib/api/types";
+import type { NarratorDetailRead, RijalEntryRead } from "@/lib/api/types";
 import { getNarrator, getNarratorTransmissionEdges } from "@/lib/api/books";
 import { formatArabicText } from "@/lib/arabic";
 import { amiri } from "@/lib/fonts";
@@ -35,17 +35,51 @@ function entryPreview(entry: RijalEntryRead): string {
   return `${entry.text_raw.slice(0, ENTRY_PREVIEW_CHARS)}\n\n[Entry preview truncated in the interface.]`;
 }
 
+/** What kind of record this profile stands on, so a reader can weigh it. */
+function identityBadge(narrator: NarratorDetailRead): { label: string; meaning: string } | null {
+  if (narrator.person_kind === "masum") {
+    return { label: "Ma'sum", meaning: "One of the Fourteen Infallibles. Reports end with him; he is not graded as a narrator." };
+  }
+  if (narrator.person_kind === "bare_form_proxy") {
+    return { label: "Bare-form proxy", meaning: "A short name that several men share. This page gathers mentions of the name, not one man's life." };
+  }
+  if (narrator.person_kind === "latent") {
+    return { label: "Latent kinship", meaning: "Known only through a relative named in a chain. No rijal book has an entry for him." };
+  }
+  switch (narrator.person_origin) {
+    case "mujam_entry":
+      return { label: "Mu'jam entry", meaning: "Has his own entry in al-Khu'i's Mu'jam Rijal al-Hadith." };
+    case "namazi_entry":
+      return { label: "Namazi entry", meaning: "Recorded in al-Namazi's Mustadrakat, and not in the Mu'jam under this name." };
+    case "external_rijal":
+      return { label: "Early rijal entry", meaning: "Recorded in the early rijal books, and not in the Mu'jam under this name." };
+    default:
+      return null;
+  }
+}
+
+function Figure({ label, value, note }: { label: string; value: number; note?: string }) {
+  return (
+    <div className="py-2">
+      <dt className="text-sm text-muted">{label}</dt>
+      <dd className="mt-1 text-2xl font-semibold tabular-nums text-foreground">{value.toLocaleString("en")}</dd>
+      {note ? <dd className="mt-1 text-xs leading-5 text-muted">{note}</dd> : null}
+    </div>
+  );
+}
+
 export default async function NarratorPage({
   params,
 }: {
   params: Promise<{ narratorId: string }>;
 }) {
   const { narratorId } = await params;
-  const id = Number(narratorId);
-  if (!Number.isFinite(id)) notFound();
-
-  const narrator = await getNarrator(id);
+  const narrator = await getNarrator(decodeURIComponent(narratorId));
   if (!narrator) notFound();
+  const profileId = narrator.profile_id ?? String(narrator.id);
+  const identity = identityBadge(narrator);
+  // The network page and its ids know Mu'jam narrators only.
+  const inNetwork = narrator.person_id === null || narrator.id !== narrator.person_id || narrator.person_origin === "mujam_entry";
   const aliases = narrator.aliases ?? [];
   const statements = narrator.statements ?? [];
   const rijalEntries = narrator.rijal_entries ?? [];
@@ -58,7 +92,7 @@ export default async function NarratorPage({
     appearanceCounts.find((count) => count.source_book_id === "11005")?.source_book_id ??
     appearanceCounts[0]?.source_book_id ??
     null;
-  const transmissionEdges = await getNarratorTransmissionEdges(narrator.id, {
+  const transmissionEdges = await getNarratorTransmissionEdges(profileId, {
     sourceBookId: initialTransmissionSourceBookId ?? undefined,
     limit: 25,
     sampleLimit: 3,
@@ -70,20 +104,27 @@ export default async function NarratorPage({
         <Link href="/books" className="inline-flex min-h-11 items-center text-sm font-medium text-accent hover:underline">
           Back to library
         </Link>
-        <Link
-          href={`/graph?narrator=${narrator.id}`}
-          className="inline-flex min-h-11 items-center text-sm font-medium text-accent hover:underline"
-        >
-          View in the network →
-        </Link>
+        {inNetwork ? (
+          <Link
+            href={`/graph?narrator=${narrator.id}`}
+            className="inline-flex min-h-11 items-center text-sm font-medium text-accent hover:underline"
+          >
+            View in the network →
+          </Link>
+        ) : null}
       </div>
 
       <header className="mt-5 border-b border-border pb-5">
-        <p className="text-xs tracking-wide text-muted/70 uppercase">Narrator profile</p>
+        <p className="text-sm text-muted">Narrator profile</p>
         <h1 dir="rtl" lang="ar" className={`${amiri.className} mt-2 text-right text-4xl font-semibold text-foreground sm:text-5xl`}>
           {formatArabicText(narrator.canonical_name_ar)}
         </h1>
         <div className="mt-4 flex flex-wrap gap-2 text-sm text-muted">
+          {identity ? (
+            <span className="rounded-full border border-border-strong px-3 py-1 font-semibold text-foreground">
+              {identity.label}
+            </span>
+          ) : null}
           {narrator.kunya ? <span className="rounded-full bg-badge px-3 py-1">{narrator.kunya}</span> : null}
           {narrator.nisba ? <span className="rounded-full bg-badge px-3 py-1">{narrator.nisba}</span> : null}
           {narrator.death_year_note ? (
@@ -95,59 +136,60 @@ export default async function NarratorPage({
             </span>
           ) : null}
         </div>
+        {identity ? <p className="mt-3 max-w-2xl text-sm leading-6 text-muted">{identity.meaning}</p> : null}
       </header>
 
-      <section className="mt-6 grid gap-3 sm:grid-cols-4">
-        <div className="border-t-2 border-accent bg-surface p-4">
-          <p className="text-xs text-muted">Resolved hadiths</p>
-          <p className="mt-1 text-2xl font-semibold text-accent">{appearancesTotal}</p>
-        </div>
-        <div className="border-t-2 border-accent bg-surface p-4">
-          <p className="text-xs text-muted">Rijal statements</p>
-          <p className="mt-1 text-2xl font-semibold text-accent">{statements.length}</p>
-        </div>
-        <div className="border-t-2 border-accent bg-surface p-4">
-          <p className="text-xs text-muted">Transmission notes</p>
-          <p className="mt-1 text-2xl font-semibold text-accent">{occurrencesTotal}</p>
-        </div>
-        <div className="border-t-2 border-accent bg-surface p-4">
-          <p className="text-xs text-muted">Aliases</p>
-          <p className="mt-1 text-2xl font-semibold text-accent">{aliases.length}</p>
-        </div>
-      </section>
+      <dl className="grid grid-cols-2 gap-x-8 border-b border-border py-5 sm:grid-cols-4">
+        <Figure
+          label="Primary witness hadiths"
+          value={narrator.primary_appearances_total}
+          note="In the Four Books and other early works"
+        />
+        <Figure
+          label="Secondary compendium citations"
+          value={narrator.secondary_appearances_total}
+          note="Later collections; not separate witnesses"
+        />
+        <Figure label="Rijal statements" value={statements.length} />
+        <Figure label="Transmission notes" value={occurrencesTotal} />
+      </dl>
 
       <NarratorTransmissionEdgesClient
-        narratorId={narrator.id}
+        key={`edges-${profileId}`}
+        profileId={profileId}
         counts={appearanceCounts}
         initialEdges={transmissionEdges}
         initialSourceBookId={initialTransmissionSourceBookId}
       />
 
       <NarratorAppearancesClient
-        narratorId={narrator.id}
+        key={`appearances-${profileId}`}
+        profileId={profileId}
         counts={appearanceCounts}
         initialAppearances={appearances}
         initialTotal={appearancesTotal}
       />
 
       <section className="mt-8 space-y-4">
-        <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Aliases</h2>
+        <h2 className="font-serif text-2xl font-semibold text-foreground">Names he is known by</h2>
         {aliases.length ? (
           <div dir="rtl" lang="ar" className={`${amiri.className} flex flex-wrap gap-2 text-right`}>
             {aliases.map((alias) => (
               <span key={alias.id} className="rounded-full border border-border px-3 py-1 text-lg">
                 {formatArabicText(alias.alias_raw)}
-                <span className="ms-2 text-xs text-muted">{alias.alias_type}</span>
+                <span dir="ltr" className="ms-2 font-sans text-xs text-muted">
+                  {[alias.alias_type.replaceAll("_", " "), alias.source_note].filter(Boolean).join(" · ")}
+                </span>
               </span>
             ))}
           </div>
         ) : (
-          <p className="text-sm text-muted">No aliases have been extracted yet.</p>
+          <p className="text-sm text-muted">No other names have been recorded yet.</p>
         )}
       </section>
 
       <section className="mt-8 space-y-4">
-        <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Rijal statements</h2>
+        <h2 className="font-serif text-2xl font-semibold text-foreground">Rijal statements</h2>
         {statements.length ? (
           <div className="grid gap-3 lg:grid-cols-2">
             {statements.map((statement) => (
@@ -167,7 +209,7 @@ export default async function NarratorPage({
       </section>
 
       <section className="mt-8 space-y-4">
-        <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Rijāl source entries</h2>
+        <h2 className="font-serif text-2xl font-semibold text-foreground">Rijāl source entries</h2>
         {rijalEntries.length ? (
           rijalEntries.map((entry) => (
             <details key={entry.id} className="rounded-md border border-border bg-surface">
@@ -221,7 +263,7 @@ export default async function NarratorPage({
       <section className="mt-8 space-y-4">
         <details className="rounded-md border border-border bg-surface">
           <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-4">
-            <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Transmission notes</h2>
+            <h2 className="font-serif text-2xl font-semibold text-foreground">Transmission notes</h2>
             <span className="text-xs text-muted">
               showing {occurrences.length} of {occurrencesTotal}
             </span>

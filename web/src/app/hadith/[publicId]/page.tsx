@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getBook, getBookChapters, getHadith } from "@/lib/api/books";
+import { getBook, getBookChapters, getHadith, getHadithLineage } from "@/lib/api/books";
 import { formatArabicTitle } from "@/lib/arabic";
 import { amiri } from "@/lib/fonts";
 import { IndexedHadithCard } from "@/components/reader/ReaderText";
@@ -65,7 +65,11 @@ export default async function HadithPermalinkPage({
   const hadith = await getHadith(decodeURIComponent(publicId));
   if (!hadith) notFound();
 
-  const book = await getBook(hadith.book_id);
+  const [book, lineage] = await Promise.all([
+    getBook(hadith.book_id),
+    // The card's strip already carries the counts, so a slow ledger must not take the page down.
+    hadith.lineage_summary ? getHadithLineage(hadith.public_id).catch(() => null) : null,
+  ]);
   const title = book ? formatArabicTitle(book.title_original) : null;
 
   // Locate the containing chapter for "read in context". Prefer the Thaqalayn
@@ -135,7 +139,7 @@ export default async function HadithPermalinkPage({
       </header>
 
       <div dir="rtl" lang="ar" className={`${amiri.className} mt-5 text-right sm:mt-6`}>
-        <IndexedHadithCard hadith={hadith} bookTitle={book?.title_original ?? null} />
+        <IndexedHadithCard hadith={hadith} lineage={lineage} bookTitle={book?.title_original ?? null} />
       </div>
 
       <section className="mt-6 border-y border-border bg-surface-2 px-1 py-4 text-sm sm:px-5" aria-labelledby="citation-heading">

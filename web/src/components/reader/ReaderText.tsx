@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import type { HadithRead, PageRead } from "@/lib/api/types";
+import type { HadithLineageRead, HadithRead, PageRead } from "@/lib/api/types";
 import { formatArabicText } from "@/lib/arabic";
 import { amiri } from "@/lib/fonts";
 import { INLINE_RE } from "@/lib/inline";
 import { parsePageBlocks, parsePageText, type Footnote, type HadithUnit } from "@/lib/hadith";
 import { HadithBody } from "@/components/reader/HadithBody";
+import { HadithLineagePanel } from "@/components/reader/HadithLineagePanel";
 import { ShareMenu } from "@/components/reader/ShareMenu";
 import { TopicChips } from "@/components/topics/TopicChips";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -123,13 +124,22 @@ function pagePositionNote(hadith: HadithRead, position: PagePosition): string | 
   return null;
 }
 
+// Text that stands in the printed book but is not one of its own numbered reports.
+const LAYER_LABELS: Record<string, string> = {
+  unmarked_text: "Passage the edition does not mark as a report",
+  modern_mustadrak: "Added by the modern editor",
+};
+
 export function IndexedHadithCard({
   hadith,
+  lineage = null,
   currentVolume,
   currentPage,
   bookTitle = null,
 }: {
   hadith: HadithRead;
+  /** Full source links, where the page has already fetched them. */
+  lineage?: HadithLineageRead | null;
   currentVolume?: number | null;
   currentPage?: number;
   /** Arabic title of the collection, printed on the shareable image. */
@@ -144,7 +154,8 @@ export function IndexedHadithCard({
     <HadithBody
       publicId={hadith.public_id}
       isnad={hadith.isnad_raw ? formatArabicText(hadith.isnad_raw) : null}
-      matn={formatArabicText(hadith.matn_raw)}
+      // Footnote marks are tappable where we hold the notes, and noise where we do not.
+      matn={formatArabicText(hadith.footnotes?.length ? hadith.matn_raw : hadith.matn_clean ?? hadith.matn_raw)}
       footnotes={hadith.footnotes}
       translation={hadith.translation}
       gradings={hadith.gradings}
@@ -155,7 +166,7 @@ export function IndexedHadithCard({
   return (
     <article
       id={`hadith-${hadith.id}`}
-      className="reader-record min-w-0 max-w-full overflow-hidden scroll-mt-24 border border-border bg-surface p-4 sm:p-7"
+      className="reader-record min-w-0 max-w-full break-words scroll-mt-24 border border-border bg-surface p-4 sm:p-7"
     >
       <header dir="ltr" className="mb-5 flex flex-wrap items-center justify-between gap-x-5 gap-y-2 border-b border-border pb-3 font-sans text-xs text-muted">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -180,6 +191,7 @@ export function IndexedHadithCard({
             {hadith.volume_start !== null ? `vol. ${hadith.volume_start} · ` : ""}
             {pageRangeLabel(hadith)}
           </Link>
+          {LAYER_LABELS[hadith.review_status] ? <span>{LAYER_LABELS[hadith.review_status]}</span> : null}
         </div>
         <div className="flex items-center gap-1">
           <Link
@@ -209,6 +221,13 @@ export function IndexedHadithCard({
       ) : (
         body
       )}
+
+      <HadithLineagePanel
+        publicId={hadith.public_id}
+        summary={hadith.lineage_summary}
+        declaredSources={hadith.declared_sources}
+        lineage={lineage}
+      />
 
       {hadith.topics.length ? (
         <footer dir="ltr" className="mt-6 border-t border-border pt-4 font-sans">

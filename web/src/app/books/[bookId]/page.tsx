@@ -1,32 +1,23 @@
 import Link from "next/link";
 import Image from "next/image";
 import { notFound } from "next/navigation";
-import { getBook, getBookKitabs } from "@/lib/api/books";
+import { getBook, getBookHadithStats, getBookKitabs } from "@/lib/api/books";
 import { formatArabicTitle } from "@/lib/arabic";
 import { amiri } from "@/lib/fonts";
 import { INDEXED_SOURCE_BOOK_IDS } from "@/lib/corpus";
 import { ContentBadge } from "@/components/books/ContentBadge";
 import { getEditionCover } from "@/components/books/BookCard";
-import { corpusMaturity } from "@/lib/corpus-maturity";
+import type { BookHadithStatsRead, BookLineagePeerBookCount } from "@/lib/api/types";
+import { COLLECTION_NAMES, corpusMaturity } from "@/lib/corpus-maturity";
 import type { Metadata } from "next";
 
 export const dynamic = "force-dynamic";
-
-const ENGLISH_TITLES: Record<string, string> = {
-  "11005": "Al-Kafi",
-  "10083": "Tahdhib al-Ahkam",
-  "11021": "Man La Yahduruhu al-Faqih",
-  "11002": "Al-Istibsar",
-  "71860": "Bihar al-Anwar",
-  "11025": "Wasa'il al-Shia",
-  "14036": "Mu'jam Rijal al-Hadith",
-};
 
 export async function generateMetadata({ params }: { params: Promise<{ bookId: string }> }): Promise<Metadata> {
   const { bookId } = await params;
   const book = await getBook(Number(bookId));
   if (!book) return { title: "Collection not found" };
-  const title = ENGLISH_TITLES[book.source_book_id] ?? book.title_normalised;
+  const title = COLLECTION_NAMES[book.source_book_id] ?? book.title_normalised;
   return {
     title,
     description: `Read ${title} with printed-page provenance and available hadith-level research data.`,
@@ -34,16 +25,131 @@ export async function generateMetadata({ params }: { params: Promise<{ bookId: s
   };
 }
 
+function witnessRole(stats: BookHadithStatsRead): string {
+  if (stats.is_derivative_compendium) {
+    return "Derivative compendium. It quotes earlier books, so its reports are never counted as separate witnesses.";
+  }
+  if (stats.corpus_tier === "collection") {
+    return "Supporting collection. Its reports can be read and traced, but are not counted as primary witnesses.";
+  }
+  return "Primary witness. Its reports carry the compiler's own chains and can testify independently.";
+}
+
+function LedgerFigure({ label, value, detail }: { label: string; value: number; detail?: string }) {
+  return (
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 py-3">
+      <dt className="text-muted">{label}</dt>
+      <dd className="font-semibold tabular-nums text-foreground">
+        {value.toLocaleString("en")}
+        {detail ? <span className="ms-2 font-normal text-muted">{detail}</span> : null}
+      </dd>
+    </div>
+  );
+}
+
+function LinkedBooks({ title, total, books, empty }: {
+  title: string;
+  total: number;
+  books: BookLineagePeerBookCount[];
+  empty: string;
+}) {
+  return (
+    <div className="min-w-0">
+      <h3 className="font-semibold text-foreground">
+        {title} <span className="font-normal tabular-nums text-muted">{total.toLocaleString("en")}</span>
+      </h3>
+      {books.length > 0 ? (
+        <ol className="mt-2 divide-y divide-border border-t border-border">
+          {books.map((peer) => (
+            <li key={peer.book_id}>
+              <Link href={`/books/${peer.book_id}`} className="flex min-h-11 items-center justify-between gap-4 py-2 text-accent hover:underline">
+                <span className="min-w-0 break-words">
+                  {COLLECTION_NAMES[peer.source_book_id] ?? <bdi lang="ar">{formatArabicTitle(peer.title_original)}</bdi>}
+                </span>
+                <span className="tabular-nums text-muted">{peer.link_count.toLocaleString("en")}</span>
+              </Link>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p className="mt-2 border-t border-border pt-3 leading-6 text-muted">{empty}</p>
+      )}
+    </div>
+  );
+}
+
+function CorpusLedger({ stats }: { stats: BookHadithStatsRead }) {
+  const share = (count: number) => `${Math.round((count / stats.total_human_nodes) * 100)}%`;
+  const linked =
+    stats.quoted_from_total + stats.quoted_in_total + stats.parallel_primary_total + stats.internal_repeat_total;
+  return (
+    <section aria-labelledby="ledger-heading" className="mt-12 border-t border-border pt-8 text-sm">
+      <h2 id="ledger-heading" className="font-serif text-2xl font-semibold text-foreground">
+        Collection corpus and quotation ledger
+      </h2>
+      <p className="mt-2 max-w-2xl leading-7 text-muted">{witnessRole(stats)}</p>
+
+      <div className="mt-6 grid gap-x-12 gap-y-8 md:grid-cols-2">
+        <div>
+          <h3 className="font-semibold text-foreground">Reports</h3>
+          <dl className="mt-2 divide-y divide-border border-y border-border">
+            <LedgerFigure label="Segmented reports" value={stats.segmented_hadith_count} />
+            <LedgerFigure label="With a printed chain" value={stats.chained_hadith_count} />
+            {stats.context_attributed_count > 0 ? (
+              <LedgerFigure label="Attributed from context" value={stats.context_attributed_count} />
+            ) : null}
+            <LedgerFigure label="No chain parsed" value={stats.no_printed_chain_count} />
+          </dl>
+        </div>
+        <div>
+          <h3 className="font-semibold text-foreground">Names in the chains</h3>
+          {stats.total_human_nodes > 0 ? (
+            <dl className="mt-2 divide-y divide-border border-y border-border">
+              <LedgerFigure label="Chains" value={stats.total_chains_count} />
+              <LedgerFigure label="Identified" value={stats.resolved_human_nodes} detail={share(stats.resolved_human_nodes)} />
+              <LedgerFigure label="Several possible men" value={stats.ambiguous_human_nodes} detail={share(stats.ambiguous_human_nodes)} />
+              <LedgerFigure label="Not identified" value={stats.unresolved_human_nodes} detail={share(stats.unresolved_human_nodes)} />
+            </dl>
+          ) : (
+            <p className="mt-2 border-t border-border pt-3 leading-6 text-muted">No chains have been parsed in this collection yet.</p>
+          )}
+        </div>
+      </div>
+
+      {linked > 0 ? (
+        <>
+          <div className="mt-10 grid gap-x-12 gap-y-8 md:grid-cols-3">
+            <LinkedBooks title="Where this book quotes from" total={stats.quoted_from_total} books={stats.top_quoted_sources} empty="No quotation from an earlier held book has been traced." />
+            <LinkedBooks title="Collections quoting this book" total={stats.quoted_in_total} books={stats.top_quoting_collections} empty="No later collection has been found quoting it." />
+            <LinkedBooks title="Parallel primary collections" total={stats.parallel_primary_total} books={stats.top_parallel_collections} empty="No parallel in another early work has been traced." />
+          </div>
+          {stats.internal_repeat_total > 0 ? (
+            <p className="mt-6 text-muted">
+              Links between repeated reports within this book: {stats.internal_repeat_total.toLocaleString("en")}.
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <p className="mt-8 leading-7 text-muted">Quotation links between this collection and others have not been traced yet.</p>
+      )}
+    </section>
+  );
+}
+
 export default async function BookDetailPage({ params }: { params: Promise<{ bookId: string }> }) {
   const { bookId } = await params;
   const book = await getBook(Number(bookId));
   if (!book) notFound();
   const title = formatArabicTitle(book.title_original);
-  const englishTitle = ENGLISH_TITLES[book.source_book_id] ?? "Library volume";
-  const maturity = corpusMaturity(book.source_book_id);
+  const englishTitle = COLLECTION_NAMES[book.source_book_id] ?? "Library volume";
+  const maturity = corpusMaturity(book.source_book_id, book.corpus_tier);
   const cover = getEditionCover(book.source_book_id);
   const hasStructuredContents = ["11005", "11021"].includes(book.source_book_id);
-  const kitabs = hasStructuredContents ? await getBookKitabs(book.id) : [];
+  const [kitabs, stats] = await Promise.all([
+    hasStructuredContents ? getBookKitabs(book.id) : [],
+    // The ledger is a supplement: a slow count must not take the book page down.
+    book.segmented_hadith_count > 0 ? getBookHadithStats(book.id).catch(() => null) : null,
+  ]);
   const firstKitab = kitabs.find((kitab) => kitab.first_chapter_id !== null);
   const chapterReaderHref = firstKitab
     ? `/read/${book.id}/kitab/${encodeURIComponent(firstKitab.kitab_id)}/${firstKitab.first_chapter_id}?v=${firstKitab.volume}`
@@ -60,9 +166,9 @@ export default async function BookDetailPage({ params }: { params: Promise<{ boo
       <div className="mt-6 grid gap-8 border-t border-border pt-8 lg:grid-cols-[12rem_minmax(0,1fr)_16rem] lg:gap-10">
         <figure className="mx-auto w-full max-w-44 lg:mx-0">
           <div className="relative aspect-[0.72] overflow-hidden rounded-sm border border-border bg-surface-2">
-            {cover?.src ? (
+            {cover ? (
               <Image
-                src={cover.src}
+                src={cover}
                 alt={`${englishTitle} - cover of the catalogued edition`}
                 fill
                 priority
@@ -77,7 +183,7 @@ export default async function BookDetailPage({ params }: { params: Promise<{ boo
             )}
           </div>
           <figcaption className="mt-2 text-xs leading-5 text-muted">
-            {cover?.src ? "Catalogued edition cover" : "Archival placeholder"}
+            {cover ? "Catalogued edition cover" : "Archival placeholder"}
           </figcaption>
         </figure>
 
@@ -159,6 +265,8 @@ export default async function BookDetailPage({ params }: { params: Promise<{ boo
           <a href={book.source_url} target="_blank" rel="noopener noreferrer" className="mt-5 inline-flex text-sm font-semibold text-accent hover:underline">Open source record ↗</a>
         </aside>
       </div>
+
+      {stats ? <CorpusLedger stats={stats} /> : null}
     </div>
   );
 }

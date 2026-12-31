@@ -26,6 +26,7 @@ from eshia_research.compiler_dependency import (
     verify_proposition_in_witness,
 )
 from eshia_research.corpus import CANONICAL_FOUR_BOOK_SOURCE_IDS
+from eshia_research.witness_eligibility import is_primary_witness_eligible
 from eshia_research.discourse_layers import segment_hadith_discourse
 from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import search_hadiths_fts, search_staged_reports_fts
@@ -70,7 +71,7 @@ from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
 from eshia_research.rijal.tabaqat import RELIABLE_GEN_METHODS
 from eshia_research.stage2_extract import COMPILER_DEATH_AH, strip_cross_ref_suffix
 
-_STAGED_UID_RE = re.compile(r"^staged:(?:.+:)?(\d+)$")
+_STAGED_UID_RE = re.compile(r"^(?:staged-|(?:staged|collection):(?:.+:)?)(\d+)$")
 _BACKREF_SURFACES = frozenset(
     normalise_arabic_persian(x)
     for x in ("عنه", "وعنه", "وبهذا الإسناد", "بهذا الإسناد", "عنهما", "وعنهما")
@@ -925,6 +926,23 @@ def compute_witness_ledger(
     four_books_count = 0
     stage2_count = 0
 
+    quarantined_ids = quarantined_source_book_ids()
+    eligible_uids = {
+        uid for uid, h in fb_by_uid.items()
+        if is_primary_witness_eligible(
+            source_book_id=h.book.source_book_id, store="hadith",
+            is_quarantined=h.book.source_book_id in quarantined_ids,
+            is_retired=uid in retired_fragment_uids,
+        )
+    }
+    eligible_uids.update(
+        uid for uid, rid in st_requested.items()
+        if (sr := st_by_id.get(rid)) is not None and is_primary_witness_eligible(
+            source_book_id=sr.source_book_id, store="staged", tier=sr.tier, layer=sr.layer,
+            is_quarantined=sr.source_book_id in quarantined_ids,
+        )
+    )
+
     # Aggregation maps (key -> sets/lists)
     endpoint_map: dict[str, dict[str, Any]] = {}
     link_roles: dict[str, dict[str, Any]] = {}
@@ -946,6 +964,9 @@ def compute_witness_ledger(
         if not non_masum_nodes:
             return None, None, [], []
 
+        # Keep secondary chains inspectable without registering them in
+        # the aggregate endpoint and common-link maps.
+        endpoints = endpoint_map if uid in eligible_uids else {}
         named_nodes = [n for n in non_masum_nodes if not n["is_gap"]]
         terminal_node = non_masum_nodes[-1]
         last_named_node = named_nodes[-1] if named_nodes else None
@@ -979,7 +1000,7 @@ def compute_witness_ledger(
             )
             ep_key = f"anonymous:{terminal_node['surface_norm']}{via_suffix}"
             ep_label = f"[راوٍ غير مسمى: {terminal_node['surface_form']}]"
-            ep_entry = endpoint_map.setdefault(
+            ep_entry = endpoints.setdefault(
                 ep_key,
                 {
                     "endpoint_key": ep_key,
@@ -1011,7 +1032,7 @@ def compute_witness_ledger(
                 terminal_node["canonical_name_ar"],
                 terminal_node["surface_norm"],
             )
-            ep_entry = endpoint_map.setdefault(
+            ep_entry = endpoints.setdefault(
                 ep_key,
                 {
                     "endpoint_key": ep_key,
@@ -1036,7 +1057,7 @@ def compute_witness_ledger(
 
         # Register every non-Ma'sum named node with its TRUE role
         # (a transmitter before `عن رجل` is an intermediary, NEVER a direct endpoint!)
-        for nd in named_nodes:
+        for nd in named_nodes if uid in eligible_uids else ():
             lk, ll = _normalise_link_key(
                 nd["cluster_root_id"], nd["canonical_name_ar"], nd["surface_norm"]
             )
@@ -1129,7 +1150,7 @@ def compute_witness_ledger(
             if sr is None:
                 not_found_set.add(uid)
                 continue
-            stage2_count += 1
+            stage2_count += int(uid in eligible_uids)
             sbid = sr.source_book_id
             book = st_books_by_sbid.get(sbid)
             btitle = book.title_original if book else sbid
@@ -1186,6 +1207,11 @@ def compute_witness_ledger(
                             psr is None
                             or psr.source_book_id != sr.source_book_id
                             or psr.volume != sr.volume
+                            or (uid in eligible_uids and not is_primary_witness_eligible(
+                                source_book_id=psr.source_book_id, store="staged",
+                                tier=psr.tier, layer=psr.layer,
+                                is_quarantined=psr.source_book_id in quarantined_ids,
+                            ))
                         ):
                             continue
                         psc_list = prev_st_chains_by_rid.get(psr.id) or st_chains_by_rid.get(psr.id, [])
@@ -1344,7 +1370,7 @@ def compute_witness_ledger(
             if h is None:
                 not_found_set.add(uid)
                 continue
-            four_books_count += 1
+            four_books_count += int(uid in eligible_uids)
             sbid = h.book.source_book_id
             btitle = h.book.title_original
             manifest_meta = _manifest_for_book(h.book)
@@ -1646,9 +1672,9 @@ def compute_witness_ledger(
 
     # 3b. Permutation-invariant dependency graph & Transmission Family construction
     n_wit = len(witness_records)
-    quarantined_ids = quarantined_source_book_ids()
     for w in witness_records:
-        w["is_quarantined_compilation"] = w["source_book_id"] in quarantined_ids
+        w["primary_witness_eligible"] = w["witness_uid"] in eligible_uids
+        w["is_quarantined_compilation"] = not w["primary_witness_eligible"]
     primary_indices = {
         i for i, w in enumerate(witness_records) if not w["is_quarantined_compilation"]
     }
@@ -2039,7 +2065,8 @@ def compute_witness_ledger(
             w_m = witness_records[m_idx]
             w_m["family_id"] = fam_id
             own_c = COMPILER_BY_BOOK_ID.get(w_m["source_book_id"])
-            fam_compilers.add(own_c.key if own_c is not None else f"book:{w_m['source_book_id']}")
+            if m_idx in primary_indices:
+                fam_compilers.add(own_c.key if own_c is not None else f"book:{w_m['source_book_id']}")
 
             w_m["is_independent_witness"] = w_m["is_family_representative"] = (
                 independent_family and m_idx == rep_idx

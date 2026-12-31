@@ -71,6 +71,8 @@ class TokenizedChain:
     tokens: list[IsnadToken]
     flags: set[str] = field(default_factory=set)
 
+    tahwil_part: int = 0
+
     @property
     def needs_review(self) -> bool:
         return not self.tokens or bool(self.flags & REVIEW_FLAGS)
@@ -79,7 +81,8 @@ class TokenizedChain:
 # --- cleaning ---------------------------------------------------------------
 _FOOTNOTE_MARKER_RE = re.compile(r"[\[(]\s*[0-9٠-٩۰-۹]+\s*[\])]\s*[.:]?")
 _ZW_RE = re.compile("[‌‍‎‏]")
-_PAREN_RE = re.compile(r"[()\[\]«»]")
+_PAREN_RE = re.compile(r"[()\[\]«»/*\"'“”‘’,;؛]+")
+_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u064A\u0671-\u06D3]")
 _EDITORIAL_BRACKET_RE = re.compile(
     r"\[\s*" + _n("على نبينا و") + r"\s*\]"
 )
@@ -101,7 +104,7 @@ _INSERTED_BASMALA_RE = re.compile(
     _n("بسم الله الرحمن الرحيم وبه نستعين وله الحمد")
 )
 _CHAIN_APPARATUS_RE = re.compile(
-    _n("في كتاب المشيخة بلفظ آخر") + r"|" + _n("باسناد له")
+    _n("في كتاب المشيخة بلفظ آخر")
 )
 _LEXICAL_GLOSS_RE = re.compile(
     _n("الاقط") + r"\s*:\s*.*?(?=" + _n("قال") + r"(?:\s|$))"
@@ -111,9 +114,15 @@ _DASH_RE = re.compile(r"[\-–—]+")
 _WS_RE = re.compile(r"\s+")
 
 
-# The printed report number sometimes survives into isnad_raw («2553- و روى
-# الحلبي…»). It is apparatus, never a narrator, and a digit anywhere in a
-# segment used to condemn that segment as citation noise.
+_PAREN_CITATION_PRESERVE_RE = re.compile(
+    _n(r"(?:اسناد|اسانيد|سند|مرسل|مرفوع|منقطع)")
+)
+
+
+def _strip_paren_citation(match: re.Match) -> str:
+    if _PAREN_CITATION_PRESERVE_RE.search(_n(match.group(0))):
+        return match.group(0)
+    return " "
 _LEADING_REPORT_NUMBER_RE = re.compile(r"^[0-9٠-٩۰-۹]+\s+(?=\S)")
 
 
@@ -139,7 +148,7 @@ def clean_isnad_text(raw: str) -> str:
     text = _ZW_RE.sub(" ", text)
     text = _FOOTNOTE_MARKER_RE.sub(" ", text)
     text = _EDITORIAL_BRACKET_RE.sub(" ", text)
-    text = _PAREN_CITATION_RE.sub(" ", text)
+    text = _PAREN_CITATION_RE.sub(_strip_paren_citation, text)
     text = _BOOK_CITATION_RE.sub(" ", text)
     text = _QURAN_CITATION_RE.sub(" ", text)
     text = _INSERTED_BASMALA_RE.sub(" ", text)
@@ -236,15 +245,33 @@ _COLLECTIVE_RE = re.compile(
     )
     + ")"
 )
+_NAMED_YUQALU_LAHU_RE = re.compile(
+    _n(r"^(?:رجل|شيخ|امراة)\b.*?\b(?:يقال\s+له|يقال\s+لها|اسمه|اسمها)\s+(?P<named>\S+.*)$")
+)
 _UNKNOWN_RE = re.compile(
-    "^(?:"
-    + _n("(?:رجل|شيخ) من") + r"\s.*"
-    + "|" + _n("بعض من") + r"(?:\s.*)?"
-    + "|" + "|".join(
-        _n(h)
-        for h in ("رجل", "بعض أصحابه", "بعض رجاله", "بعضهم")
-    )
+    "^(?!.*" + _n(r"\b(?:يقال\s+له|يقال\s+لها|اسمه|اسمها)\s+\S") + ")(?:"
+    + _n(r"رجل(?!\s+صالح\b)(?:\s.*)?|رجلين(?:\s.*)?|رجلان(?:\s.*)?|رجال\s+شتى(?:\s.*)?")
+    + "|" + _n(r"شيخ(?:\s+(?!بن\b|ابن\b|الطائفة\b|الطایفة\b|السنة\b)\S+(?:\s+من\s+.*)?)?")
+    + "|" + _n(r"امرأة(?:\s+(?:من|مؤمنة|صالحة|عنه|له)\b.*)?|امرأتين(?:\s.*)?")
+    + "|" + _n(r"بعض(?:\s+(?!الائمة\b|الصادقين\b)\S+(?:\s.*)?)?")
+    + "|" + _n(r"ثقة(?:\s+(?!الاسلام\b).*)?|الثقة(?:\s+من\b.*)?")
+    + "|" + _n(r"مولى\s+ل\S+(?:\s.*)?|(?:اخ|صاحب|مولى|صديق)\s+له(?:\s.*)?")
+    + "|" + _n(r"(?:غير\s*واحد|غيرو\s+احد)(?:\s.*)?")
+    + "|" + _n(r"(?:رجاله|رجالهم|رجالهما|مشايخه|مشيخته|شيوخه|أصحابه)(?:\s.*)?")
+    + "|" + "|".join(_n(h) for h in ("غيره", "بعضهم"))
     + ")$"
+)
+_IMAM_ANON_PREFIX_RE = re.compile(
+    "^(?!.*" + _n(r"\b(?:يقال\s+له|يقال\s+لها|اسمه|اسمها)\s+\S") + ")"
+    + _n(
+        r"(?:رجل(?!\s+صالح\b)\s+.+|رجلين\s+.+|رجلان\s+.+"
+        r"|(?:امراة|شيخ)\s+(?:من|عن|سال|سالت|روى|روت|كان|كانت)\b.*"
+        r"|مولى\s+ل\S+.*"
+        r"|(?:من|ممن)\s+(?:سمع|راى|حضر|شهد)\b.*"
+        r"|بعض\s+(?!الائمة\b|الصادقين\b)\S+.*"
+        r"|الثقة\s+من\b.*|ثقة(?!\s+الاسلام\b)\s+.+"
+        r"|(?:غير\s*واحد|غيرو\s+احد)\b.*)$"
+    )
 )
 # Anonymous people that stay COLLECTIVE nodes but are still unnamed links.
 _ANONYMOUS_COLLECTIVE_RE = re.compile(
@@ -260,18 +287,22 @@ OMITTED_INTERMEDIARY = "omitted_intermediary_raf"
 _ANON_LINK = (
     _n("عمن")
     + r"(?:\s+(?:"
-    + _n("حدثه|حدثة|حدثنا|حدثني|أخبره|أخبرنا|ذكره|رواه|رواة|سمعه|روى|روي")
+    + _n("حدثه|حدثة|حدثنا|حدثني|أخبره|أخبرنا|أخبرني|ذكره|رواه|رواة|سمعه|سمع|رأى|حضر|روى|روي|أثق به|يوثق به|يثق به")
     + r"))?"
-    + r"|" + _n("من") + r"\s+(?:" + _n("حدثه|أخبره|ذكره|رواه") + r")"
+    + r"|" + _n("(?:من|ممن)") + r"\s+(?:" + _n("حدثه|حدثني|حدثنا|أخبره|أخبرني|أخبرنا|ذكره|رواه|سمعه|سمع|رأى|حضر|شهد|أثق به|يوثق به|يثق به|لا أتهم") + r")"
 )
 # Words that only describe the unnamed person («عمن ذكره من أصحابنا»).
 _ANON_LINK = (
     "(?:" + _ANON_LINK + r")(?:\s+(?:"
-    + _n("من أصحابنا|من أصحابه|ممن يوثق به|ممن يثق به") + r"))*"
+    + _n("من أصحابنا|من أصحابه|ممن يوثق به|ممن يثق به|ممن أثق به") + r"))*"
 )
 _OMITTED_LINK = (
-    _n("رفع") + r"\s+" + _n("الحديث")
-    + r"|" + _n("رفعوه|يرفعه|رفعه|مرفوعا|مرسلا|مقطوعا")
+    _n(r"(?:يرفع(?:ان|ون)?|رفع(?:ا|وا)?|يسند(?:ان|ون)?)\s+(?:(?:ال)?(?:حديث|خبر|اسناد|سند)|ذلك|الي)")
+    + r"|" + _n(r"(?:في\s+(?:اسناد|سند)|باسناده?|باسانيده?|بسنده?)") + r"\s+" + _n("له")
+    + r"|" + _n(r"(?:حذف|محذوف)\s+(?:ال)?(?:اسناد|سند)")
+    + r"|" + _n("(?:في|من)") + r"\s+" + _n("المراسيل")
+    + r"|(?<!" + _n("نبي") + r"\s)(?<!" + _n("رسول") + r"\s)" + _n("مرسلا?")
+    + r"|" + _n(r"رفعاه|يرفعانه|يرفعونه|رفعوه|يرفعه|رفعه(?!\s+الله\b)|مرفوعا?|مقطوعا?|معلقا|بلاغا|معنعنا")
 )
 _GAP_MARKER_RE = re.compile(rf"(?:^|\s)(?:{_ANON_LINK}|{_OMITTED_LINK})(?=\s|[.:،]|$)")
 _LEADING_AN_RE = re.compile("^" + _n("عن") + r"\s+")
@@ -283,10 +314,55 @@ _PRONOUN_KINDS = {
     _n("عمه"): "uncle",
     _n("عنه"): "anaphora",
     _n("وعنه"): "anaphora",
+    _n("عنها"): "anaphora",
+    _n("وعنها"): "anaphora",
+    _n("عنهما"): "anaphora",
+    _n("وعنهما"): "anaphora",
+    _n("عنهم"): "anaphora",
+    _n("وعنهم"): "anaphora",
     _n("بهذا الاسناد"): "same_isnad",
     _n("وبهذا الاسناد"): "same_isnad",
     _n("بهذا الإسناد"): "same_isnad",
+    _n("بإسناده"): "same_isnad",
+    _n("وبإسناده"): "same_isnad",
+    _n("بالإسناد"): "same_isnad",
+    _n("وبالإسناد"): "same_isnad",
 }
+COMPRESSED_ISNAD_CORE_PATTERN = (
+    r"(?!بالسندي(?=$|[\s،.:؛()\[\]«»\-–—/]))"
+    r"(?:"
+    r"ب(?:هذ[اا]?\s*ال|هذين\s*ال|هذه\s*ال|تلك\s*ال|ذلك\s*ال|حذف\s*ال|ال)?"
+    r"(?:[اإأئ]?س{1,2}ناد(?:ين|ان|ي)?|اسانيد|سناد|سند(?:ين|ان|ي)?)"
+    r"(?:ه|ها|هما|هم|نا|ي)?"
+    r"(?:المتقدم(?:ين|ان)?|المذكور(?:ين|ان)?|الاول(?:ين)?|السابق(?:ين)?|المتصل(?:ين)?)?"
+    r"(?!\s+(?:له|بن|ابن)(?:$|[\s،.:؛()\[\]«»\-–—/]))"
+    r"|ب[اإأئ]?\s+سناد(?:ه|ها|هما|هم|نا|ي)?(?!\s+له(?:$|[\s،.:؛()\[\]«»\-–—/]))"
+    r"|(?:وي|ل)اسناده"
+    r"|ب(?:ثلاثة|اربعة|خمسة|ستة|سبعة|عدة|جميع|سائر)\s+(?:ال)?(?:اسانيد|طرق)"
+    r"|ب(?:بقية|تمام|باقي|ذيل|نفس|عين|اختصار\s+في)\s+(?:ال)?(?:سند|اسناد|اسانيد)"
+    r"|ب(?:طريقين|طريقه)"
+    r")"
+)
+_ANAPHORA_PRONOUN_RE = re.compile(
+    _n(r"^و?(?:عنه|عنها|عنهما|عنهم)(?:[\s؛،.:]*(?:جميعا|ايضا|رحمه الله|قدس سره|ره))?[؛،.:]*$")
+)
+_SAME_ISNAD_PRONOUN_RE = re.compile(
+    _n(
+        rf"^(?:(?:و?\s*(?:منه\s+|عنه\s+|ايضا\s+)?)?{COMPRESSED_ISNAD_CORE_PATTERN}(?=\s|[،.:؛]|$).*"
+        r"|و?\s*(?:ال)?(?:اسناد|اسانيد|سند))$"
+    )
+)
+
+
+def pronoun_relation_kind(norm: str) -> str | None:
+    """Classify literal and qualified isnad backreferences/kinship pronouns."""
+    if norm in _PRONOUN_KINDS:
+        return _PRONOUN_KINDS[norm]
+    if _ANAPHORA_PRONOUN_RE.match(norm):
+        return "anaphora"
+    if _SAME_ISNAD_PRONOUN_RE.match(norm):
+        return "same_isnad"
+    return None
 
 # --- transmission phrases ---------------------------------------------------
 _PHRASES = (
@@ -358,7 +434,7 @@ _CHAIN_CONTINUATION_RE = re.compile(rf"^(?:{_n('و')}\s*)?(?:{_PHRASE_ALT})\s+\S
 _MURSAL_PHRASES = {_n("روي"), _n("روى"), _n("يروى")}
 _DIGIT_RE = re.compile(r"[0-9٠-٩۰-۹]")
 _TAHWIL_RE = re.compile(r"\sح(?:\s|$)")
-_JAMIAN_RE = re.compile(r"(?:^|\s)" + _n("جميعا") + r"(?=\s|$)")
+_JAMIAN_RE = re.compile(r"(?:^|\s)" + _n("(?:جميعا|معا|كلاهما)") + r"(?=\s|$)")
 _PARALLEL_PERIOD_RE = re.compile(
     r"\S\s*\.\s+و?(?=[^.\n]{0,80}(?:^|\s)(?:بن|ابن)(?:\s|$))"
     r"(?=[^.\n]{0,80}(?:^|\s)عن(?:\s|$))"
@@ -463,15 +539,24 @@ def _looks_like_matn(norm: str) -> bool:
 
 def _classify(raw: str, phrase: str | None) -> IsnadToken | None:
     norm = _tidy_token(raw)
-    if not norm or norm in _NOT_A_NAME:
+    if not norm or norm in _NOT_A_NAME or not _ARABIC_LETTER_RE.search(norm):
         return None
+    if yuqalu := _NAMED_YUQALU_LAHU_RE.match(norm):
+        named_tail = _tidy_token(yuqalu.group("named"))
+        if named_tail and _ARABIC_LETTER_RE.search(named_tail):
+            return IsnadToken(raw=named_tail, norm=named_tail, phrase=phrase, node_type=NAMED)
+    if _IMAM_ANON_PREFIX_RE.match(norm):
+        kind = COLLECTIVE if _COLLECTIVE_RE.match(norm) else UNKNOWN
+        return IsnadToken(
+            raw=norm, norm=norm, phrase=phrase, node_type=kind, relation_kind=ANONYMOUS_PERSON
+        )
     if _is_imam(norm):
         kind = "ambiguous" if norm.startswith(_n("أحدهما")) else None
         return IsnadToken(raw=norm, norm=norm, phrase=phrase, node_type=IMAM, relation_kind=kind)
-    if norm in _PRONOUN_KINDS:
+    if (p_kind := pronoun_relation_kind(norm)) is not None:
         return IsnadToken(
             raw=norm, norm=norm, phrase=phrase, node_type=PRONOUN,
-            relation_kind=_PRONOUN_KINDS[norm],
+            relation_kind=p_kind,
         )
     if _COLLECTIVE_RE.match(norm):
         kind = ANONYMOUS_PERSON if _ANONYMOUS_COLLECTIVE_RE.match(norm) else None
@@ -600,7 +685,11 @@ def _split_segments(text: str) -> list[_Segment]:
             segments.append(_Segment(phrase=phrase, text=chunk, fork=fork))
 
     for match in _SPLIT_RE.finditer(text):
-        close(text[last_end : match.start()].strip())
+        chunk = text[last_end : match.start()].strip()
+        if not chunk and phrase == _n("بإسناده عن"):
+            segments.append(_Segment(phrase=None, text=_n("بإسناده"), fork=fork))
+        else:
+            close(chunk)
         last_end = match.end()
         if match.group("phrase"):
             phrase = _WS_RE.sub(" ", match.group("phrase"))
@@ -629,7 +718,8 @@ def _split_segments(text: str) -> list[_Segment]:
 def _co_narrator_parts(segment_text: str, *, allow_honorific: bool = True) -> list[str]:
     """Split same-tier co-narrators on a top-level «و». Collective phrases
     («عدة من أصحابنا منهم فلان وفلان») are kept whole."""
-    if _COLLECTIVE_RE.match(_tidy_token(segment_text)):
+    tidied = _tidy_token(segment_text)
+    if _COLLECTIVE_RE.match(tidied) or pronoun_relation_kind(tidied) in ("same_isnad", "anaphora"):
         return [segment_text]
     alias_clause = re.search(r"\s+و\s*" + _n("يقال له") + r"(?:\s|$)", segment_text)
     if alias_clause:
@@ -1039,9 +1129,190 @@ def _split_branches(text: str) -> list[tuple[str, set[str]]]:
     return branches
 
 
+
+@dataclass
+class PreprocessedIsnad:
+    clean_isnad: str
+    declared_sigla: list[str]
+    opening_kind: str
+
+
+# The digits are typeface codes in this edition only. A page number, footnote
+# or a digit embedded in a reference must survive preprocessing unchanged.
+_FONT_CODES = {"7": "عليه السلام", "8": "عليهما السلام", "9": "صلى الله عليه وآله",
+               "6": "رضي الله عنه", "2": "رحمه الله"}
+_FONT_NAME = re.compile(_n(
+    r"(?:^|\s)و?(?:رسول الله|النبي|أمير المؤمنين|علي|الحسن|الحسين|الرضا|الصادق|الباقر|"
+    r"الكاظم|الهادي|العسكري|الجواد|أحدهما|الصادقين|الحسنين|"
+    r"أب[واي] ?(?:عبد ?الله|الحسن|جعفر|إبراهيم|محمد)|\w+ بن \w+(?: بن \w+)?)$"
+))
+_SCHOLAR_NAME = re.compile(_n(r"(?:^|\s)(?:الصدوق|المفيد|الطوسي|الكليني|الشيخ|أبي|والدي|ابن \w+|\w+ بن \w+)$"))
+_SHORT_SIGLA = set(_n("كا ل لى لي ن ع ير سن ف يد مع ب ثو عل فس يب صا يه كمال عدة ومنه الكافي التهذيب الفقيه الاستبصار").split())
+
+
+def _decode_bihar(text: str) -> str:
+    def decode(m: re.Match) -> str:
+        digit = m[0]
+        before = _n(text[max(0, m.start()-72):m.start()]).rstrip(" (")
+        if digit == "9":
+            valid = re.search(_n(r"(?:^|\s)(?:رسول الله|النبي|محمد|المصطفى)$"), before)
+        else:
+            valid = (_SCHOLAR_NAME if digit in "26" else _FONT_NAME).search(before)
+        return " " + _FONT_CODES[digit] if valid else digit
+
+    return re.sub(r"(?<![\d/\[(])[26789](?=\s|[،.:؛]|$)", decode, text)
+
+
+def preprocess_compendium_isnad(
+    isnad_raw: str | None, matn_raw: str | None = None, source_book_id: str | None = None,
+    *, allow_matn_opening_recovery: bool = False,
+) -> PreprocessedIsnad:
+    recover = not (isnad_raw or "").strip()
+    text = ((matn_raw or "")[:600] if recover else (isnad_raw or "")).strip()
+    sigla: list[str] = []
+    if source_book_id and source_book_id not in {"11005", "11021", "10083", "11002", "71860"}:
+        text = re.sub(r"^(?:\s*(?:\[?\d+\]?|\(\d+\)|/\s*\d*|\d+\s*/\s*\d+|[*]+)\s*[-ـ–.]?\s*)+", "", text)
+    while source_book_id == "71660":
+        header = re.match(r"([^،:/\d]{1,45})[،, ]+\s*(?:\d+\s*/\s*)+\d+\s*[،,:-]*\s*", text)
+        if not header:
+            break
+        sigla.append(header[1].strip())
+        text = text[header.end():]
+    while source_book_id == "10565":
+        header = re.match(r"([^\d:،-]{1,52}?)\s+(?:[جص]\s*)?\d+(?:\s*[جص/]\s*\d+)*\s*[-ـ–]\s*(?:(?:أصول|اصول|فروع|روضه|روضة)\s*[-ـ–]\s*)?", text)
+        if not header:
+            break
+        h_clean = header[1].strip(" -ـ–")
+        if pronoun_relation_kind(_n(h_clean)) is not None:
+            text = f"{h_clean} {text[header.end():]}".strip()
+            break
+        sigla.append(header[1].strip())
+        text = text[header.end():]
+    head, colon, tail = text.partition(":")
+    if colon and 0 < len(head) <= 65:
+        parts = [strip_diacritics(p.strip()) for p in re.split("[،,]", head) if p.strip()]
+        key = _n(head)
+        if parts and (all(_n(p) in _SHORT_SIGLA for p in parts) or (
+            source_book_id in {"71860", "11015", "11025"}
+            and not re.search(
+                _n(
+                    rf"(?:^|\s)و?(?:عن|عنه|عنها|عنهما|عنهم|{COMPRESSED_ISNAD_CORE_PATTERN}"
+                    r"|حدثنا|حدثني|قال|روى|روي|أخبرنا|أخبرني|سمعت|سألت)(?=\s|[،.:؛]|$)"
+                ),
+                key,
+            )
+            and not re.search(r"\d", key)
+            and (not re.search(r"\sبن\s", key) or key.startswith(_n("كتاب ")) or _n(" في ") in key.split())
+        )):
+            sigla.extend(parts)
+            text = tail.strip()
+    if source_book_id == "11005" and _KULAYNI_BYLINE.match(_n(text)):
+        # Source-aware indexing can identify the compiler even without مصنف.
+        text = _KULAYNI_BYLINE.sub("", clean_isnad_text(text))
+    if source_book_id == "71860":
+        text = _decode_bihar(text)
+    text = _WS_RE.sub(" ", text).strip()
+    if not recover:
+        return PreprocessedIsnad(text, sigla, "explicit_chain" if text else "empty")
+    if allow_matn_opening_recovery:
+        opening = re.sub(r"^و\s*", "", clean_isnad_text(text)) if re.match(
+            _n(r"^و\s*(?:روي|قال|سئل|حدثنا|أخبرنا|عن|بإسناده)\s"), _n(text)
+        ) else clean_isnad_text(text)
+        hit = _HONORIFIC_INLINE_RE.search(opening)
+        if hit:
+            prefix = opening[:hit.end()]
+            direct = re.match(_n(r"^(?:قال|سئل|روي عن|روى عن|عن)\s+"), prefix)
+            if direct and (
+                not re.search(_n(r"\sعن\s"), prefix[direct.end():])
+                and (_IMAM_REFERENCE_RE.match(prefix[direct.end():]) or re.match(
+                    _n(r"^(?:(?:الإمام\s+)?(?:أب[واي] ?(?:عبد ?الله|الحسن|جعفر|إبراهيم|محمد)|علي|الحسن|الحسين|الصادق|الباقر|الرضا|الكاظم))\s"),
+                    prefix[direct.end():],
+                ))
+            ):
+                return PreprocessedIsnad(prefix, sigla, "direct_masum")
+            if re.match(_n(r"^و?(?:روي عن|عن|حدثنا|حدثني|أخبرنا|بإسناده عن)\s+"), prefix) or re.match(
+                _n(r"^\w+ بن \w+(?: \w+){0,4} عن "), prefix
+            ):
+                if len(prefix.split()) <= 65 and not _EMBEDDED_SPEECH_RE.search(prefix):
+                    return PreprocessedIsnad(prefix, sigla, "matn_chain")
+        # An explicit chain ending in a speech verb, with no named Imam.
+        speech = re.search(_n(r"\sقال(?:\s|$)"), opening)
+        if speech and re.match(_n(r"^(?:و?(?:حدثنا|حدثني|أخبرنا|عن)|\w+ بن \w+ .*?عن)\s+"), opening):
+            prefix = opening[:speech.start()]
+            if 2 <= len(prefix.split()) <= 60:
+                return PreprocessedIsnad(prefix, sigla, "matn_chain")
+    return PreprocessedIsnad("", sigla, "empty")
+
+
+_KULAYNI_BYLINE = re.compile(_n(
+    r"^قال (?:أبو جعفر )?محمد بن يعقوب الكليني(?: مصنف هذا الكتاب)?"
+    r"(?: رحمه الله| رضي الله عنه)?[ ،:]*"
+))
+_CONJUNCTION = re.compile(r"(?<!بن)\s+و(?:\s+|(?!" + _WAW_INITIAL_NAMES_ALT + r")(?=\S))")
+
+
+# This paired opening has an implicit junction after Ahmad. Without
+# the explicit adverb, arbitrary X و Y strings lack that attachment cue.
+_PAIRED_OPENING = re.compile(_n(
+    r"^(علي بن إبراهيم عن أبيه) و\s*(محمد بن يحيى عن أحمد بن محمد(?: بن عيسى)?) (عن .+)$"
+))
+
+
+def _convergent_routes(text: str) -> list[str] | None:
+    """Expand a single unambiguous join. A shared prefix is retained on both arms."""
+    joins = list(_JAMIAN_RE.finditer(text))
+    if not joins:
+        pair = _PAIRED_OPENING.match(text)
+        if pair and not _CONJUNCTION.search(pair[3][:_matn_boundary(pair[3])]):
+            return [f"{pair[i]} {pair[3]}" for i in (1, 2)]
+        return None
+    if len(joins) != 1 or joins[0].start() >= _matn_boundary(text):
+        return None
+    before = text[:joins[0].start()].strip(" ،")
+    stem = text[joins[0].end():].strip(" ،")
+    if "." in before or not re.match(_n(r"^(?:عن|رفعاه|يرفعانه|يرفعونه) "), stem):
+        return None
+    forks = list(_CONJUNCTION.finditer(before))
+    if len(forks) != 1 or _CONJUNCTION.search(stem[:_matn_boundary(stem)]):
+        return None
+    left = before[:forks[0].start()].strip(" ،")
+    right = before[forks[0].end():].strip(" ،")
+    if not left or not right or _HONORIFIC_INLINE_RE.search(before):
+        return None
+    l_segs, r_segs = _split_segments(left), _split_segments(right)
+    if not l_segs or not r_segs or any(seg.gap or seg.fork for seg in l_segs + r_segs):
+        return None
+    if any(len(_co_narrator_parts(seg.text)) != 1 for seg in l_segs + r_segs):
+        return None
+    if len(r_segs) == 1:
+        # X and Y are adjacent to the join, so only the final name varies.
+        last = l_segs[-1].text
+        prefix = left[:len(left)-len(last)]
+        if not prefix and left.split()[0] in _MURSAL_PHRASES:
+            return None
+        right = prefix + right
+    elif len(l_segs) != 2 or len(r_segs) != 2 or not all(
+        _PERSON_SHAPED_RE.search(seg.text) and not _ANONYMOUS_COLLECTIVE_RE.match(seg.text)
+        for seg in (l_segs[0], r_segs[0])
+    ):
+        return None
+    for seg in l_segs + r_segs:
+        name = _tidy_token(seg.text)
+        token = _classify(name, seg.phrase)
+        if not token or token.node_type not in (NAMED, PRONOUN, COLLECTIVE) or _looks_like_matn(name) or len(name.split()) > 8:
+            return None
+    if left == right or (len(r_segs) > 1 and l_segs[0].text == r_segs[0].text):
+        return None
+    return [f"{arm} {stem}" for arm in (left, right)]
+
+
 def tokenize_isnad_with_route_groups(isnad_raw: str) -> list[tuple[int, TokenizedChain]]:
     """Tokenize one hadith's isnad into `(independent_route_group_id, TokenizedChain)` pairs."""
     text = clean_isnad_text(isnad_raw)
+    # Without book provenance retain the v5 literal transmitter when the
+    # byline lacks an explicit compiler designation (e.g. حدثني).
+    if _n("مصنف هذا الكتاب") in text:
+        text = _KULAYNI_BYLINE.sub("", text)
     global_flags: set[str] = set()
 
     # The long al-Faqih testament is preceded by al-Saduq's compiler byline.
@@ -1074,9 +1345,26 @@ def tokenize_isnad_with_route_groups(isnad_raw: str) -> list[tuple[int, Tokenize
 
     out: list[tuple[int, TokenizedChain]] = []
     route_idx = 0
-    for part in parts:
-        for branch, branch_flags in _split_branches(part):
-            for sc in _tokenize_single(branch, global_flags | branch_flags):
+    for part_idx, part in enumerate(parts):
+        part_flags = global_flags.copy()
+        if len(parts) > 1:
+            part_flags.discard("mursal_opening")
+            if re.match(_n(r"^و?\s*(?:روي|يروى) "), part.strip()):
+                part_flags.add("mursal_opening")
+        branches = _split_branches(part)
+        for branch, branch_flags in branches:
+            arms = _convergent_routes(branch) if len(branches) == 1 and len(parts) == 1 else None
+            if not arms and _PAIRED_OPENING.match(branch):
+                branch_flags.add("multi_route")
+            if arms:
+                for arm in arms:
+                    for sc in _tokenize_single(arm, part_flags | {"convergence_expanded"}):
+                        sc.tahwil_part = part_idx
+                        out.append((route_idx, sc))
+                    route_idx += 1
+                continue
+            for sc in _tokenize_single(branch, part_flags | branch_flags):
+                sc.tahwil_part = part_idx
                 out.append((route_idx, sc))
                 if "multi_route" in sc.flags:
                     route_idx += 1
@@ -1170,7 +1458,44 @@ def _tokenize_single(text: str, flags: set[str]) -> list[TokenizedChain]:
                 continue
             if _CITATION_NOISE_RE.search(seg_text) or _DIGIT_RE.search(seg_text):
                 chain_flags.add("citation_noise")
+                if re.search(_n(rf"(?:^|\s)و?{COMPRESSED_ISNAD_CORE_PATTERN}(?=\s|[،.:؛]|$)"), seg_text):
+                    chain_flags.add("compressed_isnad")
                 continue
+            next_gap_idx = next(
+                (i for i in range(seg_idx + 1, len(kept)) if kept[i].gap is not None),
+                None,
+            )
+            _qala_re = re.compile(r"\s" + _n("(?:قالا|قالت|قال|يقول)") + r"\s")
+            has_pre_speech_later_gap = next_gap_idx is not None and not any(
+                _qala_re.search(kept[j].text)
+                for j in range(seg_idx, next_gap_idx)
+            )
+            frame = re.search(_n(r"\sفي حديث\s"), seg_text)
+            if frame:
+                name = _classify(seg_text[:frame.start()], phrase)
+                spill = seg_text[frame.end():]
+                imam = _explicit_imam_reference(spill)
+                if not imam and _ASKED_RE.search(spill):
+                    imam = _extract_imam_from_spill(spill)
+                if name and name.node_type == NAMED and imam:
+                    tokens.append(name)
+                    gap_in_spill = _GAP_MARKER_RE.search(spill)
+                    if gap_in_spill:
+                        g_surf = gap_in_spill.group(0).strip()
+                        chain_flags.add("raf")
+                        tokens.append(
+                            IsnadToken(
+                                raw=g_surf,
+                                norm=g_surf,
+                                phrase=None,
+                                node_type=UNKNOWN,
+                                relation_kind=OMITTED_INTERMEDIARY,
+                            )
+                        )
+                    tokens.append(IsnadToken(imam, imam, None, IMAM))
+                    if has_pre_speech_later_gap:
+                        continue
+                    break
             boundary = _matn_boundary(seg_text, allow_honorific=phrase is not None)
             if boundary < len(seg_text):
                 head = seg_text[:boundary].strip()
@@ -1189,7 +1514,18 @@ def _tokenize_single(text: str, flags: set[str]) -> list[TokenizedChain]:
                         and kept[seg_idx + 1].gap is not None
                     ):
                         chain_flags.add("disjunctive_gap_doubt")
+                        break
+                    if has_pre_speech_later_gap:
+                        continue
                     break
+                if (
+                    has_pre_speech_later_gap
+                    and (
+                        _DESCRIPTIVE_TAIL_RE.search(seg_text)
+                        or re.search(_n(r"\sو?\s*ذكر\s+انه\s"), seg_text)
+                    )
+                ):
+                    continue
                 imam = _extract_imam_from_spill(spill)
                 if imam is not None:
                     tokens.append(IsnadToken(raw=imam, norm=imam, phrase=None, node_type=IMAM))
@@ -1203,6 +1539,8 @@ def _tokenize_single(text: str, flags: set[str]) -> list[TokenizedChain]:
                 chain_flags.add("suspicious_token")
             tokens.append(token)
             if token.node_type == IMAM:
+                if has_pre_speech_later_gap:
+                    continue
                 break  # everything after the Imam is topic/matn, not chain
         if tokens and tokens[-1].node_type != IMAM:
             chain_flags.add("no_imam_terminal")

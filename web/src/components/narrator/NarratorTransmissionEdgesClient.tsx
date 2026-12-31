@@ -1,17 +1,18 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type {
   NarratorBookAppearanceCountRead,
   NarratorTransmissionEdgeRead,
   NarratorTransmissionEdgesRead,
   NarratorTransmissionSampleRead,
 } from "@/lib/api/types";
+import { getNarratorTransmissionEdges } from "@/lib/api/books";
 import { formatArabicText } from "@/lib/arabic";
+import { COLLECTION_NAMES } from "@/lib/corpus-maturity";
 import { amiri } from "@/lib/fonts";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000";
 const EDGE_LIMIT = 50;
 const SAMPLE_LIMIT = 5;
 
@@ -29,24 +30,9 @@ function sampleLocation(sample: NarratorTransmissionSampleRead): string {
     .join(" / ");
 }
 
-async function fetchEdges(params: {
-  narratorId: number;
-  sourceBookId: string | null;
-}): Promise<NarratorTransmissionEdgesRead> {
-  const query = new URLSearchParams();
-  if (params.sourceBookId) query.set("source_book_id", params.sourceBookId);
-  query.set("limit", String(EDGE_LIMIT));
-  query.set("sample_limit", String(SAMPLE_LIMIT));
-  const response = await fetch(
-    `${API_BASE_URL}/narrators/${params.narratorId}/transmission-edges?${query.toString()}`
-  );
-  if (!response.ok) throw new Error(response.statusText || "Could not load transmission graph");
-  return response.json() as Promise<NarratorTransmissionEdgesRead>;
-}
-
 function SampleLink({ sample }: { sample: NarratorTransmissionSampleRead }) {
   return (
-    <li className="rounded-lg border border-border bg-background p-3">
+    <li className="py-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <Link
           href={`/hadith/${encodeURIComponent(sample.public_id)}`}
@@ -74,12 +60,17 @@ function SampleLink({ sample }: { sample: NarratorTransmissionSampleRead }) {
   );
 }
 
+/** The person id where he has one: a bare number would be read as a Mu'jam narrator id. */
+function relatedProfile(edge: NarratorTransmissionEdgeRead): string {
+  return edge.related_narrator.profile_id ?? String(edge.related_narrator.id);
+}
+
 function EdgeCard({ edge }: { edge: NarratorTransmissionEdgeRead }) {
   return (
     <article className="rounded-lg border border-border bg-surface p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <Link
-          href={`/narrators/${edge.related_narrator.id}`}
+          href={`/narrators/${relatedProfile(edge)}`}
           dir="rtl"
           lang="ar"
           className={`${amiri.className} text-right text-2xl font-semibold text-accent hover:underline`}
@@ -95,16 +86,16 @@ function EdgeCard({ edge }: { edge: NarratorTransmissionEdgeRead }) {
         <div className="mt-3 flex flex-wrap gap-2">
           {edge.book_counts.map((count) => (
             <span key={count.source_book_id} className="rounded-full bg-badge px-2 py-0.5 text-xs text-muted">
-              {count.title_original}: {count.total}
+              {COLLECTION_NAMES[count.source_book_id] ?? count.title_original}: {count.total}
             </span>
           ))}
         </div>
       ) : null}
 
       {edge.samples.length ? (
-        <ul className="mt-3 space-y-2">
+        <ul className="mt-3 divide-y divide-border border-t border-border">
           {edge.samples.map((sample) => (
-            <SampleLink key={`${sample.hadith_id}-${sample.node_id}-${sample.related_node_id}`} sample={sample} />
+            <SampleLink key={`${sample.public_id}-${sample.node_id}-${sample.related_node_id}`} sample={sample} />
           ))}
         </ul>
       ) : null}
@@ -126,13 +117,13 @@ function EdgeList({
   return (
     <div className="space-y-3">
       <div>
-        <h3 className="text-sm font-semibold tracking-wide text-muted uppercase">{title}</h3>
+        <h3 className="font-semibold text-foreground">{title}</h3>
         <p className="mt-1 text-sm text-muted">{note}</p>
       </div>
       {edges.length ? (
         <div className="space-y-3">
           {edges.map((edge) => (
-            <EdgeCard key={edge.related_narrator.id} edge={edge} />
+            <EdgeCard key={relatedProfile(edge)} edge={edge} />
           ))}
         </div>
       ) : (
@@ -143,12 +134,12 @@ function EdgeList({
 }
 
 export function NarratorTransmissionEdgesClient({
-  narratorId,
+  profileId,
   counts,
   initialEdges,
   initialSourceBookId,
 }: {
-  narratorId: number;
+  profileId: string;
   counts: NarratorBookAppearanceCountRead[];
   initialEdges: NarratorTransmissionEdgesRead | null;
   initialSourceBookId: string | null;
@@ -158,16 +149,21 @@ export function NarratorTransmissionEdgesClient({
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
-  const selectedLabel = useMemo(() => {
-    if (!sourceBookId) return "all books";
-    return counts.find((count) => count.source_book_id === sourceBookId)?.title_original ?? sourceBookId;
-  }, [counts, sourceBookId]);
+  const selectedLabel = sourceBookId
+    ? (COLLECTION_NAMES[sourceBookId] ??
+      counts.find((count) => count.source_book_id === sourceBookId)?.title_original ??
+      sourceBookId)
+    : "all books";
 
   async function loadFilter(nextSourceBookId: string | null) {
     setLoading(true);
     setMessage(null);
     try {
-      const nextEdges = await fetchEdges({ narratorId, sourceBookId: nextSourceBookId });
+      const nextEdges = await getNarratorTransmissionEdges(profileId, {
+        sourceBookId: nextSourceBookId ?? undefined,
+        limit: EDGE_LIMIT,
+        sampleLimit: SAMPLE_LIMIT,
+      });
       setSourceBookId(nextSourceBookId);
       setEdges(nextEdges);
     } catch (error) {
@@ -184,7 +180,7 @@ export function NarratorTransmissionEdgesClient({
     <section className="mt-8 space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold tracking-wide text-muted uppercase">Transmission graph</h2>
+          <h2 className="font-serif text-2xl font-semibold text-foreground">Transmission</h2>
           <p className="mt-1 text-sm text-muted">
             Showing adjacent resolved narrators in {selectedLabel}. Counts are distinct hadiths.
           </p>
@@ -197,7 +193,7 @@ export function NarratorTransmissionEdgesClient({
             type="button"
             onClick={() => void loadFilter(null)}
             disabled={loading}
-            className={`rounded-full border px-3 py-1 text-sm ${
+            className={`min-h-11 rounded-full border px-3 py-1 text-sm ${
               sourceBookId === null
                 ? "border-accent bg-badge-verified text-accent"
                 : "border-border text-muted hover:border-accent hover:text-accent"
@@ -211,13 +207,13 @@ export function NarratorTransmissionEdgesClient({
               type="button"
               onClick={() => void loadFilter(count.source_book_id)}
               disabled={loading}
-              className={`rounded-full border px-3 py-1 text-sm ${
+              className={`min-h-11 rounded-full border px-3 py-1 text-sm ${
                 sourceBookId === count.source_book_id
                   ? "border-accent bg-badge-verified text-accent"
                   : "border-border text-muted hover:border-accent hover:text-accent"
               }`}
             >
-              {count.title_original}: {count.total}
+              {COLLECTION_NAMES[count.source_book_id] ?? count.title_original}: {count.total}
             </button>
           ))}
         </div>

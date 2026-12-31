@@ -28,6 +28,7 @@ export default async function BooksPage({
   const skip = Number(params.skip ?? 0) || 0;
   const books = await getBooks({ skip, limit: LIMIT, hasContent: view === "available" ? true : undefined });
   const priority = ["11005", "11021", "10083", "11002", "71860", "11025", "14036"];
+  const reports = books.reduce((sum, book) => sum + book.segmented_hadith_count, 0);
   const orderedBooks = [...books].sort((left, right) => {
     const leftRank = priority.indexOf(left.source_book_id);
     const rightRank = priority.indexOf(right.source_book_id);
@@ -69,7 +70,9 @@ export default async function BooksPage({
           {t.books.completeCatalogue}
         </Link>
         </div>
-        <p className="max-w-full text-xs font-medium text-[color:var(--stage-muted)]">{books.length} {t.books.worksShown}</p>
+        <p className="max-w-full text-xs font-medium text-[color:var(--stage-muted)]">{books.length} {t.books.worksShown}
+          {reports > 0 ? <span className="tabular-nums"> · {reports.toLocaleString("en")} segmented reports</span> : null}
+        </p>
       </div>
 
       <div className="mt-7 flex flex-wrap items-center justify-between gap-3 border-b border-[color:var(--stage-line)] pb-7 text-sm text-[color:var(--stage-muted)]">

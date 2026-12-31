@@ -46,6 +46,9 @@ from eshia_research.corpus import (
     CANONICAL_FOUR_BOOK_SOURCE_IDS,
     STAGE2_CHAINED_SOURCE_BOOK_IDS,
 )
+from eshia_research.witness_eligibility import (
+    DERIVATIVE_COMPENDIUM_SOURCE_BOOK_IDS, is_primary_witness_eligible,
+)
 from eshia_research.discourse_layers import segment_hadith_discourse
 from eshia_research.effective_reports import get_effective_hadith_text, is_retired_hadith
 from eshia_research.fts import (
@@ -122,7 +125,6 @@ AUDIT_PROTOCOL_SUMMARY: dict[str, Any] = {
 }
 
 _REJECTED_HADITH_STATUS = "rejected_non_hadith_fragment"
-_PRIMARY_LAYERS = frozenset({"primary_text", "embedded_letter"})
 _EARLY_RIJAL_IDS = ("14028", "10241", "12146", "14010")
 _ALL_MATRIX_RIJAL_IDS = ("14028", "10241", "12146", "14010", "27444", "14022")
 _RIJAL_LABELS = {
@@ -2315,6 +2317,13 @@ def run_forensic_sweep(
         if (allowed_sids is None or sid in allowed_sids) and sid not in excluded_q
     ]
 
+    if explicit_report_uids is not None or allowed_sids is not None:
+        stage2_filter.extend(
+            sid for sid in sorted(DERIVATIVE_COMPENDIUM_SOURCE_BOOK_IDS)
+            if (allowed_sids is None or sid in allowed_sids) and sid not in excluded_q
+        )
+    secondary_uids: list[str] = []
+
     # --- 1. Exhaustive retrieval (100% recall, no 25-hit cap) ---
     hadith_hits_queries: dict[int, list[str]] = defaultdict(list)
     staged_hits_queries: dict[int, list[str]] = defaultdict(list)
@@ -2332,7 +2341,7 @@ def run_forensic_sweep(
             u_clean = str(raw_u or "").strip()
             if not u_clean:
                 continue
-            m_sr = re.match(r"^(?:staged|collection):(?:.+:)?(\d+)$", u_clean)
+            m_sr = re.match(r"^(?:staged-|(?:staged|collection):(?:.+:)?)(\d+)$", u_clean)
             if m_sr:
                 wanted_sr_ids.append(int(m_sr.group(1)))
             else:
@@ -2551,9 +2560,17 @@ def run_forensic_sweep(
                     )
                 )
             )
-        loaded_hadiths: list[Hadith] = [
-            h for h in raw_loaded_hadiths if not is_retired_hadith(h, split_reviews_by_hid.get(h.id))
-        ]
+        loaded_hadiths: list[Hadith] = []
+        for h in raw_loaded_hadiths:
+            if is_retired_hadith(h, split_reviews_by_hid.get(h.id)):
+                continue
+            if is_primary_witness_eligible(
+                source_book_id=h.book.source_book_id, store="hadith",
+                is_quarantined=h.book.source_book_id in quarantined,
+            ):
+                loaded_hadiths.append(h)
+            else:
+                secondary_uids.append(h.public_id)
         h_ids_ok = [h.id for h in loaded_hadiths]
         chains_by_h: dict[int, list[Chain]] = defaultdict(list)
         all_chain_ids: list[int] = []
@@ -3053,7 +3070,12 @@ def run_forensic_sweep(
                 st_person_kind[pid] = kind
 
         for sr in loaded_staged:
-            if not include_supplemental_layers and sr.layer not in _PRIMARY_LAYERS:
+            if not is_primary_witness_eligible(
+                source_book_id=sr.source_book_id, store="staged", tier=sr.tier, layer=sr.layer,
+                is_quarantined=sr.source_book_id in quarantined,
+            ):
+                if include_supplemental_layers or sr.tier == "collection":
+                    secondary_uids.append(f"staged-{sr.id}")
                 non_primary_excluded[f"{sr.source_book_id}:{sr.layer}"] += 1
                 continue
             ruid = f"staged:{sr.source_book_id}:{sr.volume}:{sr.start_page}:{sr.id}"
@@ -3131,6 +3153,11 @@ def run_forensic_sweep(
                             psr is None
                             or psr.source_book_id != sr.source_book_id
                             or psr.volume != sr.volume
+                            or not is_primary_witness_eligible(
+                                source_book_id=psr.source_book_id, store="staged",
+                                tier=psr.tier, layer=psr.layer,
+                                is_quarantined=psr.source_book_id in quarantined,
+                            )
                             or not psr.chains
                         ):
                             continue
@@ -3437,6 +3464,7 @@ def run_forensic_sweep(
         "queries": query_list,
         "include_quarantined": include_quarantined,
         "include_supplemental_layers": include_supplemental_layers,
+        "secondary_report_uids": sorted(secondary_uids),
         "summary": {
             "total_reports": len(reports),
             "independent_primary_reports": sum(

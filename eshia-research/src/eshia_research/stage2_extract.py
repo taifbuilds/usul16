@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from eshia_research.collection_split import RULES, read_volumes, split_volume
@@ -38,6 +38,7 @@ from eshia_research.corpus_ingest import load_manifest_records_by_eshia_id
 from eshia_research.fts import rebuild_staged_reports_fts
 from eshia_research.isnad.tokenizer import (
     COLLECTIVE,
+    COMPRESSED_ISNAD_CORE_PATTERN,
     IMAM,
     NAMED,
     PRONOUN,
@@ -55,9 +56,11 @@ from eshia_research.models import (
 from eshia_research.normalise import normalise_arabic_persian, strip_diacritics
 from eshia_research.rijal.identity_links import same_person_clusters
 from eshia_research.rijal.person_resolver import (
+    _APPOSITION,
     PersonLookup,
     _explicit_masum_person,
     build_person_lookup,
+    resolve_surface_token,
 )
 
 # Curated compiler death years (AH) for chronological stratification across
@@ -286,19 +289,36 @@ _COLON_AFTER_IMAM_RE = re.compile(
 
 # Gap detection patterns on raw/normalised isnad and tokens
 _RAF_MARKER_RE = re.compile(
-    _n(r"(?:رفعه|يرفعه|رفعوه|رفع الحديث|مرسلا|مقطوعا|بلاغا|بلاغة)")
+    _n(
+        r"(?:(?:يرفع(?:ان|ون)?|رفع(?:ا|وا)?|يسند(?:ان|ون)?)\s+(?:(?:ال)?(?:حديث|خبر|اسناد|سند)|ذلك|الي)"
+        r"|رفعه(?!\s+الله\b)|يرفعه|رفعوه|(?<!نبي\s)(?<!رسول\s)مرسلا?|(?:في|من)\s+المراسيل|مرفوعا?|مقطوعا?|معلقا|بلاغا|بلاغة)"
+    )
 )
 _ANON_RAJUL_RE = re.compile(
-    r"(?:^|\s)" + _n(r"(?:رجل(?:\s+من)?|بعضهم|شيخ\s+من|غير\s+واحد)") + r"(?:\s|$)"
+    r"(?!.*" + _n(r"\b(?:يقال\s+له|يقال\s+لها|اسمه|اسمها)\s+\S") + r")(?:^|\s)"
+    + _n(
+        r"(?:رجل(?!\s+صالح\b)(?:\s+من)?|رجلين|رجلان|رجال\s+شتى|بعضهم|رجاله|مشايخه|مشيخته|شيوخه|أصحابه"
+        r"|مولى\s+ل\S+|(?:اخ|صاحب|مولى)\s+له"
+        r"|شيخ(?!\s+(?:بن|ابن|الطائفة|الطایفة|السنة)\b)|ثقة(?!\s+الاسلام\b)|الثقة|غير\s*واحد|غيرو\s+احد)"
+    )
+    + r"(?:\s|$)"
 )
 _UNNAMED_INTERM_RE = re.compile(
-    _n(r"(?:عمن ذكره|من ذكره|من حدثه|من رواه|عمن أخبره|عمن حدثه|بعض أصحابه|بعض رجاله|من أخبره|غير واحد من أصحابنا)")
+    r"(?!.*" + _n(r"\b(?:يقال\s+له|يقال\s+لها|اسمه|اسمها)\s+\S") + r")"
+    + _n(
+        r"(?:عمن ذكره|من ذكره|من حدثه|من حدثني|من رواه|عمن أخبره|عمن حدثه"
+        r"|(?:من|ممن|عمن) (?:أثق به|يوثق به|يثق به|سمع|سمعه|رأى|حضر|شهد)"
+        r"|بعض (?!الائمة\b|الصادقين\b)\S+|من أخبره|غير\s*واحد من أصحابنا)"
+    )
 )
 _COLLECTIVE_IDDAH_RE = re.compile(
     _n(r"(?:عدة من أصحابنا|جماعة من أصحابنا|بعض أصحابنا|عدة من رجاله)")
 )
 _COMPRESSED_RE = re.compile(
-    _n(r"(?:معنعنا|بإسناده|بالإسناد|بالاسناد|بهذا الإسناد|بهذا الاسناد|بإسناد له|في كتابه)")
+    _n(
+        rf"(?:معنعنا|في كتابه|(?:في\s+(?:اسناد|سند)|باسناده?|باسانيده?|بسنده?)\s+له"
+        rf"|(?:^|[\s،.:؛()\[\]«»\-–—/])و?{COMPRESSED_ISNAD_CORE_PATTERN}(?=$|[\s،.:؛()\[\]«»\-–—/]))"
+    )
 )
 _BACK_REF_RE = re.compile(
     r"^\s*(?:و\s*)?" + _n(r"(?:وعنه|عنه|وبه|وبهذا الإسناد|بهذا الإسناد|مثله|مثل ذلك)") + r"(?:\s|،|$)"
@@ -603,18 +623,53 @@ class Stage2PillarContext:
 
 
 def _build_stage2_pillar_context(
-    db: Session, clusters: dict[int, set[int]]
+    db: Session,
+    clusters: dict[int, set[int]],
+    *,
+    strict: bool | None = None,
+    lookup: PersonLookup | None = None,
 ) -> Stage2PillarContext:
     ctx = Stage2PillarContext()
+    if strict is None:
+        strict = int(db.scalar(select(func.count()).select_from(Person)) or 0) >= 1000
+    if lookup is None and strict:
+        lookup = build_person_lookup(db)
 
-    def _find_person_root(like_ar: str, *, kind: str | None = None) -> int | None:
-        stmt = select(Person).where(
-            Person.canonical_name_norm.like(f"%{normalise_arabic_persian(like_ar)}%")
-        )
+    def _find_person_root(target_ar: str, *, kind: str | None = None) -> int | None:
+        norm = normalise_arabic_persian(target_ar)
+        if kind is None and lookup is not None:
+            ranked, matched_form, is_shared = lookup.isnad_candidates(norm)
+            if ranked and not is_shared:
+                dec = lookup.decisive(ranked, matched_form)
+                if dec is not None:
+                    dec_p = db.get(Person, int(dec))
+                    if dec_p is not None and (
+                        dec_p.canonical_name_norm == norm
+                        or dec_p.canonical_name_norm.startswith(f"{norm} ")
+                    ):
+                        return min(clusters.get(dec_p.id, {dec_p.id}))
+        exact_stmt = select(Person).where(Person.canonical_name_norm == norm)
         if kind:
-            stmt = stmt.where(Person.kind == kind)
-        p = db.scalar(stmt.order_by(Person.id).limit(1))
+            exact_stmt = exact_stmt.where(Person.kind == kind)
+        p = db.scalar(
+            exact_stmt.order_by(Person.origin != "mujam_entry", Person.id).limit(1)
+        )
         if p is None:
+            pref_stmt = select(Person).where(Person.canonical_name_norm.like(f"{norm} %"))
+            if kind:
+                pref_stmt = pref_stmt.where(Person.kind == kind)
+            p = db.scalar(
+                pref_stmt.order_by(
+                    func.length(Person.canonical_name_norm),
+                    Person.origin != "mujam_entry",
+                    Person.id,
+                ).limit(1)
+            )
+        if p is None:
+            if strict:
+                raise ValueError(
+                    f"Unmatched Stage2PillarContext canonical person: {target_ar!r} (kind={kind!r})"
+                )
             return None
         return min(clusters.get(p.id, {p.id}))
 
@@ -640,7 +695,15 @@ def _build_stage2_pillar_context(
 
     # Unanimous classical pillars (avoiding false ambiguity from unmerged Mu'jam stubs)
     pillar_specs: list[tuple[tuple[str, ...], str]] = [
-        (("سعد بن عبد الله", "سعد بن عبد الله الاشعري", "سعد بن عبد الله القمي"), "سعد بن عبد الله بن أبي خلف"),
+        (
+            (
+                "سعد بن عبد الله",
+                "سعد بن عبد الله الاشعري",
+                "سعد بن عبد الله القمي",
+                "سعد بن عبد الله بن ابي خلف",
+            ),
+            "سعد بن عبد الله",
+        ),
         (("احمد بن محمد بن عيسي", "احمد بن محمد بن عيسي الاشعري", "احمد بن محمد بن عيسي القمي"), "أحمد بن محمد بن عيسى الأشعري"),
         (("محمد بن ابي عمير", "ابن ابي عمير"), "محمد بن أبي عمير"),
         (("الحسن بن محبوب", "ابن محبوب"), "الحسن بن محبوب"),
@@ -651,7 +714,14 @@ def _build_stage2_pillar_context(
         (("ابراهيم بن هاشم",), "إبراهيم بن هاشم أبو إسحاق"),
         (("الحسين بن سعيد", "الحسين بن سعيد الاهوازي"), "الحسين بن سعيد الأهوازي"),
         (("صفوان بن يحيي",), "صفوان بن يحيى"),
-        (("محمد بن الحسن بن احمد بن الوليد", "ابن الوليد"), "محمد بن الحسن بن أحمد بن الوليد"),
+        (
+            (
+                "محمد بن الحسن بن احمد بن الوليد",
+                "محمد بن الحسن بن الوليد",
+                "ابن الوليد",
+            ),
+            "محمد بن الحسن بن الوليد",
+        ),
         (("زرارة بن اعين", "زرارة"), "زرارة بن أعين"),
         # Canonical extant primary book compilers transmitted through by later books (e.g. 15084, 27035, 16054)
         (
@@ -864,8 +934,39 @@ def _resolve_node_against_persons(
         root = pillar_ctx.unanimous_pillars.get(norm) or pillar_ctx.qummi_pillars[norm]
         return root, "resolved", [root], "compiler_qummi_pillar", False, None
 
-    ranked, matched_form = lookup.candidates_for(norm)
+    if _APPOSITION.match(norm):
+        surf = resolve_surface_token(
+            lookup,
+            norm,
+            prev_person_id=prev_resolved_person_id,
+            allow_nisba_strip=True,
+        )
+        if surf.method == "kin_apposition" and surf.person_id is not None:
+            root = min(clusters.get(surf.person_id, {surf.person_id}))
+            return root, "resolved", [root], "kin_apposition", False, None
+        cands = [min(clusters.get(pid, {pid})) for pid in surf.candidate_person_ids]
+        dedup_cands = list(dict.fromkeys(cands))[:10]
+        if dedup_cands:
+            return None, "ambiguous", dedup_cands, "ambiguous_homonym", False, None
+        return None, "unresolved", None, "no_surface_match", False, None
+
+    ranked, matched_form, is_shared = lookup.isnad_candidates(norm)
     if not ranked:
+        surf = resolve_surface_token(
+            lookup,
+            norm,
+            prev_person_id=prev_resolved_person_id,
+            allow_nisba_strip=True,
+        )
+        if surf.person_id is not None:
+            root = min(clusters.get(surf.person_id, {surf.person_id}))
+            rule_name = "trailing_nisba_nasab" if surf.method == "nisba_strip" else "unique_cluster_match"
+            return root, "resolved", [root], rule_name, False, None
+        if surf.candidate_person_ids:
+            dedup_cands = list(
+                dict.fromkeys(min(clusters.get(pid, {pid})) for pid in surf.candidate_person_ids)
+            )[:10]
+            return None, "ambiguous", dedup_cands, "ambiguous_homonym", False, None
         return None, "unresolved", None, "no_surface_match", False, None
 
     # Collapse equivalent persons via same_person_as clusters before deciding ambiguity
@@ -877,15 +978,16 @@ def _resolve_node_against_persons(
             seen_roots.add(root)
             cluster_roots_ordered.append(root)
 
-    if len(cluster_roots_ordered) == 1:
+    if not is_shared and len(cluster_roots_ordered) == 1:
         root = cluster_roots_ordered[0]
         return root, "resolved", [root], "unique_cluster_match", False, None
 
-    # Check if top derivation tier has a single cluster winner
-    winner = lookup.decisive(ranked, matched_form)
-    if winner is not None:
-        root = min(clusters.get(winner, {winner}))
-        return root, "resolved", [root], "decisive_tier_match", False, None
+    # Check if top derivation tier (including Mu'jam title_verdict) has a single cluster winner
+    if not is_shared:
+        winner = lookup.decisive(ranked, matched_form)
+        if winner is not None:
+            root = min(clusters.get(winner, {winner}))
+            return root, "resolved", [root], "decisive_tier_match", False, None
 
     return (
         None,

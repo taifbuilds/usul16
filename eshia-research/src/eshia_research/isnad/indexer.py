@@ -17,6 +17,7 @@ from eshia_research.isnad.tokenizer import (
     PRONOUN,
     UNKNOWN,
     TokenizedChain,
+    preprocess_compendium_isnad,
     split_gap_marker,
     tokenize_isnad,
     tokenize_isnad_with_route_groups,
@@ -32,6 +33,8 @@ from eshia_research.models import (
     HadithSplitReview,
     MashyakhaExpansion,
     MentionResolution,
+    Person,
+    PersonSurfaceForm,
     PersonResolutionDecision,
     PersonResolutionExternalReview,
 )
@@ -101,6 +104,7 @@ def rebuild_chain_index(
     source_book_ids: tuple[str, ...] | list[str] | None = None,
     book_ids: list[int] | None = None,
     parser_version: str = "isnad_v1",
+    allow_matn_opening_recovery: bool = False,
     commit: bool = True,
 ) -> ChainIndexStats:
     """Rebuild chains for the selected books' hadiths from isnad_raw.
@@ -165,7 +169,10 @@ def rebuild_chain_index(
     )
     db.flush()
 
-    for hadith_id, isnad_raw in _effective_isnads(db, Hadith.book_id.in_(selected_book_ids)):
+    for hadith_id, isnad_raw in _effective_isnads(
+        db, Hadith.book_id.in_(selected_book_ids),
+        allow_matn_opening_recovery=allow_matn_opening_recovery,
+    ):
         _index_hadith(db, hadith_id, isnad_raw, parser_version, stats)
         # Chunked commits keep SQLite write locks short — a crawl may be
         # writing to the same database file concurrently.
@@ -177,20 +184,22 @@ def rebuild_chain_index(
     return stats
 
 
-def _effective_isnads(db: Session, *criteria) -> list[tuple[int, str]]:
+def _effective_isnads(db: Session, *criteria, allow_matn_opening_recovery: bool = False) -> list[tuple[int, str]]:
     """(hadith_id, isnad) with an approved split overriding the extractor (including intentional null isnad)."""
-    from eshia_research.effective_reports import is_retired_hadith
 
     rows = db.execute(
         select(
             Hadith.id,
             Hadith.review_status,
             Hadith.isnad_raw,
+            Hadith.matn_raw,
+            Book.source_book_id,
             HadithSplitReview.id,
             HadithSplitReview.review_status,
             HadithSplitReview.approved_isnad_raw,
             HadithSplitReview.approved_matn_raw,
         )
+        .join(Book, Book.id == Hadith.book_id)
         .outerjoin(
             HadithSplitReview,
             HadithSplitReview.hadith_id == Hadith.id,
@@ -199,7 +208,7 @@ def _effective_isnads(db: Session, *criteria) -> list[tuple[int, str]]:
         .order_by(Hadith.id)
     ).all()
     out: list[tuple[int, str]] = []
-    for hid, h_status, raw_isnad, sr_id, sr_status, app_isnad, app_matn in rows:
+    for hid, h_status, raw_isnad, raw_matn, source_id, sr_id, sr_status, app_isnad, app_matn in rows:
         if (h_status or "") == REJECTED_HADITH_STATUS or (sr_id is not None and (sr_status or "") == "rejected"):
             continue
         if sr_id is not None and sr_status == "approved":
@@ -207,6 +216,12 @@ def _effective_isnads(db: Session, *criteria) -> list[tuple[int, str]]:
             text = (app_isnad or "").strip()
         else:
             text = (raw_isnad or "").strip()
+            if not text and allow_matn_opening_recovery:
+                text = preprocess_compendium_isnad(
+                    None, raw_matn, source_id, allow_matn_opening_recovery=True
+                ).clean_isnad
+        if text and source_id in {"11005", "71860"}:
+            text = preprocess_compendium_isnad(text, source_book_id=source_id).clean_isnad
         if text:
             out.append((int(hid), text))
     return out
@@ -387,7 +402,10 @@ def _lcs_match_count(seq_a: list[str], seq_b: list[str]) -> int:
     return dp[-1]
 
 
-def _slice_route_similarity(old_nodes: list[ChainNode], route_chains: list[TokenizedChain]) -> tuple[float, int]:
+def _slice_route_similarity(
+    old_nodes: list[ChainNode], route_chains: list[TokenizedChain],
+    ch_flags: set[str] | None = None,
+) -> tuple[float, int]:
     """Return `(best_similarity_score, best_matched_token_count)` of `old_nodes` against `route_chains`."""
     o_ni = [
         _canon_claim_token(nd.token_normalised)
@@ -402,7 +420,7 @@ def _slice_route_similarity(old_nodes: list[ChainNode], route_chains: list[Token
         ),
         None,
     )
-    o_has_gap = any(
+    o_has_gap = bool({"raf", "mursal_opening"} & (ch_flags or set())) or any(
         nd.node_type == UNKNOWN or bool(split_gap_marker((nd.token_normalised or "").strip())[1])
         for nd in old_nodes
     )
@@ -422,7 +440,7 @@ def _slice_route_similarity(old_nodes: list[ChainNode], route_chains: list[Token
             ),
             None,
         )
-        n_has_gap = any(t.node_type == UNKNOWN for t in tc.tokens) or ("raf" in tc.flags)
+        n_has_gap = any(t.node_type == UNKNOWN for t in tc.tokens) or bool({"raf", "mursal_opening"} & tc.flags)
         lcs_ni = _lcs_match_count(o_ni, n_ni)
         unmatched_o = max(0, len(o_ni) - lcs_ni)
         unmatched_n = max(0, len(n_ni) - lcs_ni)
@@ -458,6 +476,32 @@ def _segment_against_target_routes(
         r0 = distinct_routes[0] if distinct_routes else 0
         return [(r0, sorted(ch.nodes, key=lambda n: n.position)) for ch in old_chains_for_hid]
 
+    if len(old_chains_for_hid) == len(target_parsed_routes) == 2 and all(
+        "convergence_expanded" in ch.flags for _, ch in target_parsed_routes
+    ):
+        # A markerless paired opening was previously expanded as two
+        # Cartesian siblings [A,X,Z,...], [A,Y,Z,...]. Both copies of A
+        # belong only to arm one, and both copies of Z only to arm two.
+        (ra, left), (rb, right) = target_parsed_routes
+        a, b = ([t.norm for t in tc.tokens] for tc in (left, right))
+        x, y = (sorted(ch.nodes, key=lambda n: n.position) for ch in old_chains_for_hid)
+        if (len(a) >= 3 and len(a) == len(b) and a[2:] == b[2:]
+                and [n.token_normalised for n in x] == a[:2] + b[1:]
+                and [n.token_normalised for n in y] == a[:1] + b):
+            return [(ra, x[:2] + x[3:]), (rb, y[1:]), (ra, y[:1]), (rb, x[2:3])]
+
+    # Legacy parsing split on ح but stopped at the first Imam within
+    # each part. A newly visible “ع و” route cannot consume the next part.
+    by_part: dict[int, list[tuple[int, TokenizedChain]]] = defaultdict(list)
+    for route, parsed in target_parsed_routes:
+        by_part[parsed.tahwil_part].append((route, parsed))
+    if 1 < len(by_part) == len(old_chains_for_hid) < len(distinct_routes):
+        return [
+            segment
+            for chain, targets in zip(old_chains_for_hid, by_part.values())
+            for segment in _segment_against_target_routes([chain], targets)
+        ]
+
     new_chains_by_r: dict[int, list[TokenizedChain]] = defaultdict(list)
     route_non_imam_seqs: dict[int, list[list[str]]] = defaultdict(list)
     route_starters: dict[int, set[str]] = defaultdict(set)
@@ -487,16 +531,21 @@ def _segment_against_target_routes(
                     if st_v:
                         route_starters[r_id].add(st_v)
 
+    _ghayruhu_canon = _canon_claim_token(normalise_arabic_persian("غيره"))
+
     def _matches_full_route(seq_nodes: list[ChainNode], r_id: int) -> bool:
         p_ni = [
             _canon_claim_token(nd.token_normalised)
             for nd in seq_nodes
-            if nd.node_type not in (UNKNOWN, IMAM) and _canon_claim_token(nd.token_normalised)
+            if nd.node_type not in (UNKNOWN, IMAM)
+            and _canon_claim_token(nd.token_normalised)
+            and _canon_claim_token(nd.token_normalised) != _ghayruhu_canon
         ]
         # Legacy parses occasionally misclassified a matn-spilled terminal Imam (`أبي إبراهيم ع في الرجل...`)
-        # as `NAMED`; strip that trailing spilled Imam token only when it begins with `r_id`'s terminal Imam.
+        # or honorific-less co-Imam (`أبي جعفر`) as `NAMED`; strip that trailing Imam token only when it
+        # matches or begins with `r_id`'s terminal Imam.
         if (
-            len(p_ni) >= 2
+            len(p_ni) >= 1
             and seq_nodes
             and seq_nodes[-1].node_type == NAMED
             and any(
@@ -595,7 +644,7 @@ def _segment_against_target_routes(
         K = len(distinct_routes)
         sim_matrix: list[list[tuple[float, int]]] = [
             [
-                _slice_route_similarity(ordered_by_idx[idx], new_chains_by_r[distinct_routes[ri]])
+                _slice_route_similarity(ordered_by_idx[idx], new_chains_by_r[distinct_routes[ri]], flags_by_idx[idx])
                 for ri in range(K)
             ]
             for idx in nonspliced_indices
@@ -661,67 +710,42 @@ def _segment_old_chains_by_route(
         old_parsed = tokenize_isnad_with_route_groups(old_raw)
         distinct_old_r = list(dict.fromkeys(r for r, _ in old_parsed))
         distinct_new_r = list(dict.fromkeys(r for r, _ in parsed_with_routes))
-        old_tok_sig = [(r, [(t.norm, t.node_type) for t in tc.tokens]) for r, tc in old_parsed]
-        new_tok_sig = [(r, [(t.norm, t.node_type) for t in tc.tokens]) for r, tc in parsed_with_routes]
-        if len(distinct_old_r) >= 2 and old_tok_sig != new_tok_sig:
+        old_tok_sig = [(r, tc.flags, [(t.norm, t.node_type) for t in tc.tokens]) for r, tc in old_parsed]
+        new_tok_sig = [(r, tc.flags, [(t.norm, t.node_type) for t in tc.tokens]) for r, tc in parsed_with_routes]
+        if distinct_old_r and max(len(distinct_old_r), len(distinct_new_r)) >= 2 and old_tok_sig != new_tok_sig:
             # 1. Preserve original route boundaries on the legacy isnad BEFORE applying the override!
             pre_segments = _segment_against_target_routes(old_chains_for_hid, old_parsed)
             if not distinct_new_r:
                 return [(-(distinct_old_r.index(or_id) + 1), seg) for or_id, seg in pre_segments]
 
-            segs_by_old_r: dict[int, list[list[ChainNode]]] = defaultdict(list)
-            for or_id, seg in pre_segments:
-                segs_by_old_r[or_id].append(seg)
-            present_old_r = [or_id for or_id in distinct_old_r if segs_by_old_r.get(or_id)]
+            # Align the complete printed source, including routes for which
+            # the legacy parser never materialized a chain. Only afterwards
+            # project the assignment back onto the persisted occurrences.
+            old_chains_by_r: dict[int, list[TokenizedChain]] = defaultdict(list)
             new_chains_by_r: dict[int, list[TokenizedChain]] = defaultdict(list)
-            for nr_id, tc in parsed_with_routes:
-                new_chains_by_r[nr_id].append(tc)
+            for route, parsed in old_parsed:
+                old_chains_by_r[route].append(parsed)
+            for route, parsed in parsed_with_routes:
+                new_chains_by_r[route].append(parsed)
 
-            K_old = len(present_old_r)
-            K_new = len(distinct_new_r)
-            r_sim: list[list[tuple[float, int]]] = []
-            for or_id in present_old_r:
-                old_has_ni = any(
-                    nd.node_type not in (UNKNOWN, IMAM) and _canon_claim_token(nd.token_normalised)
-                    for seg_n in segs_by_old_r[or_id]
-                    for nd in seg_n
-                )
-                row_sim: list[tuple[float, int]] = []
-                for nr_id in distinct_new_r:
-                    new_has_ni = any(
-                        t.node_type not in (UNKNOWN, IMAM) and _canon_claim_token(t.norm)
-                        for tc_n in new_chains_by_r[nr_id]
-                        for t in tc_n.tokens
-                    )
-                    best_pair = max(
-                        _slice_route_similarity(seg_n, new_chains_by_r[nr_id])
-                        for seg_n in segs_by_old_r[or_id]
-                    )
-                    # Sharing only a terminal Imam with zero narrator overlap is never the same route.
-                    if old_has_ni and new_has_ni:
-                        has_narr_overlap = any(
-                            _lcs_match_count(
-                                [
-                                    _canon_claim_token(nd.token_normalised)
-                                    for nd in seg_n
-                                    if nd.node_type not in (UNKNOWN, IMAM)
-                                    and _canon_claim_token(nd.token_normalised)
-                                ],
-                                [
-                                    _canon_claim_token(t.norm)
-                                    for t in tc_n.tokens
-                                    if t.node_type not in (UNKNOWN, IMAM)
-                                    and _canon_claim_token(t.norm)
-                                ],
-                            )
-                            > 0
-                            for seg_n in segs_by_old_r[or_id]
-                            for tc_n in new_chains_by_r[nr_id]
-                        )
-                        if not has_narr_overlap:
-                            best_pair = (-1e9, 0)
-                    row_sim.append(best_pair)
-                r_sim.append(row_sim)
+            def compare(a: TokenizedChain, b: TokenizedChain) -> tuple[float, int]:
+                def narrators(tc):
+                    return [_canon_claim_token(t.norm) for t in tc.tokens if t.node_type in _ANCHOR_NODE_TYPES]
+
+                left, right = narrators(a), narrators(b)
+                if left and right and not _lcs_match_count(left, right):
+                    return (-1e9, 0)
+                nodes = [ChainNode(token_normalised=t.norm, node_type=t.node_type) for t in a.tokens]
+                return _slice_route_similarity(nodes, [b], a.flags)
+
+            K_old, K_new = len(distinct_old_r), len(distinct_new_r)
+            r_sim = [
+                [
+                    max(compare(a, b) for a in old_chains_by_r[oi] for b in new_chains_by_r[ni])
+                    for ni in distinct_new_r
+                ]
+                for oi in distinct_old_r
+            ]
 
             # 2. Strictly injective monotonic route alignment (`ni` advances by >= 1 on every match):
             #    two distinct legacy routes can NEVER collapse onto one surviving route (`P0-1` guard).
@@ -750,15 +774,19 @@ def _segment_old_chains_by_route(
 
             _, matched_nis = _align_inj(0, 0)
             old_to_new_route: dict[int, int] = {}
-            for oi, or_id in enumerate(present_old_r):
+            for oi, or_id in enumerate(distinct_old_r):
                 ni_chosen = matched_nis[oi]
                 if ni_chosen is None:
                     old_to_new_route[or_id] = -(oi + 1)
-                elif K_old > K_new and any(
+                elif any(
                     oi_other != oi
                     and matched_nis[oi_other] is None
                     and abs(r_sim[oi_other][ni_chosen][0] - r_sim[oi][ni_chosen][0]) < 1e-6
                     for oi_other in range(K_old)
+                ) or any(
+                    ni_other not in matched_nis
+                    and abs(r_sim[oi][ni_other][0] - r_sim[oi][ni_chosen][0]) < 1e-6
+                    for ni_other in range(K_new)
                 ):
                     # Exact tie between a kept and a deleted identical legacy route: fail closed!
                     old_to_new_route[or_id] = -(oi + 1)
@@ -875,9 +903,117 @@ def _merge_claim_bundles(existing: tuple, incoming: tuple) -> tuple:
     return merged_id, [merged_m, merged_d, merged_r, merged_c]
 
 
+def _project_convergence(
+    db: Session,
+    segmented: list[tuple[int, int, list[ChainNode]]],
+    parsed_by_hid: dict[int, list[tuple[int, TokenizedChain]]],
+    rows: list[dict[int, list[dict]]],
+) -> None:
+    """Reconstruct two occurrence lists from one printed, glued Y-junction.
+
+    Negative ids are snapshot-local. Shared links carry their identity down
+    both arms, but a review case has only one home. An unresolved compound
+    claim stays on the retired compound for the loss accounting below.
+    """
+    counts = Counter(h for h, _, _ in segmented)
+    result = []
+    virtual_id = -1
+    surfaces: dict[int, set[str]] = {}
+
+    def matches(pid, choices):
+        if pid is None:
+            return None
+        if pid not in surfaces:
+            canonical = db.scalar(select(Person.canonical_name_norm).where(Person.id == pid))
+            surfaces[pid] = set(db.scalars(
+                select(PersonSurfaceForm.form_norm).where(PersonSurfaceForm.person_id == pid)
+            ))
+            if canonical:
+                surfaces[pid].add(canonical)
+        hits = [
+            name for name in choices
+            if name and any(form == name or form.startswith(name + " ") for form in surfaces[pid])
+        ]
+        return hits[0] if len(hits) == 1 else None
+
+    for hid, route, nodes in segmented:
+        targets = parsed_by_hid.get(hid, [])
+        if (counts[hid] != 1 or route < 0 or len(targets) != 2
+                or not all("convergence_expanded" in tc.flags for _, tc in targets)):
+            result.append((hid, route, nodes))
+            continue
+        a, b = [[_canon_claim_token(t.norm) for t in tc.tokens] for _, tc in targets]
+        old = [_canon_claim_token(n.token_normalised) for n in nodes]
+        # Locate the actual printed conjunction, not another occurrence of
+        # either name in the same report. Validate both sides and the stem.
+        plans = []
+        for i, node in enumerate(nodes):
+            if node.node_type != NAMED or i >= len(a) or old[:i] != a[:i]:
+                continue
+            parts = re.split(r"(?<!بن)\s+و\s*", old[i])
+            if len(parts) != 2 or parts[0] != a[i]:
+                continue
+            for j in range(min(i + 1, len(b))):
+                if b[j] != parts[1] or a[:j] != b[:j]:
+                    continue
+                tail = len(b) - (len(a) - i - 1)
+                stem_start = i + tail - j
+                if (
+                    tail > j
+                    and stem_start < len(old)
+                    and a[i + 1 :] == b[tail:]
+                    and old[i + 1 : stem_start] == b[j + 1 : tail]
+                    and old[stem_start] == b[tail]
+                ):
+                    plans.append((i, j, tail))
+        if len(plans) != 1:
+            result.append((hid, route, nodes))
+            continue
+        i, j, tail = plans[0]
+        glued = nodes[i]
+        choices = (a[i], b[j])
+        decision_child = {
+            d["id"]: matches(d.get("selected_person_id"), choices)
+            for d in rows[1][glued.id]
+        }
+
+        def split_child(which):
+            nonlocal virtual_id
+            name = choices[which]
+            token = targets[which][1].tokens[j if which else i]
+            child = ChainNode(id=virtual_id, token_normalised=token.norm, node_type=token.node_type, review_status=glued.review_status)
+            virtual_id -= 1
+            for idx, key in ((0, "person_id"), (1, "selected_person_id"), (2, "decision_id")):
+                keep = []
+                for row in rows[idx][glued.id]:
+                    target = decision_child.get(row[key]) if idx == 2 else matches(row[key], choices)
+                    (rows[idx][child.id] if target == name else keep).append(row)
+                rows[idx][glued.id] = keep
+            return child
+
+        def shared_copy(nd):
+            nonlocal virtual_id
+            copy = ChainNode(
+                id=virtual_id, token_normalised=nd.token_normalised, node_type=nd.node_type,
+                **{key: getattr(nd, key) for key in _NODE_IDENTITY},
+            )
+            virtual_id -= 1
+            for idx in (0, 1, 3):
+                rows[idx][copy.id] = rows[idx][nd.id]
+            return copy
+
+        stem_start = i + tail - j
+        first = [*nodes[:i], split_child(0), *nodes[stem_start:]]
+        second = [*(shared_copy(n) for n in nodes[:j]), split_child(1),
+                  *nodes[i+1:stem_start], *(shared_copy(n) for n in nodes[stem_start:])]
+        result.extend([(hid, targets[0][0], first), (hid, targets[1][0], second), (hid, -1, [glued])])
+    segmented[:] = result
+
+
 def _snapshot_claims(
     db: Session,
     segmented_chains: list[tuple[int, int, list[ChainNode]]],
+    parsed_by_hid: dict[int, list[tuple[int, TokenizedChain]]] | None = None,
 ):
     """Map all 5 route-scoped key tiers to distinct substantive identity claims (bulk-loaded)."""
     tier_indices: list[dict] = [defaultdict(dict) for _ in range(5)]
@@ -897,6 +1033,8 @@ def _snapshot_claims(
             ):
                 rows_by_model_and_nid[m_idx][int(r_obj.chain_node_id)].append(_columns(r_obj))
 
+    if parsed_by_hid:
+        _project_convergence(db, segmented_chains, parsed_by_hid, rows_by_model_and_nid)
     for hadith_id, route_group_id, ordered_nodes in segmented_chains:
         for node, keys in _node_keys(hadith_id, ordered_nodes, route_group_id):
             if node.node_type == UNKNOWN:
@@ -1121,6 +1259,7 @@ def rebuild_chain_index_preserving_resolutions(
     source_book_ids: tuple[str, ...] | list[str] | None = None,
     hadith_ids: list[int] | None = None,
     parser_version: str = "isnad_v2",
+    allow_matn_opening_recovery: bool = False,
     only_changed: bool = False,
     commit: bool = True,
 ) -> ChainIndexStats:
@@ -1148,7 +1287,9 @@ def rebuild_chain_index_preserving_resolutions(
     db.flush()
     for start in range(0, len(hadith_ids), 500):
         raw_batch = list(hadith_ids[start : start + 500])
-        eff_map = dict(_effective_isnads(db, Hadith.id.in_(raw_batch)))
+        eff_map = dict(_effective_isnads(
+            db, Hadith.id.in_(raw_batch), allow_matn_opening_recovery=allow_matn_opening_recovery,
+        ))
         chains = list(
             db.scalars(
                 select(Chain)
@@ -1226,8 +1367,40 @@ def rebuild_chain_index_preserving_resolutions(
                 segmented_old_chains.append((hid_seg, r_grp_old, seg_nodes))
 
         tier_indices, claim_nodes, rows_by_model_and_nid = _snapshot_claims(
-            db, segmented_old_chains
+            db, segmented_old_chains, parsed_routes_by_hid
         )
+        # Full occurrence equality is stronger than any pair of neighbours.
+        # In particular, changing غيره from named to unknown removes an
+        # anchor, and two Cartesian siblings can have contradictory reviews.
+        exact_occurrences: dict[tuple[int, int, int], tuple | None] = {}
+        for hid, legacy in old_chains_grouped.items():
+            targets = parsed_routes_by_hid.get(hid, [])
+            if (len(legacy) != len(targets) or len(legacy) < 2
+                    or any(ch.raw_isnad != eff_map.get(hid) for ch in legacy)):
+                continue
+            old_lists = [sorted(ch.nodes, key=lambda n: n.position) for ch in legacy]
+            if not all(
+                ("co_narrator_expanded" in parsed.flags or "convergence_expanded" in parsed.flags)
+                and len(nds) == len(parsed.tokens) and all(
+                    re.sub(r"\s+(?:معا|کلاهما)$", "", nd.token_normalised) == t.norm
+                    and (nd.node_type == t.node_type or (
+                        t.node_type == UNKNOWN and t.norm == normalise_arabic_persian("غيره")
+                    ))
+                    for nd, t in zip(nds, parsed.tokens)
+                )
+                for nds, (_, parsed) in zip(old_lists, targets)
+            ):
+                continue
+            for num, nds in enumerate(old_lists, 1):
+                for pos, nd in enumerate(nds):
+                    if nd.node_type == UNKNOWN:
+                        continue
+                    identity = {k: getattr(nd, k) for k in _NODE_IDENTITY}
+                    rows = [table.get(nd.id, []) for table in rows_by_model_and_nid]
+                    exact_occurrences[hid, num, pos] = (
+                        (identity, rows) if nd.canonical_narrator_id is not None or any(rows) else None
+                    )
+
         # Snapshot MashyakhaExpansion proposals keyed by (hadith_id, chain_number)
         old_cid_to_key = {ch.id: (ch.hadith_id, ch.chain_number) for ch in chains}
         mash_by_chain_key: dict[tuple[int, int], list[dict]] = defaultdict(list)
@@ -1420,7 +1593,10 @@ def rebuild_chain_index_preserving_resolutions(
         surviving_chain_count_by_hid_route: dict[tuple[int, int], int] = defaultdict(int)
         surviving_single_ctx_by_hid_route_tok: dict[tuple[int, int, str], bool] = {}
         surviving_non_imam_count_by_hid: dict[int, int] = defaultdict(int)
-        for hadith_id, isnad_raw in _effective_isnads(db, Hadith.id.in_(batch)):
+        for hadith_id in sorted(batch):
+            isnad_raw = eff_map.get(hadith_id)
+            if not isnad_raw:
+                continue
             raw_isnad_changed = any(
                 (ch_o.raw_isnad or "").strip() != isnad_raw.strip()
                 for ch_o in old_chains_grouped.get(hadith_id, ())
@@ -1773,6 +1949,9 @@ def rebuild_chain_index_preserving_resolutions(
                                                 extra_r.append({**r_row, "decision_id": w_admin_id})
                             if extra_r:
                                 winner_bundle = (w_id, [w_m, w_d, list(w_r) + extra_r, w_c])
+                    winner_bundle = exact_occurrences.get(
+                        (hadith_id, c_idx, node.position), winner_bundle
+                    )
                     if winner_bundle is not None:
                         _attach_claims(db, node, winner_bundle)
                         attached_tokens_by_hid_route[(hadith_id, r_cur)].add(ctok_new)

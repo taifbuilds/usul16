@@ -49,6 +49,7 @@ from eshia_research.report_groups import (
     find_parallels,
     load_report_items,
 )
+from eshia_research.report_identity import format_staged_uid
 from eshia_research.rijal.chain_register import register_keys
 from eshia_research.stage2_extract import COMPILER_DEATH_AH
 from eshia_research.topic_census import (
@@ -421,6 +422,26 @@ def _resolve_retired_hadith_lookup(db: Session, uid: str) -> Hadith | None:
     return h if is_retired_hadith(h, sr) else None
 
 
+def report_links(db: Session, public_id: str) -> dict[str, Any]:
+    """`lineage_summary` and `context_assertions` of a report, each only where rows exist."""
+    # The API module imports this package, so it is loaded on use.
+    from eshia_research.api.routes_books import (
+        _context_assertions,
+        _lineage_peers,
+        _lineage_summary,
+    )
+
+    links: dict[str, Any] = {}
+    if peers := _lineage_peers(db, [public_id]).get(public_id):
+        links["lineage_summary"] = _lineage_summary(peers, []).model_dump(mode="json")
+    if assertions := _context_assertions(db, public_id):
+        links["context_assertions"] = [
+            {"chain_number": chain_number, **assertion.model_dump(mode="json")}
+            for chain_number, assertion in assertions
+        ]
+    return links
+
+
 def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = True) -> dict[str, Any]:
     """Everything held on one report, whichever table and book it stands in."""
     item = _load_item(db, uid)
@@ -482,6 +503,7 @@ def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = Tr
             "parser_confidence": report.parser_confidence,
         }
         result["chains"] = _staged_chains(db, staged_id)
+    result |= report_links(db, item.uid if staged_id is None else format_staged_uid(staged_id))
     if find_parallel_reports:
         result["parallels"] = _parallels(db, item)
     return result

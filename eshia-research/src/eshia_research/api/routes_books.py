@@ -1,11 +1,14 @@
 from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
 import dataclasses
 import datetime as dt
+import re
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from bs4 import BeautifulSoup, Tag
-from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, exists, func, inspect, or_, select, union
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from eshia_research.db import get_db
@@ -13,10 +16,13 @@ from eshia_research.api.security import require_admin_api_token
 from eshia_research.commentary.sources import COMMENTARY_SOURCES
 from eshia_research.corpus import (
     AL_KAFI_ISLAMIYYA_SOURCE_BOOK_ID,
+    ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS,
+    CANONICAL_FOUR_BOOK_SOURCE_IDS,
     CATALOG_EXCLUDED_SOURCE_BOOK_IDS,
     HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS,
     public_catalog_filters,
     POLISHED_TRANSMISSION_BOOK_IDS,
+    SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS,
 )
 from eshia_research.hadith_split_audit import (
     active_split_texts,
@@ -41,22 +47,47 @@ from eshia_research.models import (
     NarratorAlias,
     Page,
     Person,
+    PersonEntryLink,
     PersonGeneration,
     PersonResolutionDecision,
+    PersonSurfaceForm,
+    ReportContextAssertion,
+    ReportLineageLink,
+    ReportRegistry,
     RijalEntry,
     RijalOccurrence,
     RijalStatement,
+    StagedChain,
+    StagedChainNode,
+    StagedChainProvenance,
+    StagedReport,
     ThaqalaynStructureMap,
     Topic,
 )
+from eshia_research.isnad.tokenizer import pronoun_relation_kind
+from eshia_research.mcp.audit import _cached_same_person_clusters, _sqlite_db_cache_key
 from eshia_research.normalise import normalise_arabic_persian
+from eshia_research.report_groups import extract_cited_sources
+from eshia_research.report_identity import (
+    format_person_profile_id,
+    format_staged_uid,
+    parse_narrator_or_person_route,
+    parse_report_uid,
+)
+from eshia_research.rijal.effective_resolution import apply_admin_decision
+from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
 from eshia_research.schemas import (
+    BookHadithStatsRead,
+    BookLineagePeerBookCountRead,
     BookRead,
     BookSummary,
     ChapterSummary,
+    ContextAssertionRead,
     HadithCommentaryRead,
     HadithCommentarySummaryRead,
     HadithGradingRead,
+    HadithLineageRead,
+    HadithLineageSummaryRead,
     HadithStructureRead,
     HadithTopicRead,
     KitabSummary,
@@ -71,6 +102,7 @@ from eshia_research.schemas import (
     HadithChainsRead,
     HadithRead,
     LibraryStats,
+    LineagePeerSummaryRead,
     NarratorDetailRead,
     NarratorDirectoryEntry,
     NarratorDirectoryPage,
@@ -107,6 +139,10 @@ from eshia_research.translation.publication import (
     is_public_english_translation,
     public_english_translation_candidate_filters,
     source_scope_from_values,
+)
+from eshia_research.witness_eligibility import (
+    is_derivative_compendium_book,
+    is_primary_witness_eligible,
 )
 
 router = APIRouter(tags=["books"])
@@ -358,8 +394,11 @@ def _attach_reader_extras(db: Session, hadiths: list[Hadith]) -> list[Hadith]:
     # particular, the printed-page endpoint needs the verified Thaqalayn map:
     # a page may straddle two chapters, so the UI cannot infer its chapter from
     # a printed page number alone.
-    return _attach_public_commentaries(
-        db, _attach_topics(db, _attach_structure_and_gradings(db, hadiths))
+    return _attach_lineage(
+        db,
+        _attach_public_commentaries(
+            db, _attach_topics(db, _attach_structure_and_gradings(db, hadiths))
+        ),
     )
 
 
@@ -371,7 +410,6 @@ def _person_resolution_map(db: Session, node_ids: list[int]) -> dict[int, dict]:
     an entry. Empty for nodes with no person resolution yet.
     """
     from eshia_research.rijal.effective_resolution import load_admin_decisions
-    from eshia_research.rijal.person_resolver import PERSON_RESOLVER_VERSION
 
     if not node_ids:
         return {}
@@ -397,43 +435,9 @@ def _person_resolution_map(db: Session, node_ids: list[int]) -> dict[int, dict]:
     person_ids.update(
         d.selected_person_id for d in admin_decisions.values() if d.selected_person_id is not None
     )
-    persons = {
-        p.id: p
-        for p in db.query(
-            Person.id, Person.canonical_name_ar, Person.kind, Person.primary_entry_id
-        ).filter(Person.id.in_(person_ids)).all()
-    } if person_ids else {}
-    # person primary_entry -> Mu'jam narrator id, for the existing narrator page.
-    entry_ids = {p.primary_entry_id for p in persons.values() if p.primary_entry_id}
-    narrator_by_entry = {
-        e.id: e.narrator_id
-        for e in db.query(RijalEntry.id, RijalEntry.narrator_id)
-        .filter(RijalEntry.id.in_(entry_ids)).all()
-    } if entry_ids else {}
-    generations = {
-        g.person_id: (g.gen_point, g.method)
-        for g in db.query(
-            PersonGeneration.person_id, PersonGeneration.gen_point, PersonGeneration.method
-        ).filter(PersonGeneration.person_id.in_(person_ids)).all()
-    } if person_ids else {}
-
-    def person_ref(pid: int | None) -> dict | None:
-        if pid is None or pid not in persons:
-            return None
-        p = persons[pid]
-        gen, gen_method = generations.get(pid, (None, None))
-        return {
-            "id": p.id,
-            "canonical_name_ar": p.canonical_name_ar,
-            "kind": p.kind,
-            "narrator_id": narrator_by_entry.get(p.primary_entry_id),
-            "generation": gen,
-            "generation_method": gen_method,
-        }
-
-    # Person-id -> ref dict, for the effective-resolution overlay (override
-    # targets included via the widened person_ids above).
-    persons_by_id_ref = {pid: person_ref(pid) for pid in persons}
+    # Override targets are included via the widened person_ids above.
+    persons_by_id_ref = _person_refs(db, person_ids)
+    person_ref = persons_by_id_ref.get
 
     by_node: dict[int, list[MentionResolution]] = {}
     for row in rows:
@@ -552,8 +556,6 @@ def _effective_resolution_read(
     result onto person refs + display labels so the graph, chain popovers, and
     audit queue can never disagree.
     """
-    from eshia_research.rijal.effective_resolution import apply_admin_decision
-
     raw_status = top_row.status if top_row is not None else None
     raw_person_id = top_row.person_id if top_row is not None else None
     eff = apply_admin_decision(raw_status, raw_person_id, admin_decision)
@@ -605,6 +607,7 @@ def _person_refs(db: Session, person_ids: set[int]) -> dict[int, dict]:
         gen, gen_method = generations.get(pid, (None, None))
         refs[pid] = {
             "id": person.id,
+            "profile_id": format_person_profile_id(person.id),
             "canonical_name_ar": person.canonical_name_ar,
             "kind": person.kind,
             "narrator_id": narrator_by_entry.get(person.primary_entry_id),
@@ -669,361 +672,1486 @@ def _audit_risk_flags(
 def _narrator_summary(narrator: Narrator | None) -> NarratorSummaryRead | None:
     if narrator is None:
         return None
+    return _profile_summary(_Profile(narrator=narrator, person=None))
+
+
+def _profile_summary(profile: "_Profile") -> NarratorSummaryRead:
+    """The identity card of a profile: the Mu'jam narrator's where there is one, else the person's.
+
+    `id` then holds whichever id names him, so links must prefer `profile_id`.
+    """
+    narrator, person = profile.narrator, profile.person
+    source = narrator or person
     return NarratorSummaryRead(
-        id=narrator.id,
-        canonical_name_ar=narrator.canonical_name_ar,
-        canonical_name_en=narrator.canonical_name_en,
-        kunya=narrator.kunya,
-        laqab=narrator.laqab,
-        nisba=narrator.nisba,
-        father_name=narrator.father_name,
-        death_year_note=narrator.death_year_note,
-        generation_layer=narrator.generation_layer,
-        school_or_sect=narrator.school_or_sect,
-        summary_status=narrator.summary_status,
+        id=source.id,
+        profile_id=format_person_profile_id(person.id) if person is not None else None,
+        canonical_name_ar=source.canonical_name_ar,
+        canonical_name_en=narrator.canonical_name_en if narrator else None,
+        kunya=source.kunya,
+        laqab=source.laqab,
+        nisba=source.nisba,
+        father_name=narrator.father_name if narrator else person.father_name_norm,
+        death_year_note=source.death_year_note,
+        generation_layer=source.generation_layer,
+        school_or_sect=narrator.school_or_sect if narrator else None,
+        summary_status=narrator.summary_status if narrator else None,
     )
 
 
-def _narrator_book_priority():
-    return case(
-        *(
-            (Book.source_book_id == source_book_id, priority)
-            for source_book_id, priority in _NARRATOR_APPEARANCE_BOOK_PRIORITY.items()
-        ),
-        else_=99,
-    )
+# ---- The two report stores --------------------------------------------------------
+#
+# Five books live in `hadiths`; the other 102 segmented collections live in
+# `staged_reports`. Everything below answers for a report whichever store holds it.
+
+# Apparatus an editor or commentator wrote around a book, not reports in it.
+_EDITORIAL_ONLY_LAYERS = ("editorial_supplement", "author_commentary")
+_STAGED_READING_ORDER = (StagedReport.volume, StagedReport.start_page, StagedReport.id)
+_STAGED_BOOK_IDS = frozenset(SEGMENTED_STAGED_HADITH_SOURCE_BOOK_IDS)
+_SEGMENTED_BOOK_IDS = frozenset(ALL_SEGMENTED_HADITH_SOURCE_BOOK_IDS)
+_CHAPTER_PART_SIZE = 100
+_LINEAGE_TOP = 3
+_BOOK_PEER_LIMIT = 15
+
+_CORPUS_CACHE: dict[str, tuple[tuple, Any]] = {}
 
 
-def _narrator_appearance_counts(db: Session, narrator_id: int) -> list[dict]:
-    rows = (
-        db.query(
-            Book.id,
-            Book.source_book_id,
-            Book.title_original,
-            func.count(func.distinct(Hadith.id)).label("total"),
+def _cached(db: Session, name: str, build: Callable[[], Any]) -> Any:
+    """Corpus-wide aggregates, kept until the database file changes."""
+    key = _sqlite_db_cache_key(db)
+    if key is None:
+        return build()
+    held = _CORPUS_CACHE.get(name)
+    if held is None or held[0] != key:
+        held = _CORPUS_CACHE[name] = (key, build())
+    return held[1]
+
+
+def _has_table(db: Session, model) -> bool:
+    """The v6 registry, assertion and lineage tables are built after the reports are."""
+    if "table_names" not in db.info:
+        db.info["table_names"] = frozenset(inspect(db.connection()).get_table_names())
+    return model.__tablename__ in db.info["table_names"]
+
+
+def _chunks(values: Iterable, size: int = 900) -> Iterable[list]:
+    items = list(values)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _retired_filters(db: Session, store: str, id_column) -> list:
+    if not _has_table(db, ReportRegistry):
+        return []
+    return [
+        id_column.notin_(
+            select(ReportRegistry.record_id).where(
+                ReportRegistry.store == store, ReportRegistry.is_retired.is_(True)
+            )
         )
+    ]
+
+
+def _visible_hadith_filters(db: Session) -> list:
+    return [
+        Hadith.review_status != _REJECTED_HADITH_STATUS,
+        *_retired_filters(db, "hadith", Hadith.id),
+    ]
+
+
+def _visible_staged_filters(db: Session) -> list:
+    return [
+        StagedReport.layer.notin_(_EDITORIAL_ONLY_LAYERS),
+        *_retired_filters(db, "staged", StagedReport.id),
+    ]
+
+
+def _report_or_404(db: Session, public_id: str) -> Hadith | StagedReport:
+    try:
+        parsed = parse_report_uid(public_id)
+    except ValueError:  # ids minted before the canonical slugs
+        parsed = None
+    if parsed is not None and parsed.store == "staged":
+        report = (
+            db.query(StagedReport)
+            .filter(StagedReport.id == parsed.record_id, *_visible_staged_filters(db))
+            .one_or_none()
+        )
+        hint = parsed.source_book_hint
+        if report and hint and not f"{hint}:".startswith(f"{report.source_book_id}:"):
+            report = None
+    else:
+        report = (
+            db.query(Hadith)
+            .filter(
+                Hadith.public_id == (parsed.canonical_uid if parsed else public_id),
+                *_visible_hadith_filters(db),
+            )
+            .one_or_none()
+        )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Hadith not found")
+    return report
+
+
+def _staged_heading(report: StagedReport) -> str | None:
+    return _heading_text(report.metadata_json)
+
+
+def _heading_text(metadata: dict | None) -> str | None:
+    for key in ("chapter", "majlis", "sub_book_title"):
+        if title := " ".join(str((metadata or {}).get(key) or "").split()):
+            return title
+    return None
+
+
+def _staged_positions(db: Session, source_book_id: str) -> dict[int, tuple[int, int]]:
+    """Report id -> its running number in the book and on its page, both from 1."""
+
+    def build() -> dict[int, tuple[int, int]]:
+        positions: dict[int, tuple[int, int]] = {}
+        page, on_page = None, 0
+        for sequence, (report_id, volume, start_page) in enumerate(
+            db.query(StagedReport.id, StagedReport.volume, StagedReport.start_page)
+            .filter(StagedReport.source_book_id == source_book_id, *_visible_staged_filters(db))
+            .order_by(*_STAGED_READING_ORDER),
+            start=1,
+        ):
+            on_page = on_page + 1 if page == (volume, start_page) else 1
+            page = (volume, start_page)
+            positions[report_id] = (sequence, on_page)
+        return positions
+
+    return _cached(db, f"positions:{source_book_id}", build)
+
+
+def _staged_reads(db: Session, book: Book, reports: Sequence[StagedReport]) -> list[HadithRead]:
+    if not reports:
+        return []
+    positions = _staged_positions(db, book.source_book_id)
+    reads = [
+        HadithRead(
+            id=report.id,
+            public_id=format_staged_uid(report.id),
+            book_id=book.id,
+            page_start_id=None,
+            page_end_id=None,
+            sequence_in_book=positions[report.id][0],
+            sequence_in_page=positions[report.id][1],
+            printed_number=report.report_number,
+            volume_start=report.volume,
+            volume_end=report.volume,
+            page_start=report.start_page,
+            page_end=report.end_page,
+            section_title=_staged_heading(report),
+            full_text_raw=f"{report.isnad_raw or ''}\n{report.matn_raw}".strip(),
+            isnad_raw=report.isnad_raw,
+            matn_raw=report.matn_raw,
+            source_url=report.source_url,
+            extraction_method=f"stage2_{report.tier}",
+            extraction_confidence=round((report.parser_confidence or 0.85) * 100),
+            review_status=report.layer,
+        )
+        for report in reports
+    ]
+    return _attach_lineage(db, reads)
+
+
+def _hadith_reads(db: Session, hadiths: list[Hadith]) -> list[Hadith]:
+    return _attach_reader_extras(
+        db, _attach_public_translations(db, _apply_approved_splits(db, hadiths))
+    )
+
+
+def _reports_in_run(db: Session, book: Book, run: ChapterSummary) -> list[Hadith] | list[HadithRead]:
+    if book.source_book_id in _STAGED_BOOK_IDS:
+        ids = [
+            report_id
+            for report_id, (sequence, _) in _staged_positions(db, book.source_book_id).items()
+            if run.start_sequence <= sequence <= run.end_sequence
+        ]
+        reports = [
+            report
+            for chunk in _chunks(ids)
+            for report in db.query(StagedReport)
+            .filter(StagedReport.id.in_(chunk))
+            .order_by(*_STAGED_READING_ORDER)
+        ]
+        return _staged_reads(db, book, reports)
+    return _hadith_reads(
+        db,
+        _visible_hadith_query(db, book.id)
+        .filter(Hadith.sequence_in_book.between(run.start_sequence, run.end_sequence))
+        .order_by(Hadith.sequence_in_book)
+        .all(),
+    )
+
+
+# A bracketed number is the printed edition's footnote mark; bracketed words are the
+# editor's own restorations to the text and stay.
+_FOOTNOTE_MARKS = re.compile(r"\s*(?:\[\s*[0-9٠-٩۰-۹]+\s*\]\s*)+")
+
+
+def _clean_matn(text: str) -> str:
+    def closed_up(mark: re.Match) -> str:
+        following = text[mark.end() : mark.end() + 1]
+        if mark.start() == 0 or not following or following in "،؛:.,!؟?)]»":
+            return ""
+        return "\n" if "\n" in mark[0] else " "
+
+    return _FOOTNOTE_MARKS.sub(closed_up, text)
+
+
+# ---- Quotation lineage ------------------------------------------------------------
+
+
+def _lineage_peer_places(db: Session, uids: set[str]) -> dict[str, dict]:
+    """Uid -> the citation of a peer report a reader may open; anything else is left out."""
+    staged_ids: list[int] = []
+    hadith_uids: list[str] = []
+    for uid in uids:
+        store = uid.rpartition("-")
+        if store[0] == "staged" and store[2].isdigit():
+            staged_ids.append(int(store[2]))
+        else:
+            hadith_uids.append(uid)
+    places: dict[str, dict] = {}
+    for chunk in _chunks(hadith_uids):
+        for uid, volume, start, end, number, matn, book_id, sbid, title in (
+            db.query(
+                Hadith.public_id, Hadith.volume_start, Hadith.page_start, Hadith.page_end,
+                Hadith.printed_number, func.substr(Hadith.matn_raw, 1, 400),
+                Book.id, Book.source_book_id, Book.title_original,
+            )
+            .join(Book, Book.id == Hadith.book_id)
+            .filter(Hadith.public_id.in_(chunk), *_visible_hadith_filters(db))
+        ):
+            places[uid] = _peer_place(uid, volume, start, end, number, matn, book_id, sbid, title)
+    for chunk in _chunks(staged_ids):
+        for report_id, volume, start, end, number, matn, book_id, sbid, title in (
+            db.query(
+                StagedReport.id, StagedReport.volume, StagedReport.start_page, StagedReport.end_page,
+                StagedReport.report_number, func.substr(StagedReport.matn_raw, 1, 400),
+                Book.id, Book.source_book_id, Book.title_original,
+            )
+            .join(Book, Book.source_book_id == StagedReport.source_book_id)
+            .filter(StagedReport.id.in_(chunk), *_visible_staged_filters(db))
+        ):
+            uid = format_staged_uid(report_id)
+            places[uid] = _peer_place(uid, volume, start, end, number, matn, book_id, sbid, title)
+    return {
+        uid: place
+        for uid, place in places.items()
+        if place["source_book_id"] not in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+    }
+
+
+def _peer_place(uid, volume, start, end, number, matn, book_id, source_book_id, title) -> dict:
+    return {
+        "public_id": uid,
+        "book_id": book_id,
+        "source_book_id": source_book_id,
+        "book_title_ar": title,
+        "volume_start": volume,
+        "page_start": start,
+        "page_end": end,
+        "printed_number": number,
+        "matn_excerpt_ar": _excerpt(_clean_matn(matn), 160),
+    }
+
+
+def _lineage_peers(
+    db: Session, uids: Iterable[str]
+) -> dict[str, dict[str, list[LineagePeerSummaryRead]]]:
+    """Uid -> its linked reports by relation, closest match first.
+
+    A quotation reads one way from the later book (`quotes_source`) and the other way
+    from the quoted one (`quoted_by`); parallels and repeats read the same from both ends.
+    """
+    if not _has_table(db, ReportLineageLink):
+        return {}
+    link = ReportLineageLink
+    found: list[tuple[str, str, str, ReportLineageLink]] = []
+    for chunk in _chunks(set(uids)):
+        wanted = set(chunk)
+        for row in db.query(link).filter(or_(link.src_uid.in_(chunk), link.dst_uid.in_(chunk))):
+            if row.src_uid in wanted:
+                found.append((row.src_uid, row.kind, row.dst_uid, row))
+            if row.dst_uid in wanted:
+                kind = "quoted_by" if row.kind == "quotes_source" else row.kind
+                found.append((row.dst_uid, kind, row.src_uid, row))
+    places = _lineage_peer_places(db, {peer for _, _, peer, _ in found})
+    peers: dict[str, dict[str, list[LineagePeerSummaryRead]]] = defaultdict(lambda: defaultdict(list))
+    for uid, kind, peer, row in found:
+        if peer in places:
+            peers[uid][kind].append(
+                LineagePeerSummaryRead(
+                    **places[peer],
+                    kind=kind,
+                    score=row.score,
+                    containment=row.containment,
+                    match_method=row.match_method,
+                    cited_siglum=(row.evidence_json or {}).get("cited_siglum"),
+                )
+            )
+    for kinds in peers.values():
+        for items in kinds.values():
+            items.sort(key=lambda peer: (-peer.score, -peer.containment, peer.public_id))
+    return peers
+
+
+def _lineage_summary(
+    peers: dict[str, list[LineagePeerSummaryRead]], declared_sources: list[str]
+) -> HadithLineageSummaryRead | None:
+    quoted_from = peers.get("quotes_source", [])
+    traced = {peer.source_book_id for peer in quoted_from} | {peer.cited_siglum for peer in quoted_from}
+    unresolved = [source for source in declared_sources if source not in traced]
+    if not peers and not unresolved:
+        return None
+    quoted_in, parallels = peers.get("quoted_by", []), peers.get("parallel_primary", [])
+    return HadithLineageSummaryRead(
+        quoted_from_count=len(quoted_from),
+        quoted_in_count=len(quoted_in),
+        parallel_primary_count=len(parallels),
+        internal_repeat_count=len(peers.get("internal_repeat", [])),
+        quoted_from_top=quoted_from[:_LINEAGE_TOP],
+        quoted_in_top=quoted_in[:_LINEAGE_TOP],
+        parallels_top=parallels[:_LINEAGE_TOP],
+        unresolved_cited_sources=unresolved,
+    )
+
+
+def _attach_lineage(db: Session, reports: list) -> list:
+    """Attach the reading text, the sources each report names, and its traced links."""
+    source_ids = dict(
+        db.query(Book.id, Book.source_book_id).filter(Book.id.in_({r.book_id for r in reports}))
+    )
+    peers = _lineage_peers(db, [report.public_id for report in reports])
+    for report in reports:
+        source_book_id = source_ids[report.book_id]
+        report.matn_clean = _clean_matn(report.matn_raw)
+        report.declared_sources = extract_cited_sources(
+            report.isnad_raw, report.matn_raw, source_book_id
+        )
+        report.is_derivative_compendium = is_derivative_compendium_book(source_book_id)
+        report.lineage_summary = _lineage_summary(
+            peers.get(report.public_id, {}), report.declared_sources
+        )
+    return reports
+
+
+def _report_read(db: Session, public_id: str) -> Hadith | HadithRead:
+    report = _report_or_404(db, public_id)
+    if isinstance(report, StagedReport):
+        return _staged_reads(db, _book_by_source_id(db, report.source_book_id), [report])[0]
+    return _hadith_reads(db, [report])[0]
+
+
+# ---- Collection counts ------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class _BookTotals:
+    segmented: int = 0
+    chained: int = 0
+    tier: str | None = None
+
+
+def _corpus_totals(db: Session) -> dict[str, _BookTotals]:
+    """Source book id -> how many of its reports are segmented and carry a printed chain."""
+
+    def build() -> dict[str, _BookTotals]:
+        totals: dict[str, _BookTotals] = defaultdict(_BookTotals)
+        if _has_table(db, ReportRegistry) and db.query(ReportRegistry.public_id).limit(1).first() is not None:
+            for source_book_id, tier, disp, count in (
+                db.query(
+                    ReportRegistry.source_book_id,
+                    func.min(ReportRegistry.tier),
+                    ReportRegistry.chain_disposition,
+                    func.count(ReportRegistry.public_id),
+                )
+                .filter(
+                    ReportRegistry.is_retired.is_(False),
+                    ReportRegistry.layer.notin_(_EDITORIAL_ONLY_LAYERS),
+                )
+                .group_by(ReportRegistry.source_book_id, ReportRegistry.chain_disposition)
+            ):
+                row = totals[source_book_id]
+                row.segmented += count
+                if disp == "chained":
+                    row.chained += count
+                row.tier = (
+                    "four_books"
+                    if source_book_id in CANONICAL_FOUR_BOOK_SOURCE_IDS
+                    else ("collection" if tier == "compendium" else tier)
+                )
+            return {sbid: row for sbid, row in totals.items() if sbid in _SEGMENTED_BOOK_IDS}
+
+        hadiths = db.query(Book.source_book_id, func.count(Hadith.id.distinct())).join(
+            Hadith, Hadith.book_id == Book.id
+        ).filter(*_visible_hadith_filters(db)).group_by(Book.source_book_id)
+        for source_book_id, count in hadiths:
+            totals[source_book_id].segmented = count
+            totals[source_book_id].tier = (
+                "four_books" if source_book_id in CANONICAL_FOUR_BOOK_SOURCE_IDS else "collection"
+            )
+        for source_book_id, count in hadiths.join(Chain, Chain.hadith_id == Hadith.id):
+            totals[source_book_id].chained = count
+        staged = db.query(
+            StagedReport.source_book_id, func.min(StagedReport.tier), func.count(StagedReport.id.distinct())
+        ).filter(*_visible_staged_filters(db)).group_by(StagedReport.source_book_id)
+        for source_book_id, tier, count in staged:
+            totals[source_book_id].segmented = count
+            totals[source_book_id].tier = tier
+        for source_book_id, _, count in staged.join(
+            StagedChain, StagedChain.staged_report_id == StagedReport.id
+        ):
+            totals[source_book_id].chained = count
+        return {sbid: row for sbid, row in totals.items() if sbid in _SEGMENTED_BOOK_IDS}
+
+    return _cached(db, "corpus_totals", build)
+
+
+def _lineage_book_pairs(db: Session) -> list[tuple[int, int, str, int]]:
+    """(quoting or first book, quoted or second book, relation, links)."""
+    if not _has_table(db, ReportLineageLink):
+        return []
+    link = ReportLineageLink
+    return _cached(
+        db,
+        "lineage_book_pairs",
+        lambda: [
+            tuple(row)
+            for row in db.query(link.src_book_id, link.dst_book_id, link.kind, func.count()).group_by(
+                link.src_book_id, link.dst_book_id, link.kind
+            )
+        ],
+    )
+
+
+def _attach_collection_counts(db: Session, books: Iterable[Book]) -> None:
+    totals = _corpus_totals(db)
+    outgoing: dict[int, int] = defaultdict(int)
+    incoming: dict[int, int] = defaultdict(int)
+    for src, dst, kind, count in _lineage_book_pairs(db):
+        if kind == "quotes_source":
+            outgoing[src] += count
+            incoming[dst] += count
+    for book in books:
+        row = totals.get(book.source_book_id, _BookTotals())
+        book.segmented_hadith_count = row.segmented
+        book.chained_hadith_count = row.chained
+        book.corpus_tier = row.tier
+        book.outgoing_quote_count = outgoing[book.id]
+        book.incoming_quote_count = incoming[book.id]
+
+
+def _staged_node_status():
+    """A kunya two Imams share is stored as resolved to a Ma'sum without saying which."""
+    return case(
+        (
+            and_(
+                StagedChainNode.resolution_status == "resolved",
+                StagedChainNode.resolved_person_id.is_(None),
+            ),
+            "ambiguous",
+        ),
+        else_=StagedChainNode.resolution_status,
+    )
+
+
+def _human_node_counts(db: Session, book: Book) -> dict[str, int]:
+    """How many named links of the book's chains are identified, contested, or unknown.
+
+    Stage-1 nodes are judged as the reader sees them: the reviewed person-level
+    identity first, the entry-level citation only where there is no such ruling.
+    """
+    counts = {"resolved": 0, "ambiguous": 0, "unresolved": 0}
+    if book.source_book_id in _STAGED_BOOK_IDS:
+        for status, count in (
+            db.query(_staged_node_status(), func.count())
+            .join(StagedChain, StagedChain.id == StagedChainNode.staged_chain_id)
+            .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+            .filter(
+                StagedReport.source_book_id == book.source_book_id,
+                StagedChainNode.is_gap.is_(False),
+                *_visible_staged_filters(db),
+            )
+            .group_by(_staged_node_status())
+        ):
+            counts[status if status in counts else "unresolved"] += count
+        return counts
+
+    decision = PersonResolutionDecision
+    ruled, chosen = decision.decision_type, decision.selected_person_id.isnot(None)
+    named, cited = MentionResolution.person_id.isnot(None), ChainNode.canonical_narrator_id.isnot(None)
+    contested = exists().where(ChainNodeCandidate.chain_node_id == ChainNode.id)
+    for status, has_person, ruling, has_choice, has_entry, has_candidates, count in (
+        db.query(MentionResolution.status, named, ruled, chosen, cited, contested, func.count())
         .select_from(ChainNode)
         .join(Chain, Chain.id == ChainNode.chain_id)
         .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .filter(
-            ChainNode.canonical_narrator_id == narrator_id,
-            Hadith.review_status != _REJECTED_HADITH_STATUS,
+        .outerjoin(
+            MentionResolution,
+            and_(MentionResolution.chain_node_id == ChainNode.id, *_rank_one(MentionResolution)),
         )
-        .group_by(Book.id, Book.source_book_id, Book.title_original)
-        .order_by(_narrator_book_priority(), Book.title_original)
+        .outerjoin(
+            decision, and_(decision.chain_node_id == ChainNode.id, *_admin_decision(decision))
+        )
+        .filter(
+            Hadith.book_id == book.id,
+            *_visible_hadith_filters(db),
+            ChainNode.node_type.in_(("named_narrator", "imam", "pronoun_relation")),
+            func.coalesce(ChainNode.relation_kind, "") != "same_isnad",
+        )
+        .group_by(MentionResolution.status, named, ruled, chosen, cited, contested)
+    ):
+        if status is None and ruling is None:
+            shown = "resolved" if has_entry else "ambiguous" if has_candidates else "unresolved"
+        else:
+            ruled_on = decision(decision_type=ruling, selected_person_id=1 if has_choice else None)
+            effective = apply_admin_decision(status, 1 if has_person else None, ruled_on if ruling else None)
+            if effective.confident or effective.status in _PERSON_SHOWN_STATUSES:
+                shown = "resolved"
+            else:
+                shown = "ambiguous" if "ambiguous" in effective.status else "unresolved"
+        counts[shown] += count
+    return counts
+
+
+def _book_stats(db: Session, book: Book) -> BookHadithStatsRead:
+    return _cached(db, f"stats:{book.id}", lambda: _build_book_stats(db, book))
+
+
+def _build_book_stats(db: Session, book: Book) -> BookHadithStatsRead:
+    totals = _corpus_totals(db).get(book.source_book_id)
+    head = {
+        "book_id": book.id,
+        "source_book_id": book.source_book_id,
+        "title_original": book.title_original,
+        "is_derivative_compendium": is_derivative_compendium_book(book.source_book_id),
+    }
+    if totals is None:
+        return BookHadithStatsRead(**head, corpus_tier="reference")
+
+    chains = (
+        db.query(func.count(StagedChain.id))
+        .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+        .filter(StagedReport.source_book_id == book.source_book_id, *_visible_staged_filters(db))
+        if book.source_book_id in _STAGED_BOOK_IDS
+        else db.query(func.count(Chain.id))
+        .join(Hadith, Hadith.id == Chain.hadith_id)
+        .filter(Hadith.book_id == book.id, *_visible_hadith_filters(db))
+    ).scalar()
+    from_context = (
+        db.query(func.count(ReportRegistry.public_id))
+        .filter(
+            ReportRegistry.source_book_id == book.source_book_id,
+            ReportRegistry.chain_disposition == "context_attributed",
+            ReportRegistry.is_retired.is_(False),
+            ReportRegistry.layer.notin_(_EDITORIAL_ONLY_LAYERS),
+        )
+        .scalar()
+        if _has_table(db, ReportRegistry)
+        else 0
+    )
+    nodes = _human_node_counts(db, book)
+
+    linked: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    for src, dst, kind, count in _lineage_book_pairs(db):
+        if src == book.id:
+            linked[kind][dst] += count
+        if dst == book.id and kind == "quotes_source":
+            linked["quoted_by"][src] += count
+        elif dst == book.id and src != dst:
+            linked[kind][src] += count
+    peers = {
+        peer.id: peer
+        for peer in db.query(Book).filter(Book.id.in_({b for row in linked.values() for b in row}))
+        if peer.source_book_id not in HIDDEN_FROM_PUBLIC_SOURCE_BOOK_IDS
+    }
+
+    def top(kind: str) -> list[BookLineagePeerBookCountRead]:
+        ranked = sorted(linked[kind].items(), key=lambda item: (-item[1], item[0]))
+        return [
+            BookLineagePeerBookCountRead(
+                book_id=book_id,
+                source_book_id=peers[book_id].source_book_id,
+                title_original=peers[book_id].title_original,
+                link_count=count,
+            )
+            for book_id, count in ranked
+            if book_id in peers
+        ][:_BOOK_PEER_LIMIT]
+
+    return BookHadithStatsRead(
+        **head,
+        corpus_tier=totals.tier,
+        segmented_hadith_count=totals.segmented,
+        chained_hadith_count=totals.chained,
+        context_attributed_count=from_context,
+        no_printed_chain_count=max(0, totals.segmented - totals.chained - from_context),
+        total_chains_count=chains,
+        total_human_nodes=sum(nodes.values()),
+        resolved_human_nodes=nodes["resolved"],
+        ambiguous_human_nodes=nodes["ambiguous"],
+        unresolved_human_nodes=nodes["unresolved"],
+        quoted_from_total=sum(linked["quotes_source"].values()),
+        quoted_in_total=sum(linked["quoted_by"].values()),
+        parallel_primary_total=sum(linked["parallel_primary"].values()),
+        internal_repeat_total=sum(linked["internal_repeat"].values()),
+        top_quoted_sources=top("quotes_source"),
+        top_quoting_collections=top("quoted_by"),
+        top_parallel_collections=top("parallel_primary"),
+    )
+
+
+# ---- Chains -----------------------------------------------------------------------
+
+
+def _hadith_chain_items(db: Session, hadith: Hadith) -> list[dict]:
+    chains = (
+        db.query(Chain)
+        .options(
+            selectinload(Chain.nodes).selectinload(ChainNode.narrator),
+            selectinload(Chain.nodes)
+            .selectinload(ChainNode.candidates)
+            .selectinload(ChainNodeCandidate.narrator),
+        )
+        .filter(Chain.hadith_id == hadith.id)
+        .order_by(Chain.chain_number)
         .all()
     )
-    return [
+    all_node_ids = [node.id for chain in chains for node in chain.nodes]
+    person_resolutions = _person_resolution_map(db, all_node_ids)
+
+    chain_items = []
+    for chain in chains:
+        nodes = []
+        for node in sorted(chain.nodes, key=lambda item: item.position):
+            candidates = [
+                {
+                    "rank": candidate.rank,
+                    "score": candidate.score,
+                    "match_type": candidate.match_type,
+                    "evidence_summary": candidate.evidence_summary,
+                    "narrator": _narrator_summary(candidate.narrator),
+                }
+                for candidate in sorted(node.candidates, key=lambda item: item.rank)[:5]
+                if candidate.narrator is not None
+            ]
+            nodes.append(
+                {
+                    "id": node.id,
+                    "position": node.position,
+                    "raw_token": node.raw_token,
+                    "token_normalised": node.token_normalised,
+                    "transmission_phrase": node.transmission_phrase,
+                    "node_type": node.node_type,
+                    "relation_kind": node.relation_kind,
+                    "narrator": _narrator_summary(node.narrator),
+                    "confidence": node.confidence,
+                    "resolution_method": node.resolution_method,
+                    "resolution_reason": node.resolution_reason,
+                    "review_status": node.review_status,
+                    "candidates": candidates,
+                    "person_resolution": person_resolutions.get(node.id),
+                }
+            )
+        chain_items.append(
+            {
+                "id": chain.id,
+                "chain_number": chain.chain_number,
+                "raw_isnad": chain.raw_isnad,
+                "parser_version": chain.parser_version,
+                "node_count": chain.node_count,
+                "flags": chain.flags,
+                "review_status": chain.review_status,
+                "nodes": nodes,
+            }
+        )
+    return chain_items
+
+
+_MASUM_RULES = ("explicit_masum", "masum_kunya_endpoint")
+_STAGED_GAP_NODES = {
+    "collective_iddah": ("collective_phrase", None),
+    "compressed_muanan": ("pronoun_relation", "same_isnad"),
+    "pronoun_unresolved": ("pronoun_relation", None),
+}
+_STAGED_RULE_REASONS = {
+    "ambiguous_homonym": "More than one man is known by this name, and the chain does not settle which.",
+    "no_surface_match": "No man in the rijal books or the narrator register matches this name.",
+    "unique_cluster_match": "Only one man in the narrator register is known by this name.",
+    "decisive_tier_match": "This is one man's own full name; any others share it only in a shortened form.",
+    "unanimous_pillar": "A name so well known that it is read as one man throughout.",
+    "masum_kunya_endpoint": "An Imam's kunya, marked with his honorific in the chain.",
+    "explicit_masum": "The chain names him outright.",
+    "compiler_father_scope": "The father this narrator is known to transmit from.",
+    "father_relation": "The recorded father of the man before him.",
+    "father_nasab": "The father named in the lineage of the man before him.",
+    "post_329_kulayni_compiler": "Read as al-Kulayni, because the compiler wrote after al-Kafi and opens with this name.",
+    "compiler_qummi_pillar": "Read as Muhammad b. Yahya al-Attar, whom the Qummi compilers open with.",
+    "kin_apposition": "Identified through the kinship phrase connecting him to the preceding narrator.",
+    "trailing_nisba_nasab": "Matched to the unique narrator bearing this given-and-father name after stripping a trailing nisba.",
+}
+
+
+def _staged_node_type(node: StagedChainNode, person: dict | None) -> tuple[str, str | None]:
+    relation = pronoun_relation_kind(node.surface_norm)
+    if node.is_gap:
+        node_type, kind = _STAGED_GAP_NODES.get(node.gap_kind, ("unknown_person", None))
+        return node_type, kind or relation
+    if node.resolution_rule in _MASUM_RULES or (person is not None and person["kind"] == "masum"):
+        return "imam", relation
+    return ("pronoun_relation", relation) if relation else ("named_narrator", None)
+
+
+def _staged_chain_items(db: Session, report: StagedReport) -> list[dict]:
+    chains = (
+        db.query(StagedChain)
+        .options(selectinload(StagedChain.nodes))
+        .filter(StagedChain.staged_report_id == report.id)
+        .order_by(StagedChain.chain_index)
+        .all()
+    )
+    provenance = (
         {
-            "book_id": book_id,
-            "source_book_id": source_book_id,
-            "title_original": title_original,
-            "total": total,
+            row.staged_chain_id: row
+            for row in db.query(StagedChainProvenance).filter(
+                StagedChainProvenance.staged_chain_id.in_([chain.id for chain in chains])
+            )
         }
-        for book_id, source_book_id, title_original, total in rows
+        if _has_table(db, StagedChainProvenance)
+        else {}
+    )
+    nodes = [node for chain in chains for node in chain.nodes]
+    refs = _person_refs(
+        db,
+        {node.resolved_person_id for node in nodes if node.resolved_person_id}
+        | {pid for node in nodes for pid in node.candidate_person_ids_json or []},
+    )
+    items = []
+    for chain in chains:
+        source = provenance.get(chain.id)
+        flags = source.flags if source else ",".join(
+            [chain.opening_type] * (chain.opening_type != "full") + list(chain.gap_markers_json or [])
+        )
+        node_items = []
+        for node in sorted(chain.nodes, key=lambda item: item.position):
+            person = refs.get(node.resolved_person_id) if node.resolution_status == "resolved" else None
+            status = node.resolution_status
+            if status == "resolved" and person is None:
+                status = "ambiguous"
+            node_type, relation_kind = _staged_node_type(node, person)
+            reason = _STAGED_RULE_REASONS.get(node.resolution_rule, node.resolution_rule)
+            candidates = [refs[pid] for pid in node.candidate_person_ids_json or [] if pid in refs]
+            node_items.append(
+                {
+                    "id": node.id,
+                    "position": node.position,
+                    "raw_token": node.surface_form,
+                    "token_normalised": node.surface_norm,
+                    "transmission_phrase": node.transmission_mode,
+                    "node_type": node_type,
+                    "relation_kind": relation_kind,
+                    "narrator": None,
+                    "confidence": None,
+                    "resolution_method": node.resolution_rule,
+                    "resolution_reason": reason,
+                    "review_status": status,
+                    "candidates": [],
+                    "person_resolution": None
+                    if node.is_gap
+                    else {
+                        "status": status,
+                        "resolved_person": person,
+                        "primary_dalil": reason,
+                        "candidates": [
+                            {
+                                "rank": rank,
+                                "status": status,
+                                "method": node.resolution_rule,
+                                "person": candidate,
+                                "evidence_summary": None,
+                            }
+                            for rank, candidate in enumerate(candidates, start=1)
+                        ],
+                    },
+                }
+            )
+        items.append(
+            {
+                "id": chain.id,
+                "chain_number": _chain_number(chain),
+                "raw_isnad": chain.isnad_raw,
+                "parser_version": source.parser_version if source else "stage2",
+                "node_count": len(node_items),
+                "flags": flags or None,
+                "review_status": "machine_parsed",
+                "nodes": node_items,
+            }
+        )
+    return items
+
+
+def _context_assertions(db: Session, uid: str) -> list[tuple[int | None, ContextAssertionRead]]:
+    """What the surrounding text establishes beyond the printed links, by chain number.
+
+    These are readings of the page, never links the chain prints, so they travel
+    beside the chain and not inside it.
+    """
+    if not _has_table(db, ReportContextAssertion):
+        return []
+    rows = (
+        db.query(ReportContextAssertion)
+        .filter(ReportContextAssertion.report_uid == uid)
+        .order_by(ReportContextAssertion.node_position, ReportContextAssertion.id)
+        .all()
+    )
+    refs = _person_refs(
+        db,
+        {
+            pid
+            for row in rows
+            for pid in (row.person_id, *(row.candidate_ids_json or []), *(row.inherited_person_ids_json or []))
+            if pid is not None
+        },
+    )
+    return [
+        (
+            row.chain_number,
+            ContextAssertionRead(
+                assertion_kind=row.assertion_kind,
+                evidence_field=row.evidence_field,
+                evidence_raw=row.evidence_raw,
+                node_position=row.node_position,
+                antecedent_uid=row.antecedent_uid,
+                antecedent_chain_number=row.antecedent_chain_number,
+                person=refs.get(row.person_id),
+                candidates=[refs[pid] for pid in row.candidate_ids_json or [] if pid in refs],
+                inherited_persons=[refs[pid] for pid in row.inherited_person_ids_json or [] if pid in refs],
+                resolved_source_book_ids=[str(sbid) for sbid in row.resolved_source_book_ids_json or []],
+                rule_id=row.rule_id,
+                confidence=row.confidence,
+                status=row.status,
+            ),
+        )
+        for row in rows
     ]
+
+
+# ---- Narrator and person profiles -------------------------------------------------
+#
+# A profile address names a Mu'jam narrator, a person, or both. Its mentions are the
+# chain nodes a reader sees linked to it: the reviewed person-level identity where a
+# node has one, and the older entry-level citation only where it has none.
+
+_PERSON_SHOWN_STATUSES = ("resolved", "latent", "via_collective")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Profile:
+    """`person_ids` and `narrator_ids` hold every row confirmed to be this same man."""
+
+    narrator: Narrator | None
+    person: Person | None
+    person_ids: tuple[int, ...] = ()
+    narrator_ids: tuple[int, ...] = ()
+
+    @property
+    def id(self) -> int:
+        return self.narrator.id if self.narrator is not None else self.person.id
+
+
+@dataclasses.dataclass(frozen=True)
+class _AppearanceBook:
+    book: Book
+    staged: bool
+    total: int
+    primary_total: int
+
+
+def _person_ids_by_narrator(db: Session, narrator_ids: set[int]) -> dict[int, int]:
+    """Narrator id -> the person its Mu'jam entry describes, a named man before a bare form."""
+    found: dict[int, int] = {}
+    for chunk in _chunks(narrator_ids):
+        for narrator_id, person_id in (
+            db.query(RijalEntry.narrator_id, Person.id)
+            .join(Person, Person.primary_entry_id == RijalEntry.id)
+            .filter(RijalEntry.narrator_id.in_(chunk))
+            .order_by(Person.kind == "bare_form_proxy", Person.id)
+        ):
+            found.setdefault(narrator_id, person_id)
+    return found
+
+
+def _profile_or_404(db: Session, raw_id: str) -> _Profile:
+    try:
+        kind, number = parse_narrator_or_person_route(raw_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Narrator not found") from None
+    if kind == "person":
+        person = db.get(Person, number)
+        entry = db.get(RijalEntry, person.primary_entry_id) if person and person.primary_entry_id else None
+        narrator = db.get(Narrator, entry.narrator_id) if entry and entry.narrator_id else None
+    else:
+        narrator = db.get(Narrator, number)
+        person_id = _person_ids_by_narrator(db, {number}).get(number) if narrator else None
+        person = db.get(Person, person_id) if person_id else None
+    if narrator is None and person is None:
+        raise HTTPException(status_code=404, detail="Narrator not found")
+    person_ids = _same_person_ids(db, {person.id})[person.id] if person is not None else ()
+    narrator_ids = {
+        narrator_id
+        for (narrator_id,) in db.query(RijalEntry.narrator_id)
+        .join(Person, Person.primary_entry_id == RijalEntry.id)
+        .filter(Person.id.in_(person_ids), RijalEntry.narrator_id.isnot(None))
+    } | ({narrator.id} if narrator is not None else set())
+    return _Profile(narrator, person, person_ids, tuple(sorted(narrator_ids)))
+
+
+def _same_person_ids(db: Session, person_ids: set[int]) -> dict[int, tuple[int, ...]]:
+    """Person id -> all rows confirmed to be him, the row that stands for him first."""
+    return {
+        person_id: tuple(sorted(members))
+        for person_id, members in _cached_same_person_clusters(db, person_ids).items()
+    }
+
+
+def _rank_one(mention) -> tuple:
+    return (mention.rank == 1, mention.resolver_version == PERSON_RESOLVER_VERSION)
+
+
+def _admin_decision(decision) -> tuple:
+    return (
+        decision.reviewer == _ADMIN_PERSON_REVIEWER,
+        decision.resolver_version == PERSON_RESOLVER_VERSION,
+    )
+
+
+def _profile_mentions(profile: _Profile):
+    """Ids of the Stage-1 chain nodes that name this profile, admin review applied."""
+    decision = PersonResolutionDecision
+    parts = []
+    if profile.person_ids:
+        person_ids = profile.person_ids
+        overruled = select(decision.chain_node_id).where(
+            *_admin_decision(decision),
+            or_(
+                decision.decision_type.in_(
+                    ("approve_external_override", "keep_ambiguous", "flag_text_or_chain_issue")
+                ),
+                and_(
+                    decision.decision_type == "approve_current",
+                    decision.selected_person_id.notin_(person_ids),
+                ),
+            ),
+        )
+        parts.append(
+            select(MentionResolution.chain_node_id).where(
+                *_rank_one(MentionResolution),
+                MentionResolution.person_id.in_(person_ids),
+                MentionResolution.status.in_(_PERSON_SHOWN_STATUSES),
+                MentionResolution.chain_node_id.notin_(overruled),
+            )
+        )
+        parts.append(
+            select(decision.chain_node_id).where(
+                *_admin_decision(decision),
+                decision.decision_type.in_(("approve_current", "approve_external_override")),
+                decision.selected_person_id.in_(person_ids),
+            )
+        )
+    if profile.narrator_ids:
+        parts.append(
+            select(ChainNode.id).where(
+                ChainNode.canonical_narrator_id.in_(profile.narrator_ids),
+                ~exists().where(
+                    MentionResolution.chain_node_id == ChainNode.id, *_rank_one(MentionResolution)
+                ),
+            )
+        )
+    return union(*parts).subquery()
+
+
+def _staged_mention_filters(db: Session, node, profile: _Profile) -> list:
+    return [
+        node.resolved_person_id.in_(profile.person_ids),
+        node.resolution_status == "resolved",
+        *_visible_staged_filters(db),
+    ]
+
+
+def _appearance_book_rank(source_book_id: str, is_primary: bool) -> tuple[int, int]:
+    return (0 if is_primary else 1, _NARRATOR_APPEARANCE_BOOK_PRIORITY.get(source_book_id, 99))
+
+
+def _appearance_books(db: Session, profile: _Profile) -> list[_AppearanceBook]:
+    """Distinct reports per book, witnesses first and later compendia after them."""
+    mentions = _profile_mentions(profile)
+    rows = [
+        _AppearanceBook(
+            book=book,
+            staged=False,
+            total=total,
+            primary_total=(
+                total
+                if is_primary_witness_eligible(source_book_id=book.source_book_id, store="hadith")
+                else 0
+            ),
+        )
+        for book, total in (
+            db.query(Book, func.count(func.distinct(Hadith.id)))
+            .select_from(mentions)
+            .join(ChainNode, ChainNode.id == mentions.c[0])
+            .join(Chain, Chain.id == ChainNode.chain_id)
+            .join(Hadith, Hadith.id == Chain.hadith_id)
+            .join(Book, Book.id == Hadith.book_id)
+            .filter(Hadith.review_status != _REJECTED_HADITH_STATUS)
+            .group_by(Book.id)
+        )
+    ]
+    if profile.person_ids:
+        totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for source_book_id, tier, layer, count in (
+            db.query(
+                StagedReport.source_book_id,
+                StagedReport.tier,
+                StagedReport.layer,
+                func.count(func.distinct(StagedReport.id)),
+            )
+            .select_from(StagedChainNode)
+            .join(StagedChain, StagedChain.id == StagedChainNode.staged_chain_id)
+            .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+            .filter(*_staged_mention_filters(db, StagedChainNode, profile))
+            .group_by(StagedReport.source_book_id, StagedReport.tier, StagedReport.layer)
+        ):
+            totals[source_book_id][0] += count
+            if is_primary_witness_eligible(
+                source_book_id=source_book_id, store="staged", tier=tier, layer=layer
+            ):
+                totals[source_book_id][1] += count
+        rows += [
+            _AppearanceBook(book, True, *totals[book.source_book_id])
+            for book in db.query(Book).filter(Book.source_book_id.in_(list(totals)))
+        ]
+    return sorted(
+        rows,
+        key=lambda row: (
+            *_appearance_book_rank(row.book.source_book_id, row.primary_total > 0),
+            row.book.title_original,
+        ),
+    )
+
+
+def _report_place(report: Hadith | StagedReport, book: Book, position: tuple[int, int]) -> dict:
+    """Where a report of either store stands in print, under the names the readers use."""
+    staged = isinstance(report, StagedReport)
+    return {
+        "hadith_id": report.id,
+        "public_id": format_staged_uid(report.id) if staged else report.public_id,
+        "book_id": book.id,
+        "source_book_id": book.source_book_id,
+        "book_title": book.title_original,
+        "section_title": _staged_heading(report) if staged else report.section_title,
+        "sequence_in_book": position[0] if staged else report.sequence_in_book,
+        "printed_number": report.report_number if staged else report.printed_number,
+        "volume_start": report.volume if staged else report.volume_start,
+        "page_start": report.start_page if staged else report.page_start,
+        "page_end": report.end_page if staged else report.page_end,
+    }
+
+
+def _node_columns(node: ChainNode | StagedChainNode) -> dict:
+    if isinstance(node, StagedChainNode):
+        return {"raw_token": node.surface_form, "confidence": None, "method": node.resolution_rule}
+    return {
+        "raw_token": node.raw_token,
+        "confidence": node.confidence,
+        "method": node.resolution_method,
+    }
+
+
+def _chain_number(chain: Chain | StagedChain) -> int:
+    """Chains are numbered from 1 in public; staged rows count from 0."""
+    return chain.chain_index + 1 if isinstance(chain, StagedChain) else chain.chain_number
+
+
+def _excerpt(text: str | None, length: int) -> str:
+    return " ".join((text or "").split())[:length]
 
 
 def _narrator_hadith_appearances(
     db: Session,
-    narrator_id: int,
+    profile: _Profile,
+    books: list[_AppearanceBook],
     *,
-    source_book_id: str | None = None,
     skip: int = 0,
     limit: int = 120,
-) -> tuple[int, list[dict]]:
-    """Return one representative resolved chain node per hadith.
+) -> list[dict]:
+    """One representative chain node per report, walking the books in their listed order.
 
     A narrator can appear through more than one expanded route in the same
     hadith. The UI wants "hadiths where this narrator appears", so we group
     by hadith and keep the earliest resolved node as the representative.
     """
-
-    filters = [
-        ChainNode.canonical_narrator_id == narrator_id,
-        Hadith.review_status != _REJECTED_HADITH_STATUS,
-    ]
-    if source_book_id is not None:
-        filters.append(Book.source_book_id == source_book_id)
-
-    representative_nodes = (
-        db.query(func.min(ChainNode.id).label("node_id"))
-        .select_from(ChainNode)
-        .join(Chain, Chain.id == ChainNode.chain_id)
-        .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .filter(*filters)
-        .group_by(Hadith.id)
-        .subquery()
-    )
-    total = db.query(func.count()).select_from(representative_nodes).scalar() or 0
-    rows = (
-        db.query(ChainNode, Chain, Hadith, Book)
-        .join(representative_nodes, ChainNode.id == representative_nodes.c.node_id)
-        .join(Chain, Chain.id == ChainNode.chain_id)
-        .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .order_by(_narrator_book_priority(), Hadith.sequence_in_book)
-        .offset(skip)
-        .limit(limit)
-        .all()
-    )
-    appearances = [
-        {
-            "hadith_id": hadith.id,
-            "public_id": hadith.public_id,
-            "book_id": book.id,
-            "source_book_id": book.source_book_id,
-            "book_title": book.title_original,
-            "section_title": hadith.section_title,
-            "sequence_in_book": hadith.sequence_in_book,
-            "printed_number": hadith.printed_number,
-            "volume_start": hadith.volume_start,
-            "page_start": hadith.page_start,
-            "page_end": hadith.page_end,
-            "chain_id": chain.id,
-            "chain_number": chain.chain_number,
-            "node_id": node.id,
-            "node_position": node.position,
-            "raw_token": node.raw_token,
-            "confidence": node.confidence,
-            "resolution_method": node.resolution_method,
-            "matn_excerpt": " ".join((hadith.matn_raw or "").split())[:240],
-        }
-        for node, chain, hadith, book in rows
-    ]
-    return total, appearances
-
-
-def _transmission_position_predicate(target_node, related_node, direction: str):
-    if direction == "teachers":
-        return related_node.position == target_node.position + 1
-    if direction == "students":
-        return related_node.position == target_node.position - 1
-    raise ValueError(f"Unsupported transmission direction: {direction}")
-
-
-def _transmission_filters(
-    target_node,
-    related_node,
-    narrator_id: int,
-    *,
-    source_book_id: str | None = None,
-    related_narrator_id: int | None = None,
-) -> list:
-    filters = [
-        target_node.canonical_narrator_id == narrator_id,
-        related_node.canonical_narrator_id.isnot(None),
-        Hadith.review_status != _REJECTED_HADITH_STATUS,
-    ]
-    if source_book_id is not None:
-        filters.append(Book.source_book_id == source_book_id)
-    if related_narrator_id is not None:
-        filters.append(related_node.canonical_narrator_id == related_narrator_id)
-    return filters
-
-
-def _narrator_transmission_book_counts(
-    db: Session,
-    narrator_id: int,
-    related_narrator_id: int,
-    *,
-    direction: str,
-    source_book_id: str | None = None,
-) -> list[dict]:
-    target_node = aliased(ChainNode)
-    related_node = aliased(ChainNode)
-    total = func.count(func.distinct(Hadith.id))
-    rows = (
-        db.query(
-            Book.id,
-            Book.source_book_id,
-            Book.title_original,
-            total.label("total"),
-        )
-        .select_from(target_node)
-        .join(
-            related_node,
-            and_(
-                related_node.chain_id == target_node.chain_id,
-                _transmission_position_predicate(target_node, related_node, direction),
-            ),
-        )
-        .join(Chain, Chain.id == target_node.chain_id)
-        .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .filter(
-            *_transmission_filters(
-                target_node,
-                related_node,
-                narrator_id,
-                source_book_id=source_book_id,
-                related_narrator_id=related_narrator_id,
-            )
-        )
-        .group_by(Book.id, Book.source_book_id, Book.title_original)
-        .order_by(_narrator_book_priority(), Book.title_original)
-        .all()
-    )
-    return [
-        {
-            "book_id": book_id,
-            "source_book_id": row_source_book_id,
-            "title_original": title_original,
-            "total": row_total,
-        }
-        for book_id, row_source_book_id, title_original, row_total in rows
-    ]
-
-
-def _narrator_transmission_samples(
-    db: Session,
-    narrator_id: int,
-    related_narrator_id: int,
-    *,
-    direction: str,
-    source_book_id: str | None = None,
-    limit: int = 5,
-) -> list[dict]:
-    target_node = aliased(ChainNode)
-    related_node = aliased(ChainNode)
-    rows = (
-        db.query(target_node, related_node, Chain, Hadith, Book)
-        .select_from(target_node)
-        .join(
-            related_node,
-            and_(
-                related_node.chain_id == target_node.chain_id,
-                _transmission_position_predicate(target_node, related_node, direction),
-            ),
-        )
-        .join(Chain, Chain.id == target_node.chain_id)
-        .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .filter(
-            *_transmission_filters(
-                target_node,
-                related_node,
-                narrator_id,
-                source_book_id=source_book_id,
-                related_narrator_id=related_narrator_id,
-            )
-        )
-        .order_by(_narrator_book_priority(), Hadith.sequence_in_book, Chain.chain_number)
-        .limit(limit * 8)
-        .all()
-    )
-    samples = []
-    seen_hadith_ids: set[int] = set()
-    for node, related, chain, hadith, book in rows:
-        if hadith.id in seen_hadith_ids:
+    appearances: list[dict] = []
+    for entry in books:
+        wanted = limit - len(appearances)
+        if wanted <= 0:
+            break
+        if skip >= entry.total:
+            skip -= entry.total
             continue
-        seen_hadith_ids.add(hadith.id)
-        samples.append(
-            {
-                "hadith_id": hadith.id,
-                "public_id": hadith.public_id,
-                "book_id": book.id,
-                "source_book_id": book.source_book_id,
-                "book_title": book.title_original,
-                "section_title": hadith.section_title,
-                "sequence_in_book": hadith.sequence_in_book,
-                "printed_number": hadith.printed_number,
-                "volume_start": hadith.volume_start,
-                "page_start": hadith.page_start,
-                "page_end": hadith.page_end,
+        if entry.staged:
+            representatives = (
+                select(func.min(StagedChainNode.id))
+                .join(StagedChain, StagedChain.id == StagedChainNode.staged_chain_id)
+                .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+                .where(
+                    StagedReport.source_book_id == entry.book.source_book_id,
+                    *_staged_mention_filters(db, StagedChainNode, profile),
+                )
+                .group_by(StagedReport.id)
+            )
+            query = (
+                db.query(StagedChainNode, StagedChain, StagedReport)
+                .join(StagedChain, StagedChain.id == StagedChainNode.staged_chain_id)
+                .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+                .filter(StagedChainNode.id.in_(representatives))
+                .order_by(*_STAGED_READING_ORDER)
+            )
+            positions = _staged_positions(db, entry.book.source_book_id)
+        else:
+            mentions = _profile_mentions(profile)
+            representatives = (
+                select(func.min(ChainNode.id))
+                .join(mentions, mentions.c[0] == ChainNode.id)
+                .join(Chain, Chain.id == ChainNode.chain_id)
+                .join(Hadith, Hadith.id == Chain.hadith_id)
+                .where(
+                    Hadith.book_id == entry.book.id,
+                    Hadith.review_status != _REJECTED_HADITH_STATUS,
+                )
+                .group_by(Hadith.id)
+            )
+            query = (
+                db.query(ChainNode, Chain, Hadith)
+                .join(Chain, Chain.id == ChainNode.chain_id)
+                .join(Hadith, Hadith.id == Chain.hadith_id)
+                .filter(ChainNode.id.in_(representatives))
+                .order_by(Hadith.sequence_in_book)
+            )
+            positions = {}
+        for node, chain, report in query.offset(skip).limit(wanted):
+            columns = _node_columns(node)
+            appearances.append(
+                {
+                    **_report_place(report, entry.book, positions.get(report.id, (0, 0))),
+                    "chain_id": chain.id,
+                    "chain_number": _chain_number(chain),
+                    "node_id": node.id,
+                    "node_position": node.position,
+                    "raw_token": columns["raw_token"],
+                    "confidence": columns["confidence"],
+                    "resolution_method": columns["method"],
+                    "matn_excerpt": _excerpt(report.matn_raw, 240),
+                }
+            )
+        skip = 0
+    return appearances
+
+
+@dataclasses.dataclass(frozen=True)
+class _TransmissionStep:
+    """This profile standing next to another identified man in one chain."""
+
+    direction: str  # teachers | students
+    related: tuple[str, int]  # ("person" | "narrator", id)
+    staged: bool
+    report_id: int
+    source_book_id: str
+    node_id: int
+    related_node_id: int
+
+
+def _stage1_transmission_steps(
+    db: Session, profile: _Profile, source_book_id: str | None
+) -> list[_TransmissionStep]:
+    mentions = _profile_mentions(profile)
+    target, related = aliased(ChainNode), aliased(ChainNode)
+    decision = PersonResolutionDecision
+    query = (
+        db.query(
+            related.position > target.position,
+            Hadith.id,
+            Book.source_book_id,
+            target.id,
+            related.id,
+            related.canonical_narrator_id,
+            MentionResolution.status,
+            MentionResolution.person_id,
+            decision,
+        )
+        .select_from(mentions)
+        .join(target, target.id == mentions.c[0])
+        .join(
+            related,
+            and_(
+                related.chain_id == target.chain_id,
+                related.position.in_((target.position - 1, target.position + 1)),
+            ),
+        )
+        .join(Chain, Chain.id == target.chain_id)
+        .join(Hadith, Hadith.id == Chain.hadith_id)
+        .join(Book, Book.id == Hadith.book_id)
+        .outerjoin(
+            MentionResolution,
+            and_(MentionResolution.chain_node_id == related.id, *_rank_one(MentionResolution)),
+        )
+        .outerjoin(
+            decision, and_(decision.chain_node_id == related.id, *_admin_decision(decision))
+        )
+        .filter(Hadith.review_status != _REJECTED_HADITH_STATUS)
+        .order_by(Hadith.sequence_in_book, Chain.chain_number)
+    )
+    if source_book_id is not None:
+        query = query.filter(Book.source_book_id == source_book_id)
+    steps = []
+    for is_teacher, report_id, sbid, node_id, related_id, narrator_id, status, person_id, ruling in query:
+        if status is None and ruling is None:
+            key = ("narrator", narrator_id)
+        else:
+            effective = apply_admin_decision(status, person_id, ruling)
+            shown = effective.confident or effective.status in _PERSON_SHOWN_STATUSES
+            key = ("person", effective.person_id if shown else None)
+        if key[1] is not None:
+            steps.append(
+                _TransmissionStep(
+                    "teachers" if is_teacher else "students",
+                    key, False, report_id, sbid, node_id, related_id,
+                )
+            )
+    return steps
+
+
+def _staged_transmission_steps(
+    db: Session, profile: _Profile, source_book_id: str | None
+) -> list[_TransmissionStep]:
+    if not profile.person_ids:
+        return []
+    target, related = aliased(StagedChainNode), aliased(StagedChainNode)
+    query = (
+        db.query(
+            related.position > target.position,
+            StagedReport.id,
+            StagedReport.source_book_id,
+            target.id,
+            related.id,
+            related.resolved_person_id,
+        )
+        .select_from(target)
+        .join(
+            related,
+            and_(
+                related.staged_chain_id == target.staged_chain_id,
+                related.position.in_((target.position - 1, target.position + 1)),
+                related.resolution_status == "resolved",
+                related.resolved_person_id.isnot(None),
+            ),
+        )
+        .join(StagedChain, StagedChain.id == target.staged_chain_id)
+        .join(StagedReport, StagedReport.id == StagedChain.staged_report_id)
+        .filter(*_staged_mention_filters(db, target, profile))
+        .order_by(*_STAGED_READING_ORDER, StagedChain.chain_index)
+    )
+    if source_book_id is not None:
+        query = query.filter(StagedReport.source_book_id == source_book_id)
+    return [
+        _TransmissionStep(
+            "teachers" if is_teacher else "students",
+            ("person", person_id), True, report_id, sbid, node_id, related_id,
+        )
+        for is_teacher, report_id, sbid, node_id, related_id, person_id in query
+    ]
+
+
+def _profile_summaries(
+    db: Session, keys: Iterable[tuple[str, int]]
+) -> dict[tuple[str, int], NarratorSummaryRead]:
+    """Cards for the men on the other end of a transmission step, whichever id names them."""
+    keys = set(keys)
+    persons = {
+        person.id: (person, narrator)
+        for person, narrator in (
+            db.query(Person, Narrator)
+            .outerjoin(RijalEntry, RijalEntry.id == Person.primary_entry_id)
+            .outerjoin(Narrator, Narrator.id == RijalEntry.narrator_id)
+            .filter(Person.id.in_([number for kind, number in keys if kind == "person"]))
+        )
+    }
+    narrators = db.query(Narrator).filter(
+        Narrator.id.in_([number for kind, number in keys if kind == "narrator"])
+    )
+    return {
+        **{
+            ("person", person_id): _profile_summary(_Profile(narrator=narrator, person=person))
+            for person_id, (person, narrator) in persons.items()
+        },
+        **{
+            ("narrator", narrator.id): _profile_summary(_Profile(narrator=narrator, person=None))
+            for narrator in narrators
+        },
+    }
+
+
+def _transmission_samples(db: Session, steps: list[_TransmissionStep]) -> dict[_TransmissionStep, dict]:
+    """The printed evidence for each step, both stores read in one query apiece."""
+    samples: dict[_TransmissionStep, dict] = {}
+    for staged in (False, True):
+        wanted = [step for step in steps if step.staged is staged]
+        if not wanted:
+            continue
+        node_model = StagedChainNode if staged else ChainNode
+        nodes = {
+            node.id: node
+            for node in db.query(node_model).filter(
+                node_model.id.in_({i for s in wanted for i in (s.node_id, s.related_node_id)})
+            )
+        }
+        chain_key = "staged_chain_id" if staged else "chain_id"
+        chain_model, report_model = (StagedChain, StagedReport) if staged else (Chain, Hadith)
+        chains = {
+            chain.id: chain
+            for chain in db.query(chain_model).filter(
+                chain_model.id.in_({getattr(nodes[s.node_id], chain_key) for s in wanted})
+            )
+        }
+        reports = {
+            report.id: report
+            for report in db.query(report_model).filter(
+                report_model.id.in_({s.report_id for s in wanted})
+            )
+        }
+        books = {
+            book.source_book_id: book
+            for book in db.query(Book).filter(
+                Book.source_book_id.in_({s.source_book_id for s in wanted})
+            )
+        }
+        positions = {sbid: _staged_positions(db, sbid) for sbid in books} if staged else {}
+        for step in wanted:
+            node, related = nodes[step.node_id], nodes[step.related_node_id]
+            chain, report = chains[getattr(node, chain_key)], reports[step.report_id]
+            columns, related_columns = _node_columns(node), _node_columns(related)
+            samples[step] = {
+                **_report_place(
+                    report,
+                    books[step.source_book_id],
+                    positions.get(step.source_book_id, {}).get(report.id, (0, 0)),
+                ),
                 "chain_id": chain.id,
-                "chain_number": chain.chain_number,
+                "chain_number": _chain_number(chain),
                 "node_id": node.id,
                 "node_position": node.position,
                 "related_node_id": related.id,
                 "related_node_position": related.position,
-                "raw_token": node.raw_token,
-                "related_raw_token": related.raw_token,
-                "confidence": node.confidence,
-                "related_confidence": related.confidence,
-                "matn_excerpt": " ".join((hadith.matn_raw or "").split())[:220],
+                "raw_token": columns["raw_token"],
+                "related_raw_token": related_columns["raw_token"],
+                "confidence": columns["confidence"],
+                "related_confidence": related_columns["confidence"],
+                "matn_excerpt": _excerpt(report.matn_raw, 220),
             }
-        )
-        if len(samples) >= limit:
-            break
     return samples
+
+
+def _one_key_per_man(
+    db: Session, steps: list[_TransmissionStep]
+) -> list[_TransmissionStep]:
+    """A man cited by his entry in one book and as a person in another is still one man."""
+    people = _person_ids_by_narrator(db, {s.related[1] for s in steps if s.related[0] == "narrator"})
+    keys = {
+        related: people.get(related[1]) if related[0] == "narrator" else related[1]
+        for related in {step.related for step in steps}
+    }
+    same = _same_person_ids(db, {person_id for person_id in keys.values() if person_id})
+    return [
+        dataclasses.replace(step, related=("person", same[keys[step.related]][0]))
+        if keys[step.related]
+        else step
+        for step in steps
+    ]
 
 
 def _narrator_transmission_edges(
     db: Session,
-    narrator_id: int,
+    profile: _Profile,
     *,
-    direction: str,
     source_book_id: str | None = None,
     limit: int = 50,
     sample_limit: int = 5,
-) -> list[dict]:
-    target_node = aliased(ChainNode)
-    related_node = aliased(ChainNode)
-    total = func.count(func.distinct(Hadith.id))
-    rows = (
-        db.query(
-            related_node.canonical_narrator_id.label("related_narrator_id"),
-            total.label("total"),
-        )
-        .select_from(target_node)
-        .join(
-            related_node,
-            and_(
-                related_node.chain_id == target_node.chain_id,
-                _transmission_position_predicate(target_node, related_node, direction),
-            ),
-        )
-        .join(Chain, Chain.id == target_node.chain_id)
-        .join(Hadith, Hadith.id == Chain.hadith_id)
-        .join(Book, Book.id == Hadith.book_id)
-        .filter(
-            *_transmission_filters(
-                target_node,
-                related_node,
-                narrator_id,
-                source_book_id=source_book_id,
-            )
-        )
-        .group_by(related_node.canonical_narrator_id)
-        .order_by(total.desc())
-        .limit(limit)
-        .all()
+) -> dict[str, list[dict]]:
+    """Whom the profile narrates from and to, counted in distinct reports."""
+    itself = ("person", min(profile.person_ids)) if profile.person_ids else ("narrator", profile.id)
+    steps = _one_key_per_man(
+        db,
+        [
+            *_stage1_transmission_steps(db, profile, source_book_id),
+            *_staged_transmission_steps(db, profile, source_book_id),
+        ],
     )
-    related_ids = [related_id for related_id, _ in rows if related_id is not None]
-    narrators_by_id = {
-        narrator.id: narrator
-        for narrator in db.query(Narrator).filter(Narrator.id.in_(related_ids)).all()
+    steps = [step for step in steps if step.related != itself]
+    books = {
+        book.source_book_id: book
+        for book in db.query(Book).filter(Book.source_book_id.in_({s.source_book_id for s in steps}))
     }
-    edges = []
-    for related_id, row_total in rows:
-        related_narrator = narrators_by_id.get(related_id)
-        if related_narrator is None:
+    # A primary book here is one whose tier can testify; the reports keep their reading order.
+    steps.sort(
+        key=lambda step: (
+            *_appearance_book_rank(
+                step.source_book_id, not is_derivative_compendium_book(step.source_book_id)
+            ),
+            books[step.source_book_id].title_original,
+        )
+    )
+    grouped: dict[tuple[str, tuple[str, int]], dict[tuple[bool, int], _TransmissionStep]] = defaultdict(dict)
+    for step in steps:
+        grouped[(step.direction, step.related)].setdefault((step.staged, step.report_id), step)
+    ranked = sorted(grouped.items(), key=lambda item: -len(item[1]))
+    kept = [
+        item
+        for direction in ("teachers", "students")
+        for item in [entry for entry in ranked if entry[0][0] == direction][:limit]
+    ]
+    people = _profile_summaries(db, {related for (_, related), _ in kept})
+    samples = _transmission_samples(
+        db, [step for _, reports in kept for step in list(reports.values())[:sample_limit]]
+    )
+    edges: dict[str, list[dict]] = {"teachers": [], "students": []}
+    for (direction, related), reports in kept:
+        if related not in people:
             continue
-        edges.append(
+        per_book: dict[str, int] = defaultdict(int)
+        for step in reports.values():
+            per_book[step.source_book_id] += 1
+        edges[direction].append(
             {
-                "related_narrator": _narrator_summary(related_narrator),
-                "total": row_total,
-                "book_counts": _narrator_transmission_book_counts(
-                    db,
-                    narrator_id,
-                    related_id,
-                    direction=direction,
-                    source_book_id=source_book_id,
-                ),
-                "samples": _narrator_transmission_samples(
-                    db,
-                    narrator_id,
-                    related_id,
-                    direction=direction,
-                    source_book_id=source_book_id,
-                    limit=sample_limit,
-                ),
+                "related_narrator": people[related],
+                "total": len(reports),
+                "book_counts": [_book_count(books[sbid], total) for sbid, total in per_book.items()],
+                "samples": [samples[step] for step in list(reports.values())[:sample_limit]],
             }
         )
     return edges
+
+
+def _book_count(book: Book, total: int) -> dict:
+    return {
+        "book_id": book.id,
+        "source_book_id": book.source_book_id,
+        "title_original": book.title_original,
+        "total": total,
+    }
 
 
 def _book_by_source_id(db: Session, source_book_id: str) -> Book:
@@ -1061,10 +2189,7 @@ def _split_review_rows(
 
 
 def _visible_hadith_query(db: Session, book_id: int):
-    return db.query(Hadith).filter(
-        Hadith.book_id == book_id,
-        Hadith.review_status != _REJECTED_HADITH_STATUS,
-    )
+    return db.query(Hadith).filter(Hadith.book_id == book_id, *_visible_hadith_filters(db))
 
 
 def _page_text_blocks_from_html(html: str | None) -> list[dict[str, str | None]] | None:
@@ -1150,6 +2275,7 @@ def list_books(
     for book, has_content_value in rows:
         book.has_content = has_content_value
         books.append(book)
+    _attach_collection_counts(db, books)
     return books
 
 
@@ -1162,7 +2288,17 @@ def get_book(book_id: int, db: Session = Depends(get_db)) -> Book:
         .first()
         is not None
     )
+    _attach_collection_counts(db, [book])
+    stats = _book_stats(db, book)
+    book.resolved_node_count = stats.resolved_human_nodes
+    book.total_human_node_count = stats.total_human_nodes
     return book
+
+
+@router.get("/books/{book_id}/hadith-stats", response_model=BookHadithStatsRead)
+def get_book_hadith_stats(book_id: int, db: Session = Depends(get_db)) -> BookHadithStatsRead:
+    """What is segmented, chained and identified in one collection, and whom it quotes."""
+    return _book_stats(db, _public_book_or_404(db, book_id))
 
 
 @router.get("/books/{book_id}/page-index", response_model=list[PageIndexEntry])
@@ -1203,24 +2339,27 @@ def list_book_hadiths(
     skip: int = 0,
     limit: int = 50,
     db: Session = Depends(get_db),
-) -> list[Hadith]:
-    _public_book_or_404(db, book_id)
-    query = _visible_hadith_query(db, book_id)
-    if volume is not None and page is not None:
-        query = query.filter(
-            and_(
-                Hadith.volume_start == volume,
-                Hadith.page_start <= page,
-                Hadith.page_end >= page,
-            )
+) -> list[Hadith] | list[HadithRead]:
+    book = _public_book_or_404(db, book_id)
+    staged = book.source_book_id in _STAGED_BOOK_IDS
+    if staged:
+        query = (
+            db.query(StagedReport)
+            .filter(StagedReport.source_book_id == book.source_book_id, *_visible_staged_filters(db))
+            .order_by(*_STAGED_READING_ORDER)
         )
-    elif volume is not None:
-        query = query.filter(Hadith.volume_start == volume)
+        in_volume, first, last = StagedReport.volume, StagedReport.start_page, StagedReport.end_page
+    else:
+        query = _visible_hadith_query(db, book_id).order_by(Hadith.sequence_in_book)
+        in_volume, first, last = Hadith.volume_start, Hadith.page_start, Hadith.page_end
+    if volume is not None:
+        query = query.filter(in_volume == volume)
+        if page is not None:
+            query = query.filter(first <= page, last >= page)
     elif page is not None:
-        query = query.filter(Hadith.page_start == page)
-    hadiths = query.order_by(Hadith.sequence_in_book).offset(skip).limit(limit).all()
-    hadiths = _attach_public_translations(db, _apply_approved_splits(db, hadiths))
-    return _attach_reader_extras(db, hadiths)
+        query = query.filter(first == page)
+    reports = query.offset(skip).limit(limit).all()
+    return _staged_reads(db, book, reports) if staged else _hadith_reads(db, reports)
 
 
 @router.get("/person-resolution-audit/summary", response_model=PersonResolutionAuditSummary)
@@ -1815,12 +2954,14 @@ def save_hadith_split_review(
     return _review_item(hadith, review)
 
 
-def _chapter_runs(db: Session, book_id: int) -> list[ChapterSummary]:
+def _chapter_runs(db: Session, book: Book) -> list[ChapterSummary]:
     """Group the book's hadiths into contiguous section-title runs.
 
     A hadith with section_title=None continues the current chapter (section
     titles are only recorded on the page where the heading appears).
     """
+    if book.source_book_id in _STAGED_BOOK_IDS:
+        return _cached(db, f"chapters:{book.id}", lambda: _staged_chapter_runs(db, book))
     rows = (
         db.query(
             Hadith.sequence_in_book,
@@ -1828,36 +2969,94 @@ def _chapter_runs(db: Session, book_id: int) -> list[ChapterSummary]:
             Hadith.volume_start,
             Hadith.page_start,
         )
-        .filter(Hadith.book_id == book_id, Hadith.review_status != _REJECTED_HADITH_STATUS)
+        .filter(Hadith.book_id == book.id, *_visible_hadith_filters(db))
         .order_by(Hadith.sequence_in_book)
         .all()
     )
     runs: list[ChapterSummary] = []
     for sequence, title, volume, page_start in rows:
-        current = runs[-1] if runs else None
-        starts_new = current is None or (title is not None and title != current.title)
-        if starts_new:
-            runs.append(
-                ChapterSummary(
-                    index=len(runs) + 1,
-                    title=title,
-                    volume=volume,
-                    page_start=page_start,
-                    hadith_count=1,
-                    start_sequence=sequence,
-                    end_sequence=sequence,
-                )
-            )
+        if not runs or (title is not None and title != runs[-1].title):
+            runs.append(_new_run(len(runs) + 1, title, volume, page_start, sequence))
         else:
-            current.end_sequence = sequence
-            current.hadith_count += 1
+            runs[-1].end_sequence = sequence
+            runs[-1].hadith_count += 1
     return runs
+
+
+def _new_run(
+    index: int, title: str | None, volume: int | None, page_start: int, sequence: int
+) -> ChapterSummary:
+    return ChapterSummary(
+        index=index,
+        title=title,
+        volume=volume,
+        page_start=page_start,
+        hadith_count=1,
+        start_sequence=sequence,
+        end_sequence=sequence,
+    )
+
+
+def _staged_chapter_runs(db: Session, book: Book) -> list[ChapterSummary]:
+    """Runs under one printed heading and volume, cut into parts a page can hold.
+
+    A run without a heading of its own, or cut into parts, is named by its volume and
+    pages: those are printed facts, where a made-up title would not be.
+    """
+    positions = _staged_positions(db, book.source_book_id)
+    runs: list[ChapterSummary] = []
+    headings: list[str | None] = []
+    last_pages: list[int] = []
+    for report_id, volume, page_start, page_end, metadata in (
+        db.query(
+            StagedReport.id, StagedReport.volume, StagedReport.start_page,
+            StagedReport.end_page, StagedReport.metadata_json,
+        )
+        .filter(
+            StagedReport.source_book_id == book.source_book_id, *_visible_staged_filters(db)
+        )
+        .order_by(*_STAGED_READING_ORDER)
+    ):
+        heading, sequence = _heading_text(metadata), positions[report_id][0]
+        same_volume = bool(runs) and runs[-1].volume == volume
+        if same_volume and heading is None:
+            heading = headings[-1]
+        if (
+            same_volume
+            and heading == headings[-1]
+            and runs[-1].hadith_count < _CHAPTER_PART_SIZE
+        ):
+            runs[-1].end_sequence = sequence
+            runs[-1].hadith_count += 1
+            last_pages[-1] = max(last_pages[-1], page_end)
+        else:
+            runs.append(_new_run(len(runs) + 1, None, volume, page_start, sequence))
+            headings.append(heading)
+            last_pages.append(page_end)
+    many_volumes = len({run.volume for run in runs}) > 1
+    for at, (run, heading) in enumerate(zip(runs, headings, strict=True)):
+        neighbours = [
+            headings[other]
+            for other in (at - 1, at + 1)
+            if 0 <= other < len(runs) and runs[other].volume == run.volume
+        ]
+        label = [heading] if heading else [f"المجلد {run.volume}"] if many_volumes else []
+        if heading is None or heading in neighbours:
+            first, last = run.page_start, last_pages[at]
+            label.append(f"ص {first}" if first == last else f"ص {first}–{last}")
+        run.title = " · ".join(label)
+    return runs
+
+
+def _run_or_404(runs: list[ChapterSummary], number: int) -> ChapterSummary:
+    if not 1 <= number <= len(runs):
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    return runs[number - 1]
 
 
 @router.get("/books/{book_id}/chapters", response_model=list[ChapterSummary])
 def list_book_chapters(book_id: int, db: Session = Depends(get_db)) -> list[ChapterSummary]:
-    _public_book_or_404(db, book_id)
-    return _chapter_runs(db, book_id)
+    return _chapter_runs(db, _public_book_or_404(db, book_id))
 
 
 @router.get("/books/{book_id}/chapters/{chapter_index}/hadiths", response_model=list[HadithRead])
@@ -1865,23 +3064,9 @@ def list_chapter_hadiths(
     book_id: int,
     chapter_index: int,
     db: Session = Depends(get_db),
-) -> list[Hadith]:
-    _public_book_or_404(db, book_id)
-    runs = _chapter_runs(db, book_id)
-    if chapter_index < 1 or chapter_index > len(runs):
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    run = runs[chapter_index - 1]
-    hadiths = (
-        _visible_hadith_query(db, book_id)
-        .filter(
-            Hadith.sequence_in_book >= run.start_sequence,
-            Hadith.sequence_in_book <= run.end_sequence,
-        )
-        .order_by(Hadith.sequence_in_book)
-        .all()
-    )
-    hadiths = _attach_public_translations(db, _apply_approved_splits(db, hadiths))
-    return _attach_reader_extras(db, hadiths)
+) -> list[Hadith] | list[HadithRead]:
+    book = _public_book_or_404(db, book_id)
+    return _reports_in_run(db, book, _run_or_404(_chapter_runs(db, book), chapter_index))
 
 
 def _kitab_order_key(volume: int, kitab_id: str) -> tuple[int, int, str]:
@@ -1892,10 +3077,10 @@ def _kitab_order_key(volume: int, kitab_id: str) -> tuple[int, int, str]:
         return (volume, 1 << 30, kitab_id)
 
 
-def _volume_chapter_runs(db: Session, book_id: int) -> dict[int, list[ChapterSummary]]:
+def _volume_chapter_runs(db: Session, book: Book) -> dict[int, list[ChapterSummary]]:
     """Chapter runs grouped by volume, for books without Thaqalayn maps."""
     by_vol: dict[int, list[ChapterSummary]] = {}
-    for run in _chapter_runs(db, book_id):
+    for run in _chapter_runs(db, book):
         by_vol.setdefault(run.volume or 1, []).append(run)
     return by_vol
 
@@ -1904,7 +3089,7 @@ def _volume_chapter_runs(db: Session, book_id: int) -> dict[int, list[ChapterSum
 def list_book_kitabs(book_id: int, db: Session = Depends(get_db)) -> list[KitabSummary]:
     """Kitab (book-section) index — Thaqalayn structure when available,
     otherwise volumes with their chapter titles."""
-    _public_book_or_404(db, book_id)
+    book = _public_book_or_404(db, book_id)
     rows = (
         db.query(
             ThaqalaynStructureMap.volume,
@@ -1949,7 +3134,7 @@ def list_book_kitabs(book_id: int, db: Session = Depends(get_db)) -> list[KitabS
         result.sort(key=lambda k: _kitab_order_key(k.volume, k.kitab_id))
         return result
 
-    by_vol = _volume_chapter_runs(db, book_id)
+    by_vol = _volume_chapter_runs(db, book)
     return [
         KitabSummary(
             kitab_id=str(vol),
@@ -1981,7 +3166,7 @@ def list_kitab_chapters(
     come from whichever volume happened to be aggregated first. Kept optional so
     older links and genuinely book-unique kitab ids (e.g. "v1-k1") still work.
     """
-    _public_book_or_404(db, book_id)
+    book = _public_book_or_404(db, book_id)
     query = (
         db.query(
             ThaqalaynStructureMap.chapter_id,
@@ -2022,7 +3207,7 @@ def list_kitab_chapters(
         return result
 
     vol = volume or int(kitab_id)
-    vol_chapters = _volume_chapter_runs(db, book_id).get(vol, [])
+    vol_chapters = _volume_chapter_runs(db, book).get(vol, [])
     if not vol_chapters:
         raise HTTPException(status_code=404, detail="Kitab not found")
     return [
@@ -2045,11 +3230,11 @@ def list_kitab_chapter_hadiths(
     chapter_id: int,
     volume: int | None = None,
     db: Session = Depends(get_db),
-) -> list[Hadith]:
+) -> list[Hadith] | list[HadithRead]:
     """Hadiths of one chapter. See `list_kitab_chapters` for why `volume`
     matters — without it this returns hadiths from several unrelated kitabs
     that merely share a kitab number across printed volumes."""
-    _public_book_or_404(db, book_id)
+    book = _public_book_or_404(db, book_id)
     maps_query = (
         db.query(ThaqalaynStructureMap.hadith_id, ThaqalaynStructureMap.number_in_chapter)
         .join(Hadith, Hadith.id == ThaqalaynStructureMap.hadith_id)
@@ -2074,45 +3259,38 @@ def list_kitab_chapter_hadiths(
             .all()
         )
         hadiths.sort(key=lambda h: order.get(h.id, (1 << 30, 0)))
-        hadiths = _attach_public_translations(db, _apply_approved_splits(db, hadiths))
-        return _attach_reader_extras(db, hadiths)
+        return _hadith_reads(db, hadiths)
 
     vol = volume or int(kitab_id)
-    vol_chapters = _volume_chapter_runs(db, book_id).get(vol, [])
-    if chapter_id < 1 or chapter_id > len(vol_chapters):
-        raise HTTPException(status_code=404, detail="Chapter not found")
-    run = vol_chapters[chapter_id - 1]
-    hadiths = (
-        _visible_hadith_query(db, book_id)
-        .filter(
-            Hadith.sequence_in_book >= run.start_sequence,
-            Hadith.sequence_in_book <= run.end_sequence,
-        )
-        .order_by(Hadith.sequence_in_book)
-        .all()
-    )
-    hadiths = _attach_public_translations(db, _apply_approved_splits(db, hadiths))
-    return _attach_reader_extras(db, hadiths)
+    vol_chapters = _volume_chapter_runs(db, book).get(vol, [])
+    return _reports_in_run(db, book, _run_or_404(vol_chapters, chapter_id))
 
 
 @router.get("/hadiths/{public_id}", response_model=HadithRead)
-def get_hadith(public_id: str, db: Session = Depends(get_db)) -> Hadith:
-    hadith = db.query(Hadith).filter(Hadith.public_id == public_id).one_or_none()
-    if hadith is None:
-        raise HTTPException(status_code=404, detail="Hadith not found")
-    if hadith.review_status == _REJECTED_HADITH_STATUS:
-        raise HTTPException(status_code=404, detail="Hadith not found")
-    review = (
-        db.query(HadithSplitReview)
-        .filter(
-            HadithSplitReview.hadith_id == hadith.id,
-            HadithSplitReview.review_status == "approved",
-        )
-        .one_or_none()
+def get_hadith(public_id: str, db: Session = Depends(get_db)) -> Hadith | HadithRead:
+    return _report_read(db, public_id)
+
+
+@router.get("/hadiths/{public_id}/lineage", response_model=HadithLineageRead)
+def get_hadith_lineage(public_id: str, db: Session = Depends(get_db)) -> HadithLineageRead:
+    """Every report this one quotes, is quoted by, or runs parallel to."""
+    report = _report_read(db, public_id)
+    peers = _lineage_peers(db, [report.public_id]).get(report.public_id, {})
+    quoted_from, quoted_in = peers.get("quotes_source", []), peers.get("quoted_by", [])
+    parallels, repeats = peers.get("parallel_primary", []), peers.get("internal_repeat", [])
+    return HadithLineageRead(
+        public_id=report.public_id,
+        is_derivative_compendium=report.is_derivative_compendium,
+        declared_sources=report.declared_sources,
+        quoted_from=quoted_from,
+        quoted_in=quoted_in,
+        parallel_primary=parallels,
+        internal_repeats=repeats,
+        quoted_from_total=len(quoted_from),
+        quoted_in_total=len(quoted_in),
+        parallel_primary_total=len(parallels),
+        internal_repeats_total=len(repeats),
     )
-    hadith = _apply_approved_split(hadith, review)
-    hadith = _attach_public_translations(db, [hadith])[0]
-    return _attach_reader_extras(db, [hadith])[0]
 
 
 @router.get("/hadiths/{public_id}/commentaries", response_model=list[HadithCommentaryRead])
@@ -2120,9 +3298,9 @@ def get_hadith_commentaries(
     public_id: str, db: Session = Depends(get_db)
 ) -> list[HadithCommentaryRead]:
     """Full source text for reader disclosures, loaded only when opened."""
-    hadith = db.query(Hadith).filter(Hadith.public_id == public_id).one_or_none()
-    if hadith is None or hadith.review_status == _REJECTED_HADITH_STATUS:
-        raise HTTPException(status_code=404, detail="Hadith not found")
+    hadith = _report_or_404(db, public_id)
+    if isinstance(hadith, StagedReport):  # commentaries are aligned to the five core books
+        return []
     rows = (
         db.query(HadithCommentary)
         .filter(
@@ -2146,71 +3324,28 @@ def get_hadith_commentaries(
 
 @router.get("/hadiths/{public_id}/chains", response_model=HadithChainsRead)
 def get_hadith_chains(public_id: str, db: Session = Depends(get_db)) -> HadithChainsRead:
-    hadith = db.query(Hadith).filter(Hadith.public_id == public_id).one_or_none()
-    if hadith is None or hadith.review_status == _REJECTED_HADITH_STATUS:
-        raise HTTPException(status_code=404, detail="Hadith not found")
-
-    chains = (
-        db.query(Chain)
-        .options(
-            selectinload(Chain.nodes).selectinload(ChainNode.narrator),
-            selectinload(Chain.nodes)
-            .selectinload(ChainNode.candidates)
-            .selectinload(ChainNodeCandidate.narrator),
-        )
-        .filter(Chain.hadith_id == hadith.id)
-        .order_by(Chain.chain_number)
-        .all()
+    report = _report_or_404(db, public_id)
+    if isinstance(report, StagedReport):
+        uid, source_book_id = format_staged_uid(report.id), report.source_book_id
+        chains = _staged_chain_items(db, report)
+    else:
+        uid, source_book_id = report.public_id, db.get(Book, report.book_id).source_book_id
+        chains = _hadith_chain_items(db, report)
+    by_number = {chain["chain_number"]: chain for chain in chains}
+    about_report: list[ContextAssertionRead] = []
+    for chain_number, assertion in _context_assertions(db, uid):
+        if chain_number in by_number:
+            by_number[chain_number].setdefault("context_assertions", []).append(assertion)
+        else:
+            about_report.append(assertion)
+    return HadithChainsRead(
+        hadith_id=report.id,
+        public_id=uid,
+        chains=chains,
+        report_context_assertions=about_report,
+        declared_sources=extract_cited_sources(report.isnad_raw, report.matn_raw, source_book_id),
+        is_derivative_compendium=is_derivative_compendium_book(source_book_id),
     )
-    all_node_ids = [node.id for chain in chains for node in chain.nodes]
-    person_resolutions = _person_resolution_map(db, all_node_ids)
-
-    chain_items = []
-    for chain in chains:
-        nodes = []
-        for node in sorted(chain.nodes, key=lambda item: item.position):
-            candidates = [
-                {
-                    "rank": candidate.rank,
-                    "score": candidate.score,
-                    "match_type": candidate.match_type,
-                    "evidence_summary": candidate.evidence_summary,
-                    "narrator": _narrator_summary(candidate.narrator),
-                }
-                for candidate in sorted(node.candidates, key=lambda item: item.rank)[:5]
-                if candidate.narrator is not None
-            ]
-            nodes.append(
-                {
-                    "id": node.id,
-                    "position": node.position,
-                    "raw_token": node.raw_token,
-                    "token_normalised": node.token_normalised,
-                    "transmission_phrase": node.transmission_phrase,
-                    "node_type": node.node_type,
-                    "relation_kind": node.relation_kind,
-                    "narrator": _narrator_summary(node.narrator),
-                    "confidence": node.confidence,
-                    "resolution_method": node.resolution_method,
-                    "resolution_reason": node.resolution_reason,
-                    "review_status": node.review_status,
-                    "candidates": candidates,
-                    "person_resolution": person_resolutions.get(node.id),
-                }
-            )
-        chain_items.append(
-            {
-                "id": chain.id,
-                "chain_number": chain.chain_number,
-                "raw_isnad": chain.raw_isnad,
-                "parser_version": chain.parser_version,
-                "node_count": chain.node_count,
-                "flags": chain.flags,
-                "review_status": chain.review_status,
-                "nodes": nodes,
-            }
-        )
-    return HadithChainsRead(hadith_id=hadith.id, public_id=hadith.public_id, chains=chain_items)
 
 
 @router.get("/narrators", response_model=NarratorDirectoryPage)
@@ -2278,52 +3413,10 @@ def list_narrators(
     )
 
 
-@router.get("/narrators/{narrator_id}", response_model=NarratorDetailRead)
-def get_narrator(narrator_id: int, db: Session = Depends(get_db)) -> NarratorDetailRead:
-    narrator = db.get(Narrator, narrator_id)
-    if narrator is None:
-        raise HTTPException(status_code=404, detail="Narrator not found")
-
-    aliases = (
-        db.query(NarratorAlias)
-        .filter(NarratorAlias.narrator_id == narrator.id)
-        .order_by(NarratorAlias.alias_type, NarratorAlias.alias_raw)
-        .all()
-    )
-    entries = (
-        db.query(RijalEntry)
-        .options(selectinload(RijalEntry.book))
-        .filter(RijalEntry.narrator_id == narrator.id)
-        .join(Book, Book.id == RijalEntry.book_id)
-        .order_by(Book.title_original, RijalEntry.entry_number)
-        .all()
-    )
-    statements = (
-        db.query(RijalStatement)
-        .filter(RijalStatement.narrator_id == narrator.id)
-        .order_by(RijalStatement.source_name, RijalStatement.id)
-        .limit(100)
-        .all()
-    )
-    occurrences_total = (
-        db.query(func.count(RijalOccurrence.id))
-        .filter(RijalOccurrence.narrator_id == narrator.id)
-        .scalar()
-        or 0
-    )
-    occurrences = (
-        db.query(RijalOccurrence)
-        .filter(RijalOccurrence.narrator_id == narrator.id)
-        .order_by(RijalOccurrence.direction, RijalOccurrence.related_name_raw)
-        .limit(40)
-        .all()
-    )
-    appearance_counts = _narrator_appearance_counts(db, narrator.id)
-    appearances_total, appearances = _narrator_hadith_appearances(db, narrator.id, limit=15)
-
-    return NarratorDetailRead(
-        **_narrator_summary(narrator).model_dump(),
-        aliases=[
+def _profile_aliases(db: Session, profile: _Profile) -> list[dict]:
+    """The recorded names of a Mu'jam narrator, or the forms a person's own name can take."""
+    if profile.narrator is not None:
+        return [
             {
                 "id": alias.id,
                 "alias_raw": alias.alias_raw,
@@ -2331,8 +3424,93 @@ def get_narrator(narrator_id: int, db: Session = Depends(get_db)) -> NarratorDet
                 "source_note": alias.source_note,
                 "confidence": alias.confidence,
             }
-            for alias in aliases
-        ],
+            for alias in db.query(NarratorAlias)
+            .filter(NarratorAlias.narrator_id == profile.narrator.id)
+            .order_by(NarratorAlias.alias_type, NarratorAlias.alias_raw)
+        ]
+    return [
+        {
+            "id": form.id,
+            "alias_raw": form.form_raw,
+            "alias_type": form.derivation,
+            "source_note": (
+                f"Shared by {form.shared_count} people" if form.shared_count > 1 else None
+            ),
+            "confidence": 100 if form.shared_count <= 1 else 50,
+        }
+        for form in db.query(PersonSurfaceForm)
+        .filter(PersonSurfaceForm.person_id == profile.person.id)
+        .order_by(PersonSurfaceForm.shared_count, PersonSurfaceForm.id)
+    ]
+
+
+@router.get("/narrators/{raw_id}", response_model=NarratorDetailRead)
+def get_narrator(raw_id: str, db: Session = Depends(get_db)) -> NarratorDetailRead:
+    """One man's profile, by Mu'jam narrator id (`1234`) or person id (`p-11938`)."""
+    profile = _profile_or_404(db, raw_id)
+    narrator, person = profile.narrator, profile.person
+    about_him = [
+        RijalEntry.id.in_(
+            select(PersonEntryLink.entry_id).where(
+                PersonEntryLink.person_id == person.id,
+                PersonEntryLink.link_type.endswith("_subject"),
+            )
+        ),
+        RijalEntry.id == person.primary_entry_id,
+    ] if person is not None else []
+    if narrator is not None:
+        about_him.append(RijalEntry.narrator_id == narrator.id)
+    entries = (
+        db.query(RijalEntry)
+        .options(selectinload(RijalEntry.book))
+        .filter(or_(*about_him))
+        .join(Book, Book.id == RijalEntry.book_id)
+        .order_by(Book.title_original, RijalEntry.entry_number)
+        .all()
+    )
+    entry_ids = [entry.id for entry in entries]
+
+    def evidence(model):
+        """Notes filed under the narrator, or under an entry about him that names no narrator."""
+        return or_(
+            and_(model.narrator_id.isnot(None), model.narrator_id == (narrator.id if narrator else None)),
+            and_(model.narrator_id.is_(None), model.entry_id.in_(entry_ids)),
+        )
+
+    statements = (
+        db.query(RijalStatement)
+        .filter(evidence(RijalStatement))
+        .order_by(RijalStatement.source_name, RijalStatement.id)
+        .limit(100)
+        .all()
+    )
+    occurrences_total = (
+        db.query(func.count(RijalOccurrence.id)).filter(evidence(RijalOccurrence)).scalar() or 0
+    )
+    occurrences = (
+        db.query(RijalOccurrence)
+        .filter(evidence(RijalOccurrence))
+        .order_by(RijalOccurrence.direction, RijalOccurrence.related_name_raw)
+        .limit(40)
+        .all()
+    )
+    books = _appearance_books(db, profile)
+    appearances_total = sum(entry.total for entry in books)
+    primary_total = sum(entry.primary_total for entry in books)
+    summary = _profile_summary(profile)
+    if narrator is None and summary.generation_layer is None:
+        generation = db.query(PersonGeneration).filter_by(person_id=person.id).one_or_none()
+        if generation is not None and generation.method in _ANCHORED_GEN_METHODS:
+            summary.generation_layer = generation.gen_point
+
+    return NarratorDetailRead(
+        **summary.model_dump(),
+        person_id=person.id if person is not None else None,
+        person_kind=person.kind if person is not None else None,
+        person_origin=person.origin if person is not None else None,
+        primary_appearances_total=primary_total,
+        secondary_appearances_total=appearances_total - primary_total,
+        aliases=_profile_aliases(db, profile),
         rijal_entries=[
             {
                 "id": entry.id,
@@ -2383,74 +3561,57 @@ def get_narrator(narrator_id: int, db: Session = Depends(get_db)) -> NarratorDet
             for occurrence in occurrences
         ],
         occurrences_total=occurrences_total,
-        appearance_counts=appearance_counts,
-        appearances=appearances,
+        appearance_counts=[_book_count(entry.book, entry.total) for entry in books],
+        appearances=_narrator_hadith_appearances(db, profile, books, limit=15),
         appearances_total=appearances_total,
     )
 
 
-@router.get("/narrators/{narrator_id}/transmission-edges", response_model=NarratorTransmissionEdgesRead)
+@router.get("/narrators/{raw_id}/transmission-edges", response_model=NarratorTransmissionEdgesRead)
 def list_narrator_transmission_edges(
-    narrator_id: int,
+    raw_id: str,
     source_book_id: str | None = None,
     limit: int = 50,
     sample_limit: int = 5,
     db: Session = Depends(get_db),
 ) -> NarratorTransmissionEdgesRead:
-    narrator = db.get(Narrator, narrator_id)
-    if narrator is None:
-        raise HTTPException(status_code=404, detail="Narrator not found")
-    limit = max(1, min(limit, 100))
-    sample_limit = max(1, min(sample_limit, 10))
+    profile = _profile_or_404(db, raw_id)
     return NarratorTransmissionEdgesRead(
-        narrator_id=narrator.id,
+        narrator_id=profile.id,
         source_book_id=source_book_id,
-        teachers=_narrator_transmission_edges(
+        **_narrator_transmission_edges(
             db,
-            narrator.id,
-            direction="teachers",
+            profile,
             source_book_id=source_book_id,
-            limit=limit,
-            sample_limit=sample_limit,
-        ),
-        students=_narrator_transmission_edges(
-            db,
-            narrator.id,
-            direction="students",
-            source_book_id=source_book_id,
-            limit=limit,
-            sample_limit=sample_limit,
+            limit=max(1, min(limit, 100)),
+            sample_limit=max(1, min(sample_limit, 10)),
         ),
     )
 
 
-@router.get("/narrators/{narrator_id}/hadith-appearances", response_model=NarratorHadithAppearancePage)
+@router.get("/narrators/{raw_id}/hadith-appearances", response_model=NarratorHadithAppearancePage)
 def list_narrator_hadith_appearances(
-    narrator_id: int,
+    raw_id: str,
     source_book_id: str | None = None,
     skip: int = 0,
     limit: int = 120,
     db: Session = Depends(get_db),
 ) -> NarratorHadithAppearancePage:
-    narrator = db.get(Narrator, narrator_id)
-    if narrator is None:
-        raise HTTPException(status_code=404, detail="Narrator not found")
+    profile = _profile_or_404(db, raw_id)
     skip = max(skip, 0)
     limit = max(1, min(limit, 500))
-    total, appearances = _narrator_hadith_appearances(
-        db,
-        narrator.id,
-        source_book_id=source_book_id,
-        skip=skip,
-        limit=limit,
-    )
+    books = [
+        entry
+        for entry in _appearance_books(db, profile)
+        if source_book_id is None or entry.book.source_book_id == source_book_id
+    ]
     return NarratorHadithAppearancePage(
-        narrator_id=narrator.id,
-        total=total,
+        narrator_id=profile.id,
+        total=sum(entry.total for entry in books),
         skip=skip,
         limit=limit,
         source_book_id=source_book_id,
-        appearances=appearances,
+        appearances=_narrator_hadith_appearances(db, profile, books, skip=skip, limit=limit),
     )
 
 

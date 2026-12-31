@@ -1,5 +1,6 @@
 import { ApiError, fetchApi } from "@/lib/api/client";
 import type {
+  BookHadithStatsRead,
   BookRead,
   BookSummary,
   CorpusStatusResponse,
@@ -9,6 +10,7 @@ import type {
   HadithSplitReviewStats,
   HadithChainsRead,
   HadithCommentaryRead,
+  HadithLineageRead,
   HadithRead,
   KitabSummary,
   ThaqalaynChapterSummary,
@@ -45,6 +47,20 @@ export async function getBooks(params: {
 export async function getBook(bookId: number): Promise<BookRead | null> {
   try {
     return await fetchApi<BookRead>(`/books/${bookId}`);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/** Segmented, chained and quotation counts of one collection. Counting every
+ * link of the largest book takes seconds on a cold service, hence the longer wait. */
+export async function getBookHadithStats(bookId: number): Promise<BookHadithStatsRead | null> {
+  try {
+    return await fetchApi<BookHadithStatsRead>(`/books/${bookId}/hadith-stats`, {
+      next: { revalidate: 300 },
+      signal: AbortSignal.timeout(30_000),
+    });
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) return null;
     throw error;
@@ -177,6 +193,17 @@ export async function getHadithChains(publicId: string): Promise<HadithChainsRea
   }
 }
 
+export async function getHadithLineage(publicId: string): Promise<HadithLineageRead | null> {
+  try {
+    return await fetchApi<HadithLineageRead>(`/hadiths/${encodeURIComponent(publicId)}/lineage`, {
+      next: { revalidate: 60 },
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function getHadithCommentaries(
   publicId: string
 ): Promise<HadithCommentaryRead[] | null> {
@@ -191,9 +218,10 @@ export async function getHadithCommentaries(
   }
 }
 
-export async function getNarrator(narratorId: number): Promise<NarratorDetailRead | null> {
+/** `profileId` is a Mu'jam narrator id ("1234") or a person id ("p-11938"). */
+export async function getNarrator(profileId: string): Promise<NarratorDetailRead | null> {
   try {
-    return await fetchApi<NarratorDetailRead>(`/narrators/${narratorId}`, {
+    return await fetchApi<NarratorDetailRead>(`/narrators/${encodeURIComponent(profileId)}`, {
       cache: "no-store",
     });
   } catch (error) {
@@ -203,7 +231,7 @@ export async function getNarrator(narratorId: number): Promise<NarratorDetailRea
 }
 
 export async function getNarratorHadithAppearances(
-  narratorId: number,
+  profileId: string,
   params: { sourceBookId?: string; skip?: number; limit?: number } = {}
 ): Promise<NarratorHadithAppearancePage | null> {
   const query = new URLSearchParams();
@@ -212,7 +240,7 @@ export async function getNarratorHadithAppearances(
   query.set("limit", String(params.limit ?? 120));
   try {
     return await fetchApi<NarratorHadithAppearancePage>(
-      `/narrators/${narratorId}/hadith-appearances?${query.toString()}`,
+      `/narrators/${encodeURIComponent(profileId)}/hadith-appearances?${query.toString()}`,
       { next: { revalidate: 60 } }
     );
   } catch (error) {
@@ -222,7 +250,7 @@ export async function getNarratorHadithAppearances(
 }
 
 export async function getNarratorTransmissionEdges(
-  narratorId: number,
+  profileId: string,
   params: { sourceBookId?: string; limit?: number; sampleLimit?: number } = {}
 ): Promise<NarratorTransmissionEdgesRead | null> {
   const query = new URLSearchParams();
@@ -231,7 +259,7 @@ export async function getNarratorTransmissionEdges(
   query.set("sample_limit", String(params.sampleLimit ?? 5));
   try {
     return await fetchApi<NarratorTransmissionEdgesRead>(
-      `/narrators/${narratorId}/transmission-edges?${query.toString()}`,
+      `/narrators/${encodeURIComponent(profileId)}/transmission-edges?${query.toString()}`,
       { cache: "no-store" }
     );
   } catch (error) {

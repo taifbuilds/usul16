@@ -27,9 +27,17 @@ export interface BookSummary {
   source_url: string;
   volume_count: number | null;
   has_content: boolean;
+  segmented_hadith_count: number;
+  chained_hadith_count: number;
+  incoming_quote_count: number;
+  outgoing_quote_count: number;
+  /** four_books | 1B | 1C | collection; null where hadiths are not segmented. */
+  corpus_tier: string | null;
 }
 
 export interface BookRead extends BookSummary {
+  resolved_node_count: number;
+  total_human_node_count: number;
   category: CategoryRead | null;
   language: string | null;
   created_at: string;
@@ -195,6 +203,80 @@ export interface TranslationPublicationEvidence {
   provenance_json: Record<string, unknown> | null;
 }
 
+export interface LineagePeer {
+  public_id: string;
+  book_id: number;
+  source_book_id: string;
+  book_title_ar: string;
+  volume_start: number | null;
+  page_start: number;
+  page_end: number;
+  printed_number: string | null;
+  kind: "quotes_source" | "quoted_by" | "parallel_primary" | "internal_repeat";
+  /** 0 to 1000. */
+  score: number;
+  containment: number;
+  match_method: string;
+  cited_siglum: string | null;
+  matn_excerpt_ar: string | null;
+}
+
+export interface HadithLineageSummary {
+  quoted_from_count: number;
+  quoted_in_count: number;
+  parallel_primary_count: number;
+  internal_repeat_count: number;
+  quoted_from_top: LineagePeer[];
+  quoted_in_top: LineagePeer[];
+  parallels_top: LineagePeer[];
+  unresolved_cited_sources: string[];
+}
+
+export interface HadithLineageRead {
+  public_id: string;
+  is_derivative_compendium: boolean;
+  declared_sources: string[];
+  quoted_from: LineagePeer[];
+  quoted_in: LineagePeer[];
+  parallel_primary: LineagePeer[];
+  internal_repeats: LineagePeer[];
+  quoted_from_total: number;
+  quoted_in_total: number;
+  parallel_primary_total: number;
+  internal_repeats_total: number;
+}
+
+export interface BookLineagePeerBookCount {
+  book_id: number;
+  source_book_id: string;
+  title_original: string;
+  link_count: number;
+}
+
+export interface BookHadithStatsRead {
+  book_id: number;
+  source_book_id: string;
+  title_original: string;
+  corpus_tier: string;
+  is_derivative_compendium: boolean;
+  segmented_hadith_count: number;
+  chained_hadith_count: number;
+  context_attributed_count: number;
+  no_printed_chain_count: number;
+  total_chains_count: number;
+  total_human_nodes: number;
+  resolved_human_nodes: number;
+  ambiguous_human_nodes: number;
+  unresolved_human_nodes: number;
+  quoted_from_total: number;
+  quoted_in_total: number;
+  parallel_primary_total: number;
+  internal_repeat_total: number;
+  top_quoted_sources: BookLineagePeerBookCount[];
+  top_quoting_collections: BookLineagePeerBookCount[];
+  top_parallel_collections: BookLineagePeerBookCount[];
+}
+
 export interface HadithRead {
   id: number;
   public_id: string;
@@ -212,6 +294,8 @@ export interface HadithRead {
   full_text_raw: string;
   isnad_raw: string | null;
   matn_raw: string;
+  /** `matn_raw` without the edition's numbered footnote marks. */
+  matn_clean: string | null;
   footnotes: HadithFootnote[] | null;
   source_url: string;
   extraction_method: string;
@@ -222,10 +306,15 @@ export interface HadithRead {
   gradings: HadithGrading[] | null;
   topics: HadithTopic[];
   commentaries: HadithCommentarySummaryRead[];
+  /** The books the entry names as its source: a source_book_id where we hold it, else the printed name. */
+  declared_sources: string[];
+  is_derivative_compendium: boolean;
+  lineage_summary: HadithLineageSummary | null;
 }
 
 export interface NarratorSummaryRead {
   id: number;
+  profile_id: string | null;
   canonical_name_ar: string;
   canonical_name_en: string | null;
   kunya: string | null;
@@ -248,6 +337,7 @@ export interface ChainNodeCandidateRead {
 
 export interface PersonRef {
   id: number;
+  profile_id: string | null;
   canonical_name_ar: string;
   kind: string;
   narrator_id: number | null;
@@ -401,6 +491,23 @@ export interface ChainNodeRead {
   person_resolution: NodePersonResolution | null;
 }
 
+/** Something the surrounding text establishes about a chain; never a printed link. */
+export interface ContextAssertionRead {
+  assertion_kind: string;
+  evidence_field: string;
+  evidence_raw: string | null;
+  node_position: number | null;
+  antecedent_uid: string | null;
+  antecedent_chain_number: number | null;
+  person: PersonRef | null;
+  candidates: PersonRef[];
+  inherited_persons: PersonRef[];
+  resolved_source_book_ids: string[];
+  rule_id: string;
+  confidence: number;
+  status: string;
+}
+
 export interface ChainRead {
   id: number;
   chain_number: number;
@@ -410,12 +517,16 @@ export interface ChainRead {
   flags: string | null;
   review_status: string;
   nodes: ChainNodeRead[];
+  context_assertions: ContextAssertionRead[];
 }
 
 export interface HadithChainsRead {
   hadith_id: number;
   public_id: string;
   chains: ChainRead[];
+  report_context_assertions: ContextAssertionRead[];
+  declared_sources: string[];
+  is_derivative_compendium: boolean;
 }
 
 export interface NarratorAliasRead {
@@ -545,6 +656,11 @@ export interface NarratorTransmissionEdgesRead {
 }
 
 export interface NarratorDetailRead extends NarratorSummaryRead {
+  person_id: number | null;
+  person_kind: string | null;
+  person_origin: string | null;
+  primary_appearances_total: number;
+  secondary_appearances_total: number;
   aliases: NarratorAliasRead[];
   rijal_entries: RijalEntryRead[];
   statements: RijalStatementRead[];
