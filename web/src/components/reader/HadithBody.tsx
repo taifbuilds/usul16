@@ -403,6 +403,14 @@ function formatPronounReferentGloss(canonicalNameAr: string): string {
   return clean;
 }
 
+const KIN_TOKEN_GLOSS_RE = /^(?:ابيه|ابوه|ابي|والده|والدي|جده|اخيه|اخوه|عمه|خاله|ابنه)(?:\s+(?:رحمه\s+الله|ره|رضي\s+الله\s+عنه(?:ما)?|رض|قدس\s+سره|خ|يب))*$/;
+
+function needsReferentGloss(node: ChainNodeRead): boolean {
+  if (node.node_type === "pronoun_relation") return true;
+  const norm = normaliseForAlignment(node.raw_token).trim();
+  return KIN_TOKEN_GLOSS_RE.test(norm);
+}
+
 function ChainNodeChip({ node }: { node: ChainNodeRead }) {
   const label = formatArabicText(node.raw_token);
   const phrase = node.transmission_phrase ? formatArabicText(node.transmission_phrase) : null;
@@ -412,7 +420,7 @@ function ChainNodeChip({ node }: { node: ChainNodeRead }) {
     // the identified person («أبيه · إبراهيم بن هاشم») so the link back to the text is unmistakable.
     const resolvedPerson = node.person_resolution.resolved_person;
     const displayLabel =
-      node.node_type === "pronoun_relation" && resolvedPerson
+      needsReferentGloss(node) && resolvedPerson
         ? `${label} · ${formatPronounReferentGloss(resolvedPerson.canonical_name_ar)}`
         : label;
     return (
@@ -498,7 +506,7 @@ function InlineIsnadNode({
   if (node.person_resolution) {
     const resolvedPerson = node.person_resolution.resolved_person;
     const resolvedHref = personHref(resolvedPerson);
-    const showReferentGloss = node.node_type === "pronoun_relation" && resolvedPerson !== null;
+    const showReferentGloss = needsReferentGloss(node) && resolvedPerson !== null;
     if (resolvedHref) {
       return (
         <Link
