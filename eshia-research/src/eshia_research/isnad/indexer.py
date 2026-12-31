@@ -336,6 +336,11 @@ def _canon_claim_token(norm: str | None) -> str:
     return base
 
 
+def _exact_occurrence_stem(norm: str | None) -> str:
+    s = re.sub(r"\s+(?:معا|کلاهما)$", "", (norm or "").strip())
+    return _CLAIM_HONORIFIC_TAIL_RE.sub("", s).strip()
+
+
 _ANCHOR_NODE_TYPES = (NAMED, PRONOUN, COLLECTIVE)
 
 
@@ -1379,16 +1384,25 @@ def rebuild_chain_index_preserving_resolutions(
                     or any(ch.raw_isnad != eff_map.get(hid) for ch in legacy)):
                 continue
             old_lists = [sorted(ch.nodes, key=lambda n: n.position) for ch in legacy]
-            if not all(
-                ("co_narrator_expanded" in parsed.flags or "convergence_expanded" in parsed.flags)
-                and len(nds) == len(parsed.tokens) and all(
-                    re.sub(r"\s+(?:معا|کلاهما)$", "", nd.token_normalised) == t.norm
-                    and (nd.node_type == t.node_type or (
-                        t.node_type == UNKNOWN and t.norm == normalise_arabic_persian("غيره")
-                    ))
+            if not (
+                any(
+                    nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN)
+                    for nds, (_, parsed) in zip(old_lists, targets)
                     for nd, t in zip(nds, parsed.tokens)
                 )
-                for nds, (_, parsed) in zip(old_lists, targets)
+                and all(
+                    ("co_narrator_expanded" in parsed.flags or "convergence_expanded" in parsed.flags)
+                    and len(nds) == len(parsed.tokens)
+                    and all(
+                        _exact_occurrence_stem(nd.token_normalised) == _exact_occurrence_stem(t.norm)
+                        and (
+                            nd.node_type == t.node_type
+                            or (nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN, IMAM))
+                        )
+                        for nd, t in zip(nds, parsed.tokens)
+                    )
+                    for nds, (_, parsed) in zip(old_lists, targets)
+                )
             ):
                 continue
             for num, nds in enumerate(old_lists, 1):

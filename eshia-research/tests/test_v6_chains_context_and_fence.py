@@ -723,6 +723,57 @@ def test_al_sindi_nisba_and_rajul_salih_imam_title_are_not_falsely_disconnected(
     assert assess_chain_topology(yuqalu_chains).is_formally_connected is True
 
 
+def test_cartesian_unknown_reclassification_preserves_co_imam_reviews_alkafi_2728(db):
+    from eshia_research.models import PersonResolutionExternalReview
+
+    b = _book(db, "11005")
+    raw = "عَلِيُّ بْنُ مُحَمَّدٍ عَنْ صَالِحِ بْنِ أَبِي حَمَّادٍ عَنِ ابْنِ أَبِي عُمَيْرٍ وَ ابْنِ فَضَّالٍ عَنْ رِجَالٍ شَتَّى عَنْ أَبِي جَعْفَرٍ وَ أَبِي عَبْدِ اللَّهِ ع"
+    h = _report(db, b, 2728, raw, "متن")
+    p_salih = _person(db, "صالح بن أبي حماد")
+    p_umayr = _person(db, "محمد بن أبي عمير")
+    p_sadiq = _person(db, "جعفر بن محمد الصادق عليه السلام", kind="masum")
+
+    legacy_chains = [
+        [("علي بن محمد", NAMED), ("صالح بن أبي حماد", NAMED), ("ابن أبي عمير", NAMED), ("رجال شتى", NAMED), ("أبي جعفر", NAMED)],
+        [("علي بن محمد", NAMED), ("صالح بن أبي حماد", NAMED), ("ابن أبي عمير", NAMED), ("رجال شتى", NAMED), ("أبي عبد الله ع", "imam")],
+        [("علي بن محمد", NAMED), ("صالح بن أبي حماد", NAMED), ("ابن فضال", NAMED), ("رجال شتى", NAMED), ("أبي جعفر", NAMED)],
+        [("علي بن محمد", NAMED), ("صالح بن أبي حماد", NAMED), ("ابن فضال", NAMED), ("رجال شتى", NAMED), ("أبي عبد الله ع", "imam")],
+    ]
+    for cnum, specs in enumerate(legacy_chains, start=1):
+        ch = Chain(hadith_id=h.id, chain_number=cnum, raw_isnad=raw, parser_version="isnad_v1", node_count=5, flags="co_narrator_expanded,expanded")
+        db.add(ch)
+        db.flush()
+        nodes = []
+        for pos, (tok, ntype) in enumerate(specs):
+            cn = ChainNode(chain_id=ch.id, position=pos, raw_token=tok, token_normalised=norm(tok), node_type=ntype)
+            db.add(cn)
+            nodes.append(cn)
+        db.flush()
+        db.add(PersonResolutionDecision(chain_node_id=nodes[1].id, reviewer="codex-machine-v1", decision_type="approve_current", selected_person_id=p_salih, confidence_tier="high", decision_summary="ok", resolver_version=PERSON_RESOLVER_VERSION))
+        if cnum in (1, 2):
+            d2 = PersonResolutionDecision(chain_node_id=nodes[2].id, reviewer="codex-admin-external-v1", decision_type="approve_external_override", selected_person_id=p_umayr, confidence_tier="high", decision_summary="ok", resolver_version=PERSON_RESOLVER_VERSION)
+            db.add(d2)
+            db.flush()
+            db.add(PersonResolutionExternalReview(chain_node_id=nodes[2].id, decision_id=d2.id, source_label="ext", case_id=f"c{cnum}:pos2", verdict="override", matched_person_id=p_umayr, raw_case_text="t"))
+        d3 = PersonResolutionDecision(chain_node_id=nodes[3].id, reviewer="codex-admin-external-v1", decision_type="keep_ambiguous", selected_person_id=None, confidence_tier="low", decision_summary="anon", resolver_version=PERSON_RESOLVER_VERSION)
+        db.add(d3)
+        db.flush()
+        db.add(PersonResolutionExternalReview(chain_node_id=nodes[3].id, decision_id=d3.id, source_label="ext", case_id=f"c{cnum}:pos3", verdict="ambiguous", matched_person_id=None, raw_case_text="t"))
+        if cnum in (1, 3):
+            d4 = PersonResolutionDecision(chain_node_id=nodes[4].id, reviewer="codex-admin-external-v1", decision_type="keep_ambiguous", selected_person_id=None, confidence_tier="low", decision_summary="baqir", resolver_version=PERSON_RESOLVER_VERSION)
+            db.add(d4)
+            db.flush()
+            db.add(PersonResolutionExternalReview(chain_node_id=nodes[4].id, decision_id=d4.id, source_label="ext", case_id=f"c{cnum}:pos4", verdict="ambiguous", matched_person_id=None, raw_case_text="t"))
+        else:
+            db.add(PersonResolutionDecision(chain_node_id=nodes[4].id, reviewer="codex-machine-v1", decision_type="approve_current", selected_person_id=p_sadiq, confidence_tier="high", decision_summary="ok", resolver_version=PERSON_RESOLVER_VERSION))
+    db.flush()
+
+    st = rebuild_chain_index_preserving_resolutions(db, hadith_ids=[h.id], only_changed=True, commit=False)
+    assert st.dropped_surviving_token_decisions == 0
+    assert st.retired_obsolete_token_decisions == 5
+
+
+
 
 
 
