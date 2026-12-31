@@ -391,7 +391,15 @@ class _Resolver:
         roots = {min(self.clusters.get(pid, {pid})) for pid, _, _ in ranked}
         return roots.pop() if len(roots) == 1 else None
 
-    def chains(self, clean_isnad: str, raw_isnad: str, opening_kind: str, source_book_id: str, inherited: bool):
+    def chains(
+        self,
+        clean_isnad: str,
+        raw_isnad: str,
+        opening_kind: str,
+        source_book_id: str,
+        inherited: bool,
+        cited_sources: Sequence[str] | None = None,
+    ):
         """Tokenized and resolved chains: `(route_group, chain dict, [node dicts])`."""
         for route_group, parsed in tokenizer.tokenize_isnad_with_route_groups(clean_isnad):
             if not parsed.tokens:
@@ -420,6 +428,7 @@ class _Resolver:
                         self.lookup,
                         self.clusters,
                         self.pillars,
+                        cited_sources=cited_sources,
                     )
                     if status == "unresolved" and (found := self._by_bare_nasab(norm)) is not None:
                         person, status, candidates, rule = found, "resolved", [found], "trailing_nisba_nasab"
@@ -543,6 +552,7 @@ def rechain_bihar_in_place(db: Session, *, batch_size: int = 2000, commit: bool 
     reports = db.execute(_hadith_query([book_id])).all()
     _require_no_human_claims(db, select(Hadith.id).where(Hadith.book_id == book_id))
     resolver = _Resolver.load(db)
+    tracker = SourceTracker()
 
     for batch in _chunks(reports, batch_size):
         ids = [row.id for row in batch]
@@ -559,14 +569,19 @@ def rechain_bihar_in_place(db: Session, *, batch_size: int = 2000, commit: bool 
         chains, nodes, mentions, candidates = [], [], [], []
         for row in batch:
             isnad, matn, retired = _effective(row)
+            cited, _ = tracker.sources_for(
+                BIHAR_DAR_IHYA_SOURCE_BOOK_ID, (row.volume_start, row.section_title), isnad, matn
+            )
             if retired:
                 continue
             stats["reports"] += 1
-            clean, _, kind = preprocess_book_isnad_for_chaining(isnad, matn, BIHAR_DAR_IHYA_SOURCE_BOOK_ID)
+            clean, direct_cited, kind = preprocess_book_isnad_for_chaining(isnad, matn, BIHAR_DAR_IHYA_SOURCE_BOOK_ID)
             if not clean:
                 continue
             raw = isnad or clean
-            resolved = resolver.chains(clean, raw, kind, BIHAR_DAR_IHYA_SOURCE_BOOK_ID, False)
+            resolved = resolver.chains(
+                clean, raw, kind, BIHAR_DAR_IHYA_SOURCE_BOOK_ID, False, cited_sources=cited or direct_cited
+            )
             for number, (_, chain, chain_nodes) in enumerate(resolved, start=1):
                 chains.append(
                     {
@@ -662,7 +677,12 @@ def rechain_staged_books_in_place(
                 continue
             raw = row.isnad_raw or clean
             resolved = resolver.chains(
-                clean, raw, kind, row.source_book_id, bool(metadata.get("inherited_block_header"))
+                clean,
+                raw,
+                kind,
+                row.source_book_id,
+                bool(metadata.get("inherited_block_header")),
+                cited_sources=cited,
             )
             for index, (route_group, chain, chain_nodes) in enumerate(resolved):
                 chains.append(

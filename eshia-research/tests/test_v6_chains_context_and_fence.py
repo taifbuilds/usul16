@@ -799,6 +799,90 @@ def test_cartesian_unknown_reclassification_preserves_co_imam_reviews_alkafi_272
     assert st2.dropped_surviving_token_decisions == 0
 
 
+def test_father_resolution_covers_masum_pillars_eulogies_and_cited_compilers(db):
+    from eshia_research.rijal.identity_links import same_person_clusters
+    from eshia_research.rijal.person_resolver import build_person_lookup
+    from eshia_research.stage2_extract import (
+        _build_stage2_pillar_context,
+        _resolve_node_against_persons,
+        clean_kin_pronoun_token,
+    )
+
+    p_ali_imam = _person(db, "علي بن أبي طالب أمير المؤمنين عليه السلام", kind="masum")
+    p_husayn = _person(db, "الحسين بن علي سيد الشهداء عليه السلام", kind="masum")
+    p_sajjad = _person(db, "علي بن الحسين زين العابدين عليه السلام", kind="masum")
+    p_baqir = _person(db, "محمد بن علي الباقر عليه السلام", kind="masum")
+    p_sadiq = _person(db, "جعفر بن محمد الصادق عليه السلام", kind="masum")
+    p_kazim = _person(db, "موسى بن جعفر الكاظم عليه السلام", kind="masum")
+    p_ismail = _person(db, "إسماعيل بن موسى بن جعفر")
+    p_musa_ism = _person(db, "موسى بن إسماعيل بن موسى بن جعفر")
+    p_ibrahim = _person(db, "إبراهيم بن هاشم أبو إسحاق القمي")
+    p_ali_ibrahim = _person(db, "علي بن إبراهيم بن هاشم")
+    p_ali_bab = _person(db, "علي بن الحسين بن موسى بن بابويه")
+    p_barqi_sr = _person(db, "محمد بن خالد البرقي")
+    p_barqi_jr = _person(db, "البرقي")
+    db.flush()
+
+    clusters = same_person_clusters(db)
+    lookup = build_person_lookup(db)
+    pctx = _build_stage2_pillar_context(db, clusters, strict=False, lookup=lookup)
+
+    # 1. Eulogy & variant cleaning on father tokens
+    assert clean_kin_pronoun_token(norm("أبيه (رحمه الله)")) == "father"
+    assert clean_kin_pronoun_token(norm("أبيه - خ")) == "father"
+    assert clean_kin_pronoun_token(norm("أبي رضي الله عنه")) == "speaker_father"
+
+    # 2. Ali b. Ibrahim -> abihi (with manuscript variant tag) = Ibrahim b. Hashim
+    pid1, st1, _, rule1, gap1, _ = _resolve_node_against_persons(
+        norm("أبيه خ"), "pronoun_relation", "father", p_ali_ibrahim, 1, "10565", lookup, clusters, pctx
+    )
+    assert st1 == "resolved" and pid1 == p_ibrahim and not gap1
+
+    # 3. Al-Barqi -> abihi = Muhammad b. Khalid al-Barqi
+    pid2, st2, _, _, gap2, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", p_barqi_jr, 1, "10083", lookup, clusters, pctx
+    )
+    assert st2 == "resolved" and pid2 == p_barqi_sr and not gap2
+
+    # 4. Bihar pos-0 `أبي` and `أبيه` citing al-Saduq (`10107` 'Ilal) = 'Ali b. al-Husayn b. Babawayh
+    for pos0_tok in ("أبي", "أبيه"):
+        pid3, st3, _, rule3, gap3, _ = _resolve_node_against_persons(
+            norm(pos0_tok), "pronoun_relation", "father", None, 0, "71860", lookup, clusters, pctx, cited_sources=["10107"]
+        )
+        assert st3 == "resolved" and pid3 == p_ali_bab and rule3 == "cited_compiler_father_scope" and not gap3
+
+    # 5. Ja'fariyyat Alid chain: Musa b. Isma'il -> abihi (Isma'il) -> abihi (al-Kazim) -> jaddihi Ja'far b. Muhammad (al-Sadiq) -> abihi (al-Baqir)
+    f_ism, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", p_musa_ism, 1, "71525", lookup, clusters, pctx
+    )
+    assert f_ism == p_ismail
+    f_kaz, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", f_ism, 2, "71525", lookup, clusters, pctx
+    )
+    assert f_kaz == p_kazim
+    f_sad, _, _, r_app, _, _ = _resolve_node_against_persons(
+        norm("جده جعفر بن محمد"), "named_narrator", None, f_kaz, 3, "71525", lookup, clusters, pctx
+    )
+    assert f_sad == p_sadiq and r_app == "kin_apposition"
+    f_baq, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", f_sad, 4, "71525", lookup, clusters, pctx
+    )
+    assert f_baq == p_baqir
+    f_saj, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("جده علي بن الحسين"), "named_narrator", None, f_baq, 5, "71525", lookup, clusters, pctx
+    )
+    assert f_saj == p_sajjad
+    f_hus, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", f_saj, 6, "71525", lookup, clusters, pctx
+    )
+    assert f_hus == p_husayn
+    f_ali, _, _, _, _, _ = _resolve_node_against_persons(
+        norm("أبيه"), "pronoun_relation", "father", f_hus, 7, "71525", lookup, clusters, pctx
+    )
+    assert f_ali == p_ali_imam
+
+
+
 
 
 

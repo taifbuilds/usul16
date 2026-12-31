@@ -124,6 +124,8 @@ COMPILER_DEATH_AH: dict[str, int] = {
 _AMALI_BOOK_IDS = frozenset({"15033", "15035", "27725"})
 _SADUQ_BOOK_IDS = frozenset(
     {
+        "11021",
+        "10050",
         "27045",
         "15046",
         "14032",
@@ -811,17 +813,74 @@ def _build_stage2_pillar_context(
     if muh_khalid_barqi is not None:
         ctx.compiler_fathers["15101"] = muh_khalid_barqi
 
-    ibrahim_hashim = _find_person_root("إبراهيم بن هاشم أبو إسحاق")
+    ibrahim_hashim = _find_person_root("إبراهيم بن هاشم أبو إسحاق") or _find_person_root("إبراهيم بن هاشم أبو إسحاق القمي")
     if ibrahim_hashim is not None:
         ctx.compiler_fathers["12015"] = ibrahim_hashim
 
-    ali_ibrahim = _find_person_root("علي بن إبراهيم بن هاشم")
-    if ali_ibrahim is not None and ibrahim_hashim is not None:
-        ctx.narrator_fathers[ali_ibrahim] = ibrahim_hashim
+    def _register_father(son_pid: int | None, father_pid: int | None) -> None:
+        if son_pid is None or father_pid is None:
+            return
+        f_root = min(clusters.get(father_pid, {father_pid}))
+        for member_pid in clusters.get(son_pid, {son_pid}):
+            ctx.narrator_fathers[int(member_pid)] = int(f_root)
 
-    ahmad_barqi = _find_person_root("أحمد بن محمد بن خالد البرقي")
-    if ahmad_barqi is not None and muh_khalid_barqi is not None:
-        ctx.narrator_fathers[ahmad_barqi] = muh_khalid_barqi
+    # 1. Ma'sum father-son lineage (100% deterministic historical lineage)
+    for child_k, parent_k in (
+        ("hasan", "ali"),
+        ("husayn", "ali"),
+        ("sajjad", "husayn"),
+        ("baqir", "sajjad"),
+        ("sadiq", "baqir"),
+        ("kazim", "sadiq"),
+        ("rida", "kazim"),
+        ("jawad", "rida"),
+        ("hadi", "jawad"),
+        ("askari", "hadi"),
+        ("mahdi", "askari"),
+    ):
+        _register_father(ctx.masum_ids.get(child_k), ctx.masum_ids.get(parent_k))
+    _register_father(_find_person_root("ابو عبد الله جعفر بن محمد"), ctx.masum_ids.get("baqir"))
+    _register_father(_find_person_root("علي بن موسى الرضا"), ctx.masum_ids.get("kazim"))
+
+    # 2. Unanimous classical father-son narrator pairs across all cluster members
+    _register_father(_find_person_root("علي بن إبراهيم بن هاشم"), ibrahim_hashim)
+    for barqi_son in ("أحمد بن محمد بن خالد البرقي", "البرقي", "أحمد بن أبي عبد الله"):
+        _register_father(_find_person_root(barqi_son), muh_khalid_barqi)
+    _register_father(
+        _find_person_root("أحمد بن محمد بن الحسن بن الوليد"),
+        _find_person_root("محمد بن الحسن بن الوليد"),
+    )
+    for attar_son in ("أحمد بن محمد بن يحيى العطار", "أحمد بن محمد بن يحيى العطار القمي"):
+        _register_father(_find_person_root(attar_son), attar_root)
+    for saduq_son in ("محمد بن علي بن بابويه أبو جعفر", "الصدوق"):
+        _register_father(_find_person_root(saduq_son), ali_babawayh)
+    _register_father(
+        _find_person_root("جعفر بن محمد بن مسعود"),
+        _find_person_root("محمد بن مسعود العياشي"),
+    )
+    _register_father(
+        _find_person_root("الحسين بن أحمد بن إدريس"),
+        _find_person_root("أحمد بن إدريس"),
+    )
+    _register_father(
+        _find_person_root("جعفر بن محمد بن جعفر بن موسى"),
+        _find_person_root("محمد بن جعفر بن موسى"),
+    )
+    _register_father(
+        _find_person_root("عبيد بن زرارة"),
+        _find_person_root("زرارة بن أعين"),
+    )
+    _register_father(
+        _find_person_root("عمرو بن أبي المقدام"),
+        _find_person_root("ثابت بن هرمز"),
+    )
+    ismail_kazim = _find_person_root("إسماعيل بن موسى بن جعفر")
+    _register_father(ismail_kazim, ctx.masum_ids.get("kazim"))
+    for musa_ismail in (
+        "موسى بن إسماعيل بن موسى بن جعفر",
+        "أبو الحسن موسى بن إسماعيل بن موسى بن جعفر",
+    ):
+        _register_father(_find_person_root(musa_ismail), ismail_kazim)
 
     return ctx
 
@@ -857,6 +916,216 @@ def _resolve_masum_kunya(norm: str, pillar_ctx: Stage2PillarContext) -> tuple[in
     return None, None, False
 
 
+_KIN_TRAIL_NOISE_RE = re.compile(
+    r"(?:\s+|[-()،.[\]]+)+(?:"
+    + _n(
+        r"رحمه\s+الله(?:\s+تعالي)?|ره|رضي\s+الله\s+عنه(?:ما)?|رض|قدس\s+سره|"
+        r"عليه\s+السلام|عليهما\s+السلام|عليهم\s+السلام|ع|خ\s+ل|خ|يب"
+    )
+    + r")(?:\s+|[-()،.[\]]+)*$"
+)
+
+_CITED_TITLE_TO_SOURCE_ID: dict[str, str] = {
+    _n("التفسير"): "12015",
+    _n("تفسير القمي"): "12015",
+    _n("تفسير علي بن ابراهيم"): "12015",
+    _n("المحاسن"): "15101",
+    _n("العلل"): "10107",
+    _n("علل الشرائع"): "10107",
+    _n("الخصال"): "15339",
+    _n("التوحيد"): "15046",
+    _n("العيون"): "14032",
+    _n("عيون اخبار الرضا"): "14032",
+    _n("معاني الاخبار"): "15257",
+    _n("ثواب الاعمال"): "15151",
+    _n("كمال الدين"): "27045",
+    _n("الفقيه"): "11021",
+    _n("امالي الصدوق"): "15033",
+}
+
+
+def clean_kin_pronoun_token(norm: str | None) -> str | None:
+    """Classify pure father/grandfather pronoun tokens even with trailing eulogies or variant tags."""
+    s = (norm or "").strip(" ()[]-،.:؛")
+    for _ in range(3):
+        nxt = _KIN_TRAIL_NOISE_RE.sub("", s).strip(" ()[]-،.:؛")
+        if nxt == s:
+            break
+        s = nxt
+    if s in (_n("ابيه"), _n("ابوه"), _n("والده")):
+        return "father"
+    if s in (_n("ابي"), _n("والدي")):
+        return "speaker_father"
+    if s == _n("جده"):
+        return "grandfather"
+    return None
+
+
+def resolve_cited_compiler_father(
+    cited_sources: Sequence[str] | None,
+    pillar_ctx: Stage2PillarContext,
+) -> int | None:
+    """Return unanimous compiler father if every cited source belongs to the same father-transmitting compiler."""
+    if not cited_sources:
+        return None
+    fathers: set[int] = set()
+    for raw_src in cited_sources:
+        s = str(raw_src or "").strip()
+        if not s:
+            continue
+        mapped = _CITED_TITLE_TO_SOURCE_ID.get(_n(s), s)
+        f_pid = pillar_ctx.compiler_fathers.get(mapped)
+        if f_pid is None:
+            return None
+        fathers.add(int(f_pid))
+    return next(iter(fathers)) if len(fathers) == 1 else None
+
+
+def resolve_kin_from_antecedent(
+    kin_kind: str,
+    prev_resolved_person_id: int | None,
+    lookup: PersonLookup,
+    clusters: dict[int, set[int]],
+    pillar_ctx: Stage2PillarContext,
+) -> tuple[int | None, str, list[int] | None, str]:
+    """Deterministically resolve `'father'` or `'grandfather'` from a resolved antecedent `Person`."""
+    from eshia_research.rijal.name_grammar import parse_name
+
+    if prev_resolved_person_id is None:
+        return None, "gap", None, "pronoun_unresolved"
+
+    def _single_father(son_pid: int) -> tuple[int | None, list[int] | None, str | None]:
+        son_root = min(clusters.get(son_pid, {son_pid}))
+        for cand_son in (son_pid, son_root):
+            if cand_son in pillar_ctx.narrator_fathers:
+                f_root = pillar_ctx.narrator_fathers[cand_son]
+                return f_root, [f_root], "compiler_father_scope"
+        father_pid, father_name_norm = None, None
+        for cand_son in (son_pid, son_root, *sorted(clusters.get(son_pid, ()))):
+            fp, fn = lookup.father_of.get(cand_son, (None, None))
+            if fp is not None:
+                father_pid, father_name_norm = fp, fn
+                break
+            if fn and not father_name_norm:
+                father_name_norm = fn
+        if father_pid is not None:
+            root = min(clusters.get(father_pid, {father_pid}))
+            return root, [root], "father_relation"
+
+        # Derive full nasab father name from the son's canonical name when `father_of` only stored a truncated form
+        canon_norm = lookup.person_name.get(son_pid) or lookup.person_name.get(son_root) or ""
+        parsed_canon = parse_name(canon_norm) if canon_norm else None
+        canon_father = (
+            parsed_canon.father_norm
+            if parsed_canon and not parsed_canon.is_ibn_form and parsed_canon.father_norm
+            else None
+        )
+        candidate_names: list[str] = []
+        for nm in (canon_father, father_name_norm):
+            if nm and nm not in candidate_names:
+                candidate_names.append(nm)
+
+        ambig_fallback: list[int] | None = None
+        for fname in candidate_names:
+            if fname in pillar_ctx.unanimous_pillars:
+                p_root = pillar_ctx.unanimous_pillars[fname]
+                if p_root != son_root:
+                    return p_root, [p_root], "father_nasab"
+            ranked, matched = lookup.candidates_for(fname)
+            if not ranked:
+                continue
+            winner = lookup.decisive(ranked, matched)
+            if winner is not None:
+                w_root = min(clusters.get(winner, {winner}))
+                if w_root != son_root:
+                    return w_root, [w_root], "father_nasab"
+            # Multi-word father nasab where all top-tier matches collapse to a single cluster root
+            all_roots = list(
+                dict.fromkeys(
+                    min(clusters.get(pid, {pid}))
+                    for pid, _d, _s in ranked
+                    if min(clusters.get(pid, {pid})) != son_root
+                )
+            )
+            if " " in fname and len(all_roots) == 1:
+                return all_roots[0], [all_roots[0]], "father_nasab"
+            if 1 < len(all_roots) <= 6 and ambig_fallback is None:
+                ambig_fallback = all_roots
+        return None, ambig_fallback, None
+
+    if kin_kind == "father":
+        f_pid, f_cands, f_rule = _single_father(prev_resolved_person_id)
+        if f_pid is not None and f_rule is not None:
+            return f_pid, "resolved", [f_pid], f_rule
+        if f_cands:
+            return None, "ambiguous", f_cands, "father_nasab_ambiguous"
+        return None, "gap", None, "pronoun_unresolved"
+
+    if kin_kind == "grandfather":
+        f_pid, _, _ = _single_father(prev_resolved_person_id)
+        if f_pid is not None:
+            gp_pid, gp_cands, _ = _single_father(f_pid)
+            if gp_pid is not None:
+                return gp_pid, "resolved", [gp_pid], "father_relation"
+            if gp_cands:
+                return None, "ambiguous", gp_cands, "father_nasab_ambiguous"
+        return None, "gap", None, "pronoun_unresolved"
+
+    return None, "gap", None, "pronoun_unresolved"
+
+
+def _resolve_alid_kin_apposition(
+    norm: str,
+    prev_resolved_person_id: int | None,
+    lookup: PersonLookup,
+    clusters: dict[int, set[int]],
+    pillar_ctx: Stage2PillarContext,
+) -> int | None:
+    """Resolve `جده جعفر بن محمد`, `جده علي بن الحسين`, `أبيه موسى بن جعفر`, `أخيه موسى بن جعفر` in Alid chains."""
+    m = _APPOSITION.match(norm)
+    if not m:
+        return None
+    kin_word, tail_raw = m[1], m[2].strip()
+    tail_clean = _KIN_TRAIL_NOISE_RE.sub("", tail_raw).strip(" ()[]-،.:؛")
+    explicit_m = _explicit_masum_person(tail_clean, lookup)
+    if explicit_m is not None:
+        return min(clusters.get(explicit_m, {explicit_m}))
+    if prev_resolved_person_id is None:
+        return None
+    # Walk up `narrator_fathers` from `prev_resolved_person_id` to verify the antecedent belongs to the Alid Ma'sum tree
+    ancestors: list[int] = []
+    cur = min(clusters.get(prev_resolved_person_id, {prev_resolved_person_id}))
+    seen: set[int] = {cur}
+    for _ in range(10):
+        f = pillar_ctx.narrator_fathers.get(cur)
+        if f is None:
+            fp, _ = lookup.father_of.get(cur, (None, None))
+            f = min(clusters.get(fp, {fp})) if fp is not None else None
+        if f is None or f in seen:
+            break
+        ancestors.append(f)
+        seen.add(f)
+        cur = f
+    if not ancestors:
+        return None
+    sadiq_id = pillar_ctx.masum_ids.get("sadiq")
+    sajjad_id = pillar_ctx.masum_ids.get("sajjad")
+    kazim_id = pillar_ctx.masum_ids.get("kazim")
+    baqir_id = pillar_ctx.masum_ids.get("baqir")
+    husayn_id = pillar_ctx.masum_ids.get("husayn")
+    if tail_clean in (_n("جعفر بن محمد"), _n("ابي عبد الله جعفر بن محمد")) and sadiq_id in ancestors:
+        return sadiq_id
+    if tail_clean in (_n("علي بن الحسين"), _n("علي بن الحسين بن علي")) and sajjad_id in ancestors:
+        return sajjad_id
+    if tail_clean == _n("موسي بن جعفر") and (kazim_id in ancestors or (kin_word == _n("اخيه") and sadiq_id in ancestors)):
+        return kazim_id
+    if tail_clean == _n("محمد بن علي") and baqir_id in ancestors:
+        return baqir_id
+    if tail_clean == _n("الحسين بن علي") and husayn_id in ancestors:
+        return husayn_id
+    return None
+
+
 def _resolve_node_against_persons(
     norm: str,
     node_type: str,
@@ -867,6 +1136,7 @@ def _resolve_node_against_persons(
     lookup: PersonLookup,
     clusters: dict[int, set[int]],
     pillar_ctx: Stage2PillarContext,
+    cited_sources: Sequence[str] | None = None,
 ) -> tuple[int | None, str, list[int] | None, str | None, bool, str | None]:
     """Return `(person_id, status, candidate_ids, rule, is_gap, gap_kind)`.
 
@@ -875,33 +1145,29 @@ def _resolve_node_against_persons(
     pillars are explicitly tagged (`compiler_father_scope` / `compiler_qummi_pillar`)
     so sensitivity modes can toggle them reversibly.
     """
-    # 1. Position-0 speaker father (`حدثنا أبي`) in compiler-owned works (Saduq, Barqi, Qummi)
-    if (
-        position == 0
-        and norm in (_n("ابي"), _n("والدي"))
-        and source_book_id in pillar_ctx.compiler_fathers
-    ):
-        f_root = pillar_ctx.compiler_fathers[source_book_id]
-        return f_root, "resolved", [f_root], "compiler_father_scope", False, None
+    kin_tok = clean_kin_pronoun_token(norm)
+    if relation_kind in ("father", "grandfather") and kin_tok is None:
+        kin_tok = relation_kind
 
-    if node_type == PRONOUN or norm in (_n("ابي"), _n("ابيه"), _n("والده")):
-        if (relation_kind == "father" or norm in (_n("ابيه"), _n("والده"))) and prev_resolved_person_id is not None:
-            # Explicit speaker-scoped father (e.g. Ali b. Ibrahim -> Ibrahim b. Hashim)
-            if prev_resolved_person_id in pillar_ctx.narrator_fathers:
-                f_root = pillar_ctx.narrator_fathers[prev_resolved_person_id]
-                return f_root, "resolved", [f_root], "compiler_father_scope", False, None
-            father_pid, father_name_norm = lookup.father_of.get(
-                prev_resolved_person_id, (None, None)
+    # 1. Position-0 speaker father (`حدثنا أبي` / `عن أبيه` quoting a single father-transmitting compiler)
+    if position == 0 and kin_tok in ("speaker_father", "father"):
+        if kin_tok == "speaker_father" and source_book_id in pillar_ctx.compiler_fathers:
+            f_root = pillar_ctx.compiler_fathers[source_book_id]
+            return f_root, "resolved", [f_root], "compiler_father_scope", False, None
+        cited_father = resolve_cited_compiler_father(cited_sources, pillar_ctx)
+        if cited_father is not None:
+            return cited_father, "resolved", [cited_father], "cited_compiler_father_scope", False, None
+
+    if node_type == PRONOUN or kin_tok is not None:
+        eff_kin = "father" if kin_tok == "speaker_father" else kin_tok
+        if eff_kin in ("father", "grandfather") and prev_resolved_person_id is not None:
+            k_pid, k_status, k_cands, k_rule = resolve_kin_from_antecedent(
+                eff_kin, prev_resolved_person_id, lookup, clusters, pillar_ctx
             )
-            if father_pid is not None:
-                root = min(clusters.get(father_pid, {father_pid}))
-                return root, "resolved", [root], "father_relation", False, None
-            if father_name_norm:
-                ranked, matched = lookup.candidates_for(father_name_norm)
-                winner = lookup.decisive(ranked, matched)
-                if winner is not None:
-                    root = min(clusters.get(winner, {winner}))
-                    return root, "resolved", [root], "father_nasab", False, None
+            if k_status == "resolved" and k_pid is not None:
+                return k_pid, "resolved", k_cands, k_rule, False, None
+            if k_status == "ambiguous" and k_cands:
+                return None, "ambiguous", k_cands, k_rule, False, None
         return None, "gap", None, "pronoun_unresolved", True, "pronoun_unresolved"
 
     # 2. Ma'sum endpoints (explicit names & honorific-marked Imam kunyas)
@@ -935,6 +1201,11 @@ def _resolve_node_against_persons(
         return root, "resolved", [root], "compiler_qummi_pillar", False, None
 
     if _APPOSITION.match(norm):
+        alid_kin = _resolve_alid_kin_apposition(
+            norm, prev_resolved_person_id, lookup, clusters, pillar_ctx
+        )
+        if alid_kin is not None:
+            return alid_kin, "resolved", [alid_kin], "kin_apposition", False, None
         surf = resolve_surface_token(
             lookup,
             norm,

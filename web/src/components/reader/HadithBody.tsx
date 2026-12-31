@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useEffect, useMemo, useState, type ReactNode, type SyntheticEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import type {
   ChainNodeRead,
   ChainRead,
@@ -378,18 +378,42 @@ function renderDecoratedText(text: string, keyPrefix: string): ReactNode[] {
   });
 }
 
+function formatPronounReferentGloss(canonicalNameAr: string): string {
+  let clean = formatArabicText(canonicalNameAr).trim();
+  if (/صلى الله عليه\s*و\s*آله/.test(clean)) {
+    clean = `${clean.replace(/\s*صلى الله عليه\s*و\s*آله(?:\s+وسلم)?.*$/, "").trim()} (ص)`;
+    return clean;
+  }
+  if (/عجل الله فرجه/.test(clean)) {
+    clean = `${clean.replace(/\s*عجل الله فرجه.*$/, "").trim()} (عج)`;
+    return clean;
+  }
+  if (/عليه(?:ما|م|ا)? السلام/.test(clean)) {
+    clean = `${clean.replace(/\s*عليه(?:ما|م|ا)? السلام.*$/, "").trim()} (ع)`;
+    return clean;
+  }
+  clean = clean
+    .replace(/\s+(?:رضي الله عنه(?:ما)?|رحمه الله(?:\s+تعالى)?|قدس سره)$/, "")
+    .trim();
+  // Strip trailing kunya+nisba epithet (`إبراهيم بن هاشم أبو إسحاق القمي` -> `إبراهيم بن هاشم`) so inline gloss stays concise.
+  const kunyaTail = clean.indexOf(" أبو ");
+  if (kunyaTail > 6) {
+    clean = clean.slice(0, kunyaTail).trim();
+  }
+  return clean;
+}
+
 function ChainNodeChip({ node }: { node: ChainNodeRead }) {
   const label = formatArabicText(node.raw_token);
   const phrase = node.transmission_phrase ? formatArabicText(node.transmission_phrase) : null;
 
   if (node.person_resolution) {
-    // A pronoun_relation token is a verb+pronoun («سأله») or a relational word
-    // («أبيه», «عنه»), not a name — showing the raw token reads like a narrator.
-    // When it is resolved, label the chip with the person it refers to instead.
+    // Keep the printed relational word («أبيه», «أبي», «جده», «عنه») visible alongside
+    // the identified person («أبيه · إبراهيم بن هاشم») so the link back to the text is unmistakable.
     const resolvedPerson = node.person_resolution.resolved_person;
     const displayLabel =
       node.node_type === "pronoun_relation" && resolvedPerson
-        ? formatArabicText(resolvedPerson.canonical_name_ar)
+        ? `${label} · ${formatPronounReferentGloss(resolvedPerson.canonical_name_ar)}`
         : label;
     return (
       <span className="inline-flex items-center gap-1.5">
@@ -472,15 +496,28 @@ function InlineIsnadNode({
   const className = `rounded px-1.5 py-0.5 transition ${personChipClass(node)}`;
 
   if (node.person_resolution) {
-    const resolvedHref = personHref(node.person_resolution.resolved_person);
+    const resolvedPerson = node.person_resolution.resolved_person;
+    const resolvedHref = personHref(resolvedPerson);
+    const showReferentGloss = node.node_type === "pronoun_relation" && resolvedPerson !== null;
     if (resolvedHref) {
       return (
         <Link
           href={resolvedHref}
-          title={node.person_resolution.primary_dalil ?? node.person_resolution.resolved_person?.canonical_name_ar}
+          title={
+            resolvedPerson
+              ? `${formatArabicText(resolvedPerson.canonical_name_ar)}${
+                  node.person_resolution.primary_dalil ? ` — ${node.person_resolution.primary_dalil}` : ""
+                }`
+              : (node.person_resolution.primary_dalil ?? undefined)
+          }
           className={`${className} hover:border-accent hover:text-accent`}
         >
           {renderDecoratedText(text, nodeKey)}
+          {showReferentGloss && resolvedPerson ? (
+            <span className="ms-1 text-[0.82em] font-normal opacity-85">
+              [{formatPronounReferentGloss(resolvedPerson.canonical_name_ar)}]
+            </span>
+          ) : null}
         </Link>
       );
     }
@@ -663,8 +700,12 @@ function IsnadGraphPanel({
         if (event.currentTarget.open) onLoad();
       }}
     >
-      <summary className="cursor-pointer list-none text-sm font-medium text-accent hover:underline">
-        {hasIsnad ? "Show clickable narrator chain" : "No printed chain · check what the context shows"}
+      <summary
+        onPointerEnter={onLoad}
+        onFocus={onLoad}
+        className="cursor-pointer list-none text-sm font-medium text-accent hover:underline"
+      >
+        {hasIsnad ? "Show narrator chain details" : "No printed chain · check what the context shows"}
       </summary>
       <div className="mt-3 rounded-lg border border-border bg-background/60 px-3 py-3">
         {loading ? <p className="text-sm text-muted">Loading narrator graph...</p> : null}
@@ -705,27 +746,72 @@ export function HadithBody({
   commentaries?: HadithCommentarySummaryRead[] | null;
 }) {
   useDismissNarratorPopovers();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const requestedForIdRef = useRef<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
-  const [chainData, setChainData] = useState<HadithChainsRead | null>(null);
-  const [chainLoading, setChainLoading] = useState(false);
-  const [chainError, setChainError] = useState<string | null>(null);
+  const [chainState, setChainState] = useState<{
+    forId: string | null;
+    data: HadithChainsRead | null;
+    loading: boolean;
+    error: string | null;
+  }>({ forId: null, data: null, loading: false, error: null });
+  const chainData = chainState.forId === (publicId ?? null) ? chainState.data : null;
+  const chainLoading = chainState.forId === (publicId ?? null) ? chainState.loading : false;
+  const chainError = chainState.forId === (publicId ?? null) ? chainState.error : null;
   const notes = useMemo(() => footnotes ?? [], [footnotes]);
   const primaryChain = chainData?.chains[0] ?? null;
   // Several sharhs can comment on the same hadith; the API returns them in a
   // stable order, so render each rather than looking one source up by name.
   const sharhs = commentaries ?? [];
 
-  function loadChains() {
-    if (!publicId || chainData || chainLoading) return;
-    setChainLoading(true);
-    setChainError(null);
-    getHadithChains(publicId)
-      .then((data) => setChainData(data))
-      .catch((err: unknown) => {
-        setChainError(err instanceof Error ? err.message : "Could not load chain graph");
+  const loadChains = useCallback(() => {
+    if (!publicId || requestedForIdRef.current === publicId) return;
+    const targetId = publicId;
+    requestedForIdRef.current = targetId;
+    setChainState({ forId: targetId, data: null, loading: true, error: null });
+    getHadithChains(targetId)
+      .then((data) => {
+        setChainState((prev) =>
+          requestedForIdRef.current === targetId
+            ? { forId: targetId, data, loading: false, error: null }
+            : prev
+        );
       })
-      .finally(() => setChainLoading(false));
-  }
+      .catch((err: unknown) => {
+        if (requestedForIdRef.current === targetId) {
+          requestedForIdRef.current = null;
+        }
+        setChainState({
+          forId: targetId,
+          data: null,
+          loading: false,
+          error: err instanceof Error ? err.message : "Could not load chain graph",
+        });
+      });
+  }, [publicId]);
+
+  // Progressive viewport hydration: automatically load the chain for visible
+  // records carrying a printed isnad so narrators and «عن أبيه [فلان]» links
+  // appear immediately in reading flow without flooding off-screen cards.
+  useEffect(() => {
+    if (!publicId || !isnad || requestedForIdRef.current === publicId) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      const timer = window.setTimeout(loadChains, 0);
+      return () => window.clearTimeout(timer);
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          loadChains();
+        }
+      },
+      { rootMargin: "240px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isnad, loadChains, publicId]);
 
   // Markers repeat across the pages a hadith spans, so the nth occurrence of
   // a marker in reading order claims the nth footnote carrying that marker.
@@ -795,7 +881,7 @@ export function HadithBody({
   );
 
   return (
-    <div className="min-w-0 max-w-full break-words">
+    <div ref={containerRef} className="min-w-0 max-w-full break-words">
       {paragraphs.map((paragraph) => {
         const activeIndex =
           active && active.startsWith(`${paragraph.key}:`)
