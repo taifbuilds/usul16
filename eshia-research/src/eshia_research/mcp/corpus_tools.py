@@ -256,7 +256,7 @@ def list_corpus_books(
 # --- One report -----------------------------------------------------------------------
 
 _SHORT_PREFIX = {"K": "11005", "F": "11021", "T": "10083", "I": "11002", "B": BIHAR_DAR_IHYA_SOURCE_BOOK_ID}
-_STAGED_UID_RE = re.compile(r"(?:staged|collection):(?:([^:]+(?::[^:]+)?):\d+:\d+:)?(\d+)", re.I)
+_STAGED_UID_RE = re.compile(r"(?:staged|collection)[:-](?:([^:]+(?::[^:]+)?):\d+:\d+:)?(\d+)", re.I)
 
 
 def _load_item(db: Session, uid: str) -> ReportItem | None:
