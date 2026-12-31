@@ -1384,25 +1384,30 @@ def rebuild_chain_index_preserving_resolutions(
                     or any(ch.raw_isnad != eff_map.get(hid) for ch in legacy)):
                 continue
             old_lists = [sorted(ch.nodes, key=lambda n: n.position) for ch in legacy]
-            if not (
-                any(
-                    nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN)
-                    for nds, (_, parsed) in zip(old_lists, targets)
+            has_reclassified_anchor = any(
+                nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN)
+                for nds, (_, parsed) in zip(old_lists, targets)
+                for nd, t in zip(nds, parsed.tokens)
+            )
+            if not all(
+                ("co_narrator_expanded" in parsed.flags or "convergence_expanded" in parsed.flags)
+                and len(nds) == len(parsed.tokens)
+                and all(
+                    (
+                        re.sub(r"\s+(?:معا|کلاهما)$", "", nd.token_normalised) == t.norm
+                        or (
+                            has_reclassified_anchor
+                            and _exact_occurrence_stem(nd.token_normalised) == _exact_occurrence_stem(t.norm)
+                        )
+                    )
+                    and (
+                        nd.node_type == t.node_type
+                        or (nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN))
+                        or (has_reclassified_anchor and nd.node_type == NAMED and t.node_type == IMAM)
+                    )
                     for nd, t in zip(nds, parsed.tokens)
                 )
-                and all(
-                    ("co_narrator_expanded" in parsed.flags or "convergence_expanded" in parsed.flags)
-                    and len(nds) == len(parsed.tokens)
-                    and all(
-                        _exact_occurrence_stem(nd.token_normalised) == _exact_occurrence_stem(t.norm)
-                        and (
-                            nd.node_type == t.node_type
-                            or (nd.node_type == NAMED and t.node_type in (UNKNOWN, PRONOUN, IMAM))
-                        )
-                        for nd, t in zip(nds, parsed.tokens)
-                    )
-                    for nds, (_, parsed) in zip(old_lists, targets)
-                )
+                for nds, (_, parsed) in zip(old_lists, targets)
             ):
                 continue
             for num, nds in enumerate(old_lists, 1):

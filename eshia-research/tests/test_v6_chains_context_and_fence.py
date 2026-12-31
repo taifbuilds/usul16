@@ -772,6 +772,33 @@ def test_cartesian_unknown_reclassification_preserves_co_imam_reviews_alkafi_272
     assert st.dropped_surviving_token_decisions == 0
     assert st.retired_obsolete_token_decisions == 5
 
+    # Also verify kilahuma stripping without unknown reclassification (alkafi-8208) preserves both co-narrators
+    raw2 = "عِدَّةٌ مِنْ أَصْحَابِنَا عَنْ أَحْمَدَ بْنِ مُحَمَّدٍ عَنِ الْوَشَّاءِ عَنْ مُحَمَّدِ بْنِ حُمْرَانَ وَ جَمِيلِ بْنِ دَرَّاجٍ كِلَاهُمَا عَنْ أَبِي عَبْدِ اللَّهِ ع قَالَ:"
+    h2 = _report(db, b, 8208, raw2, "متن")
+    p_humran = _person(db, "محمد بن حمران")
+    p_jamil = _person(db, "جميل بن دراج")
+    for cnum, co_tok, co_pid in ((1, "محمد بن حمران", p_humran), (2, "جميل بن دراج كلاهما", p_jamil)):
+        ch2 = Chain(hadith_id=h2.id, chain_number=cnum, raw_isnad=raw2, parser_version="isnad_v1", node_count=5, flags="co_narrator_expanded,expanded")
+        db.add(ch2)
+        db.flush()
+        n_list = []
+        for pos, (tok, ntype) in enumerate([
+            ("عدة من أصحابنا", "collective_phrase"),
+            ("أحمد بن محمد", NAMED),
+            ("الوشاء", NAMED),
+            (co_tok, NAMED),
+            ("أبي عبد الله ع", "imam"),
+        ]):
+            cn = ChainNode(chain_id=ch2.id, position=pos, raw_token=tok, token_normalised=norm(tok), node_type=ntype)
+            db.add(cn)
+            n_list.append(cn)
+        db.flush()
+        db.add(PersonResolutionDecision(chain_node_id=n_list[3].id, reviewer="codex-machine-v1", decision_type="approve_current", selected_person_id=co_pid, confidence_tier="high", decision_summary="ok", resolver_version=PERSON_RESOLVER_VERSION))
+    db.flush()
+    st2 = rebuild_chain_index_preserving_resolutions(db, hadith_ids=[h2.id], only_changed=True, commit=False)
+    assert st2.dropped_surviving_token_decisions == 0
+
+
 
 
 
