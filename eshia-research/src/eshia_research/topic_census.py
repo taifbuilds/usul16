@@ -1067,20 +1067,25 @@ def retrieve_topic_items(
         ):
             book_titles[str(sbid)] = title or str(sbid)
 
+    commentary_hits = []
     for sr in sorted(loaded_staged, key=lambda r: r.id):
         meta = sr.metadata_json if isinstance(sr.metadata_json, dict) else {}
         ch_title = meta.get("chapter") if isinstance(meta, dict) else None
         stratum = classify_fn(sr.source_book_id, sr.tier, sr.layer)
         uid_prefix = "staged" if sr.tier in ("1B", "1C") else "collection"
         uid = f"{uid_prefix}:{sr.source_book_id}:{sr.volume}:{sr.start_page}:{sr.id}"
-        speaker = infer_attributed_speaker(sr.isnad_raw, sr.matn_raw)
-        sr_matn_norm = sr.matn_norm or normalise_arabic_persian(strip_diacritics(sr.matn_raw or ""))
         sr_disc = segment_hadith_discourse(sr.source_book_id, sr.matn_raw or "")
         sr_m_fields = _infer_matched_fields(
             staged_channels[sr.id], sr.isnad_raw,
             normalise_arabic_persian(sr_disc["transmitted_matn_raw"]), ch_title,
             sr_disc["compiler_commentary_raw"],
         )
+        if sr_disc["reviewed_boundaries"] and sr_m_fields == ["compiler_commentary"]:
+            commentary_hits.append(uid)
+            continue
+        body = sr_disc["transmitted_matn_raw"] if sr_disc["reviewed_boundaries"] else sr.matn_raw or ""
+        cached_norm = None if sr_disc["reviewed_boundaries"] else sr.matn_norm
+        speaker = infer_attributed_speaker(sr.isnad_raw, body)
         items.append(
             ItemCls(
                 uid=uid,
@@ -1097,8 +1102,8 @@ def retrieve_topic_items(
                 report_number=sr.report_number,
                 source_url=sr.source_url,
                 isnad_raw=sr.isnad_raw,
-                matn_raw=sr.matn_raw or "",
-                matn_norm=sr_matn_norm,
+                matn_raw=body,
+                matn_norm=cached_norm or normalise_arabic_persian(strip_diacritics(body)),
                 chapter=ch_title,
                 layer=sr.layer,
                 extra={
@@ -1116,6 +1121,8 @@ def retrieve_topic_items(
         "queries": clean_queries,
         "chapter_cues": clean_cues,
         "use_chapter_channel": use_chapter_channel,
+        "commentary_only_count": len(commentary_hits),
+        "commentary_only_sample_uids": commentary_hits[:20],
         "raw_total_items": len(items),
         "raw_by_stratum": dict(Counter(it.stratum for it in items)),
         "distinct_books_matched": len({it.source_book_id for it in items}),

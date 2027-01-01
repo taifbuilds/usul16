@@ -41,6 +41,7 @@ from eshia_research.hadith_extractor import (
     _strip_takhrij,
 )
 from eshia_research.hadith_split_repair import propose_missing_isnad_split
+from eshia_research.manual_boundaries import reviewed_split
 from eshia_research.models import Book, Hadith, HadithSplitReview, Page
 from eshia_research.normalise import normalise_arabic_persian, strip_diacritics
 
@@ -141,6 +142,8 @@ def get_effective_hadith_text(
         if use_approved
         else hadith.matn_raw
     ) or ""
+    if split_review is None:
+        eff_isnad, eff_matn = reviewed_split(hadith.public_id, eff_isnad, eff_matn)
     return eff_isnad, eff_matn, use_approved
 
 

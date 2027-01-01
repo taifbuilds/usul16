@@ -38,6 +38,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from eshia_research.manual_boundaries import reviewed_layers
 from eshia_research.normalise import normalise_arabic_persian, strip_diacritics
 
 _n = normalise_arabic_persian
@@ -348,6 +349,16 @@ def segment_hadith_discourse(
                 if match.end() < min(starts, default=len(norm)):
                     starts[match.end()] = ("kalam_al_musannif", compiler, "inferred")
 
+    reviewed = reviewed_layers(source_book_id, raw)
+    if reviewed:
+        from bisect import bisect_left
+
+        body, note, _ = reviewed
+        starts = {
+            bisect_left(offsets, len(body)): ("kalam_al_musannif", compiler, "reviewed"),
+            bisect_left(offsets, len(body + note)): ("editorial_apparatus", "عنوان الباب", "reviewed"),
+        }
+
     first = min(starts, default=len(norm))
     apparatus = min((i for i in starts if starts[i][0] == "editorial_apparatus"), default=len(norm))
     for match in _NESTED_RAWI_INSIDE_COMMENTARY_RE.finditer(norm, first, apparatus):
@@ -393,6 +404,7 @@ def segment_hadith_discourse(
     if not re.match(_n(r"[فو]\s*لا\s+ينافي\s+الخبر\b"), norm[first:]):
         clean = re.sub(r"(?:[\[(]\s*\d+\s*[\])][\s،؛:-]*)+$", "", clean).rstrip("،؛:- \t\r\n")
     return {
+        "reviewed_boundaries": reviewed is not None,
         "has_inline_compiler_commentary": bool(turns),
         "transmitted_matn_raw": clean,
         "compiler_commentary_raw": raw[cut:].strip() if turns else None,

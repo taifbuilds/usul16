@@ -20,6 +20,7 @@ from eshia_research.corpus import (
     SUNNI_RIJAL_SOURCE_BOOK_IDS,
     book_slug,
 )
+from eshia_research.discourse_layers import segment_hadith_discourse
 from eshia_research.effective_reports import is_retired_hadith, resolve_retired_uid_redirect
 from eshia_research.mcp.audit import (
     _attribution_metadata,
@@ -488,6 +489,7 @@ def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = Tr
         result["dossier"] = get_hadith_dossier(db, item.uid)
     else:
         report = db.get(StagedReport, staged_id)
+        discourse = segment_hadith_discourse(report.source_book_id, report.matn_raw)
         result["report"] = {
             "tier": report.tier,
             "layer": report.layer,
@@ -498,7 +500,10 @@ def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = Tr
             "end_page": report.end_page,
             "source_url": report.source_url,
             "isnad_raw": report.isnad_raw,
-            "matn_raw": report.matn_raw,
+            "matn_raw": discourse["transmitted_matn_raw"] if discourse["reviewed_boundaries"] else report.matn_raw,
+            "printed_matn_with_compiler_raw": report.matn_raw if discourse["reviewed_boundaries"] else None,
+            "reviewed_boundaries": discourse["reviewed_boundaries"],
+            "compiler_commentary": discourse["compiler_commentary"] if discourse["reviewed_boundaries"] else [],
             "compiler_note": item.extra.get("compiler_note"),
             "parser_confidence": report.parser_confidence,
         }
