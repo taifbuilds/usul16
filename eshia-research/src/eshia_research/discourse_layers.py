@@ -50,6 +50,11 @@ COMPILER_SPEAKER_BY_BOOK: dict[str, str] = {
     "27045": "الشيخ الصدوق (محمد بن علي بن الحسين)",
     "11005": "الشيخ الكليني (محمد بن يعقوب)",
     "27035": "الشيخ المفيد (محمد بن محمد بن النعمان)",
+    "11025": "الشيخ الحر العاملي (وسائل الشيعة)",
+    "11015": "الميرزا النوري (مستدرك الوسائل)",
+    "10565": "جامع أحاديث الشيعة (البروجردي)",
+    "71660": "الفيض الكاشاني (الوافي)",
+    "71860": "العلامة المجلسي (بحار الأنوار)",
 }
 
 # Books where only explicit named compiler headers / book colophons apply
@@ -68,11 +73,35 @@ _EXPLICIT_COMPILER_HEADER_RE = re.compile(
     )
 )
 
-# 2. Scribal / book-division colophons appended at the end of a final chapter report
+# 2. Scribal / book-division colophons & glued next-chapter headings appended at report tails
 _EDITORIAL_COLOPHON_RE = re.compile(
     _n(
         r"(?<=[.؟!»)\n])\s*(?="
         r"(?:كمل\s+الجزء|تم\s+كتاب|تم\s+الجزء)\s+[^\n]{3,100}(?:من\s+كتاب|و\s*لله\s+الحمد|و\s*يتلوه)"
+        r")"
+    )
+)
+_TRAILING_CHAPTER_HEADING_RE = re.compile(
+    _n(
+        r"(?:(?<=[.؟!»)\]\n،؛:-])\s*|(?<=\S)\s+)(?="
+        r"(?:ابواب\s+\S+(?:\s+\S+){0,4}\s+)?"
+        r"(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])\s*(?:باب|ابواب)\s+\S+\s+\S+"
+        r")"
+    )
+)
+
+# 2b. Secondary-compendium istidlal notes & explicit section commentary headers (`بيان:`, `أقول: قد...`)
+_COMPENDIUM_COMMENTARY_RE = re.compile(
+    _n(
+        r"(?:(?<=[.؟!»)\]\n،؛:-])\s*|(?<=\S)\s+)(?="
+        r"(?:و\s*)?قد\s+استدل\s+(?:"
+        r"في\s+(?:الوسائل|البحار|المستدرك|الوافي|الكافي|التهذيب|الاستبصار|الفقيه|المقنعة|الحدائق|الجواهر|المختلف|المنتهي|التذكرة|المعتبر|المدارك|المسالك|الشرائع)\b|"
+        r"ب(?:ه|ها|هذا|هذه)\s+(?:الشيخ|الصدوق|العلامة|المصنف|المؤلف|بعض\s+اصحابنا|في)\b"
+        r")"
+        r")|"
+        r"(?<=[.؟!»)\]\n])\s*(?="
+        r"(?:بيان|توضيح|تبيين|ايضاح)\s*:|"
+        r"اقول\s*:\s*(?:قد\s+|هذا\s+|هذه\s+|الظاهر\b|المراد\b|الوجه\b|فيه\b|يعني\b|روي\b|رواه\b|تقدم\b|ياتي\b|استدل\b|لا\s+يخفي\b|يمكن\s+ان\b|يحتمل\b|المشهور\b)"
         r")"
     )
 )
@@ -317,6 +346,9 @@ def segment_hadith_discourse(
     for match in _EDITORIAL_COLOPHON_RE.finditer(norm):
         if match.start() >= 4:
             starts[match.end()] = ("editorial_apparatus", "ناسخ / تقسيم أجزاء الكتاب", "explicit")
+    for match in _TRAILING_CHAPTER_HEADING_RE.finditer(norm):
+        if match.start() >= 12:
+            starts.setdefault(match.end(), ("editorial_apparatus", "عنوان باب لاحق", "explicit"))
     for match in _APPARATUS_RE.finditer(norm):
         if match.start():
             starts[match.start()] = ("editorial_apparatus", "حاشية", "explicit")
@@ -339,14 +371,19 @@ def segment_hadith_discourse(
             add_rawi(match, start)
 
     if source_book_id not in _EXPLICIT_HEADER_ONLY_BOOKS:
-        for pattern, minimum in ((_META_COMPILER_DISCOURSE_RE, 2), (_UNPUNCTUATED_USULI_FORMULA_RE, 12)):
+        for pattern, minimum in (
+            (_META_COMPILER_DISCOURSE_RE, 2),
+            (_UNPUNCTUATED_USULI_FORMULA_RE, 12),
+            (_COMPENDIUM_COMMENTARY_RE, 12),
+        ):
             match = next((m for m in pattern.finditer(norm) if m.start() >= minimum), None)
             if match and match.end() < min(starts, default=len(norm)):
                 prefix = _STRANDED_SPEAKER_PREFIX_RE.search(norm[:match.end()])
                 if prefix and prefix.start("prefix") >= 6:
                     add_rawi(prefix, prefix.start("prefix"))
                 if match.end() < min(starts, default=len(norm)):
-                    starts[match.end()] = ("kalam_al_musannif", compiler, "inferred")
+                    conf = "explicit" if pattern is _COMPENDIUM_COMMENTARY_RE else "inferred"
+                    starts[match.end()] = ("kalam_al_musannif", compiler, conf)
 
     first = min(starts, default=len(norm))
     apparatus = min((i for i in starts if starts[i][0] == "editorial_apparatus"), default=len(norm))
@@ -372,7 +409,11 @@ def segment_hadith_discourse(
         piece = raw[offsets[start]:offsets[end]]
         body = piece.strip()
         if kind == "editorial_apparatus":
-            tags = ["editorial_colophon" if speaker.startswith("ناسخ") else "editorial_apparatus"]
+            tags = [
+                "editorial_colophon"
+                if speaker.startswith("ناسخ")
+                else ("trailing_chapter_heading" if speaker.startswith("عنوان") else "editorial_apparatus")
+            ]
         else:
             tags = classify_compiler_subkind(norm[start:end])
             if kind == "kalam_al_rawi":

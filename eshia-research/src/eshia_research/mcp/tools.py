@@ -8,11 +8,13 @@ actions are all generated from `TOOLS`, so they cannot drift apart.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
 import sys
 import threading
+import time
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable
@@ -517,7 +519,7 @@ class Tool:
     method: Literal["GET", "POST"]
     # OpenAPI clients such as ChatGPT allow an operation 300 characters.
     summary: str
-    heavy: bool = False
+    heavy: bool | Literal["benchmark"] = False
     # A paged tool computes and caches everything once, then shows a page of it.
     compute: Callable[..., dict[str, Any]] | None = None
     page: Callable[..., dict[str, Any]] | None = None
@@ -570,7 +572,7 @@ TOOLS: tuple[Tool, ...] = (
         "Count witnesses exactly",
         "POST",
         "Exact witness counts for a list of report ids: per book, distinct companion endpoints, narrators shared between chains. Copy numbers from here; never count by hand.",
-        heavy=True,
+        heavy=False,
     ),
     Tool(
         run_forensic_sweep,
@@ -639,7 +641,7 @@ TOOLS: tuple[Tool, ...] = (
         "Measure search recall",
         "GET",
         "Benchmark of how complete the topic search is. Slow, and not needed to answer questions. If status is `running`, repeat the same call.",
-        heavy=True,
+        heavy="benchmark",
     ),
 )
 
@@ -649,15 +651,17 @@ TOOLS: tuple[Tool, ...] = (
 # Hosted clients give up after 45-60 seconds and cut answers near 100,000 characters.
 REMOTE_LIMITS: dict[str, Any] = {"wait_seconds": 40, "max_chars": 90_000}
 
-# Two topic censuses at a time, so that page reads and lookups never queue behind them.
-_HEAVY_WORKERS, _LIGHT_WORKERS = 2, 6
-_POOLS = {
+# Separate pools so heavy topic sweeps never queue fast lookups/ledgers, and
+# `measure_topic_recall` benchmarks run in a dedicated 1-thread sandbox.
+_HEAVY_WORKERS, _LIGHT_WORKERS, _BENCHMARK_WORKERS = 4, 8, 1
+_POOLS: dict[Any, ThreadPoolExecutor] = {
     True: ThreadPoolExecutor(_HEAVY_WORKERS, thread_name_prefix="usul16-census"),
     False: ThreadPoolExecutor(_LIGHT_WORKERS, thread_name_prefix="usul16-lookup"),
+    "benchmark": ThreadPoolExecutor(_BENCHMARK_WORKERS, thread_name_prefix="usul16-bench"),
 }
-_MAX_UNFINISHED = {True: 12, False: 100}
+_MAX_UNFINISHED: dict[Any, int] = {True: 24, False: 120, "benchmark": 4}
 _MAX_CACHED = 64
-_JOBS: OrderedDict[str, tuple[bool, Future[bytes]]] = OrderedDict()
+_JOBS: OrderedDict[str, tuple[Any, Future[bytes], float, str]] = OrderedDict()
 _JOBS_LOCK = threading.Lock()
 
 
@@ -673,20 +677,23 @@ def _database_stamp() -> tuple[str, int, int]:
     return (str(path), stat.st_mtime_ns, stat.st_size)
 
 
-def _submit(tool: Tool, arguments: dict[str, Any]) -> Future[bytes] | None:
+def _submit(tool: Tool, arguments: dict[str, Any]) -> tuple[Future[bytes], float, str] | None:
     """The finished or running job for exactly this call, or a new one; None when too many wait."""
     key = _dump([_database_stamp(), tool.name, arguments])
+    job_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     with _JOBS_LOCK:
         if key in _JOBS:
             _JOBS.move_to_end(key)
-            return _JOBS[key][1]
-        unfinished = sum(1 for heavy, job in _JOBS.values() if heavy == tool.heavy and not job.done())
+            _, fut, started_at, jid = _JOBS[key]
+            return fut, started_at, jid
+        unfinished = sum(1 for pool_key, job, _, _ in _JOBS.values() if pool_key == tool.heavy and not job.done())
         if unfinished >= _MAX_UNFINISHED[tool.heavy]:
             return None
         function = tool.compute or tool.function
+        started_at = time.monotonic()
         future = _POOLS[tool.heavy].submit(lambda: zlib.compress(_dump(function(**arguments)).encode(), 1))
-        _JOBS[key] = (tool.heavy, future)
-        for old in [k for k, (_, job) in _JOBS.items() if job.done()][: max(0, len(_JOBS) - _MAX_CACHED)]:
+        _JOBS[key] = (tool.heavy, future, started_at, job_id)
+        for old in [k for k, (_, job, _, _) in _JOBS.items() if job.done()][: max(0, len(_JOBS) - _MAX_CACHED)]:
             del _JOBS[old]
 
     def forget_failure(job: Future[bytes]) -> None:
@@ -695,13 +702,13 @@ def _submit(tool: Tool, arguments: dict[str, Any]) -> Future[bytes] | None:
                 _JOBS.pop(key, None)
 
     future.add_done_callback(forget_failure)
-    return future
+    return future, started_at, job_id
 
 
 def cancel_waiting_jobs() -> None:
     """Drop the searches not yet begun, which would otherwise all run before the process can exit."""
     with _JOBS_LOCK:
-        jobs = [job for _, job in _JOBS.values()]
+        jobs = [job for _, job, _, _ in _JOBS.values()]
     for job in jobs:
         job.cancel()
 
@@ -785,15 +792,19 @@ async def call_tool(
     call again picks the result up. Answers are kept until the database changes.
     """
     page = {key: arguments[key] for key in tool.page_arguments}
-    job = _submit(tool, {key: value for key, value in arguments.items() if key not in page})
-    if job is None:
+    submitted = _submit(tool, {key: value for key, value in arguments.items() if key not in page})
+    if submitted is None:
         return _dump({"status": "busy", "message": "Too many searches are waiting. Try again in a minute."})
+    job, started_at, job_id = submitted
     waiting = asyncio.wrap_future(job)
     done, _ = await asyncio.wait({waiting}, timeout=wait_seconds)
     if not done:
         return _dump(
             {
                 "status": "running",
+                "job_id": job_id,
+                "elapsed_seconds": round(max(0.0, time.monotonic() - started_at), 1),
+                "poll_after_seconds": 3,
                 "message": (
                     f"`{tool.name}` is still working. Call it again now with exactly the same arguments to collect "
                     "the result; nothing is recomputed. Do not conclude anything yet."

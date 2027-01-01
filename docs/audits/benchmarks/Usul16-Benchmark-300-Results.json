@@ -7,8 +7,8 @@
   "prior_benchmark_uid_overlap": 0,
   "dev_split_sha256": "4100abb00b64e6ba92ca63055fbd785498515a19d57d47bfe045899e117a40b0",
   "held_out_split_sha256": "13e6fc84c58649c11e56f7437dc408de08d098e794e7e778a9d8ceedc6073d39",
-  "engine_freeze_sha256": "bc6c426371182b47d9a8cb1e78e08a9eb72242b575712669c2417ba955a0fa91",
-  "evaluated_at_engine_sha256": "bc6c426371182b47d9a8cb1e78e08a9eb72242b575712669c2417ba955a0fa91",
+  "engine_freeze_sha256": "b6a83e9210eaa336697cb092252bb2217948b55d3ed6458cb1679fa10cf21e11",
+  "evaluated_at_engine_sha256": "b6a83e9210eaa336697cb092252bb2217948b55d3ed6458cb1679fa10cf21e11",
   "engine_python_file_count": 97,
   "held_out_inspected_during_repairs": false,
   "initial_noncircular_baseline": {
@@ -24,8 +24,8 @@
     "combined_accuracy_pct": 88.7
   },
   "frozen_evaluation": {
-    "engine_freeze_sha256": "bc6c426371182b47d9a8cb1e78e08a9eb72242b575712669c2417ba955a0fa91",
-    "evaluated_at_engine_sha256": "bc6c426371182b47d9a8cb1e78e08a9eb72242b575712669c2417ba955a0fa91",
+    "engine_freeze_sha256": "b6a83e9210eaa336697cb092252bb2217948b55d3ed6458cb1679fa10cf21e11",
+    "evaluated_at_engine_sha256": "b6a83e9210eaa336697cb092252bb2217948b55d3ed6458cb1679fa10cf21e11",
     "dev_passed": 150,
     "dev_total": 150,
     "dev_accuracy_pct": 100.0,
@@ -84,7 +84,7 @@
       }
     },
     "notes": "Constructed with zero evaluated-engine calls during fixture mining, zero retired v1 UID/person/homonym overlap, and family-disjoint cross-split isolation (Shared report IDs = []). HeldOut-150 was never read or inspected during engineering repairs; per-task blind error rates are preserved unmodified.",
-    "evaluated_at_utc": "2026-12-31T12:06:32Z"
+    "evaluated_at_utc": "2027-01-01T23:08:02Z"
   },
-  "evaluated_at_utc": "2026-12-31T12:06:32Z"
+  "evaluated_at_utc": "2027-01-01T23:08:02Z"
 }

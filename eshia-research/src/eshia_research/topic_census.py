@@ -605,20 +605,73 @@ def retrieve_topic_items(
     _poss_suffixes = tuple(
         normalise_arabic_persian(s) for s in ("نا", "كم", "هم", "هن", "ها", "ي", "ه", "ك")
     )
+    _neg_proclitic_map: dict[str, tuple[str, ...]] = {
+        normalise_arabic_persian(k): tuple(normalise_arabic_persian(v) for v in vals)
+        for k, vals in {
+            "لا": ("لا", "ولا", "فلا", "ألا"),
+            "ولا": ("ولا", "لا", "فلا"),
+            "فلا": ("فلا", "لا", "ولا"),
+            "لم": ("لم", "ولم", "فلم", "ألم"),
+            "ولم": ("ولم", "لم", "فلم"),
+            "لن": ("لن", "ولن", "فلن"),
+            "ليس": ("ليس", "وليس", "فليس"),
+            "فليس": ("فليس", "ليس", "وليس"),
+            "وليس": ("وليس", "ليس", "فليس"),
+        }.items()
+    }
+    _imperfect_ya = normalise_arabic_persian("ي")
+    _imperfect_ta = normalise_arabic_persian("ت")
+    _al_pref = normalise_arabic_persian("ال")
+    _ist_ta = normalise_arabic_persian("تست")
+    _ist_ya = normalise_arabic_persian("يست")
+
+    def _imperfect_verb_alternates(word: str) -> list[str]:
+        """Generate bounded 2nd/3rd-person imperfect verb prefix variants (`تنقض` <-> `ينقض`)."""
+        if len(word) < 3 or len(word) > 6 or word.startswith(_al_pref):
+            return []
+        first = word[0]
+        if first not in (_imperfect_ta, _imperfect_ya):
+            return []
+        # Exclude `تفعيل` (`توقيع`, `تفسير`, `تحريم`) and `تفاعل` (`تعارض`, `تنافي`) verbal nouns
+        if first == _imperfect_ta and len(word) >= 5:
+            if word[-2] == _imperfect_ya or word[2] == normalise_arabic_persian("ا"):
+                return []
+        other_pref = _imperfect_ya if first == _imperfect_ta else _imperfect_ta
+        eligible = (
+            len(word) in (3, 4)
+            or (len(word) == 5 and word[2] == _imperfect_ta)
+            or (len(word) == 6 and word.startswith((_ist_ta, _ist_ya)))
+        )
+        if not eligible:
+            return []
+        swapped = other_pref + word[1:]
+        alts = [swapped]
+        if len(word) == 4:
+            hu = normalise_arabic_persian("ه")
+            alts.extend([word + hu, swapped + hu])
+        return alts
 
     def _token_variants(tok: str) -> list[str]:
+        if tok in _neg_proclitic_map:
+            return list(_neg_proclitic_map[tok])
         variants: list[str] = [tok]
+        variants.extend(_expand_definite_proclitics(tok))
         # Strip leading proclitics `و/ف/ب/ك/ل`
         base = tok
         if len(base) >= 5 and base.startswith(normalise_arabic_persian("لل")):
-            base = normalise_arabic_persian("ال") + base[2:]
+            base = _al_pref + base[2:]
             variants.append(base)
-        elif len(base) >= 5 and base[0] in tuple(normalise_arabic_persian(c) for c in ("و", "ف", "ب", "ك", "ل")):
+            variants.extend(_expand_definite_proclitics(base))
+        elif len(base) >= 4 and base[0] in tuple(normalise_arabic_persian(c) for c in ("و", "ف", "ب", "ك", "ل")):
             stripped_p = base[1:]
-            if len(stripped_p) >= 3:
+            if len(stripped_p) >= 3 and (stripped_p.startswith(_al_pref) or len(base) >= 5):
                 variants.append(stripped_p)
+                variants.extend(_expand_definite_proclitics(stripped_p))
                 base = stripped_p
-        # Strip trailing possessive pronouns (`شفاعتنا` -> `شفاعتي`, `شفاعته`, `شفاعة`, `الشفاعة`)
+        # Imperfect verb prefix alternation (`تنقض` <-> `ينقض`, `تبطل` <-> `يبطل`)
+        for v_alt in _imperfect_verb_alternates(base):
+            variants.append(v_alt)
+        # Strip trailing possessive/object pronouns (`شفاعتنا` -> `شفاعة`; `ينقضه` -> `ينقض`/`تنقض`)
         for suf in _poss_suffixes:
             if len(base) >= len(suf) + 3 and base.endswith(suf):
                 stem = base[: -len(suf)]
@@ -627,12 +680,25 @@ def retrieve_topic_items(
                 if stem.endswith(normalise_arabic_persian("ت")):
                     ta_stem = stem[:-1] + normalise_arabic_persian("ة")
                     variants.append(ta_stem)
-                    variants.append(normalise_arabic_persian("ال") + ta_stem)
+                    variants.append(_al_pref + ta_stem)
                 else:
                     variants.append(stem)
-                    variants.append(normalise_arabic_persian("ال") + stem)
+                    variants.append(_al_pref + stem)
+                    for v_alt in _imperfect_verb_alternates(stem):
+                        variants.append(v_alt)
                 break
-        return list(dict.fromkeys(v for v in variants if len(v) >= 3))
+        return list(dict.fromkeys(v for v in variants if len(v) >= 2))
+
+    def _query_needs_morphological_union(raw_q: str) -> bool:
+        norm_toks = re.findall(
+            r"[\u0621-\u064a\u06a9\u06cc]+",
+            normalise_arabic_persian(strip_diacritics(raw_q)),
+        )
+        if len(norm_toks) < 2:
+            return False
+        if norm_toks[0] in _neg_proclitic_map:
+            return True
+        return any(bool(_imperfect_verb_alternates(t)) for t in norm_toks if t not in _STOP_PARTICLES_NORM)
 
     def _expand_possessive_and_proclitic_fts_expr(raw_q: str, col_scope: str | None) -> str:
         norm_toks = [
@@ -640,15 +706,26 @@ def retrieve_topic_items(
             for t in re.findall(r"[\u0621-\u064a\u06a9\u06cc]+", normalise_arabic_persian(strip_diacritics(raw_q)))
         ]
         content_toks = [t for t in norm_toks if len(t) >= 3 and t not in _STOP_PARTICLES_NORM]
-        if len(content_toks) < 3:
+        has_neg = any(t in _neg_proclitic_map for t in norm_toks)
+        if len(content_toks) < 3 and not (len(content_toks) == 2 and (has_neg or _query_needs_morphological_union(raw_q))):
             return ""
         unit_exprs: list[str] = []
+        if len(content_toks) == 2 and has_neg:
+            neg_forms = list(dict.fromkeys(
+                normalise_arabic_persian(x)
+                for x in ("لا", "ولا", "فلا", "ألا", "ليس", "فليس", "وليس", "لم", "ولم", "فلم")
+            ))
+            unit_exprs.append("(" + " OR ".join(f'"{v}"' for v in neg_forms) + ")")
         for tok in content_toks:
-            uniq_v = _token_variants(tok)[:10]
+            uniq_v = [v for v in _token_variants(tok) if len(v) >= 3][:12]
+            if not uniq_v:
+                continue
             if len(uniq_v) == 1:
                 unit_exprs.append(f'"{uniq_v[0]}"')
             else:
                 unit_exprs.append("(" + " OR ".join(f'"{v}"' for v in uniq_v) + ")")
+        if len(unit_exprs) < 2:
+            return ""
         joined = " AND ".join(unit_exprs)
         return f"{col_scope} : ({joined})" if col_scope else joined
 
@@ -698,13 +775,25 @@ def retrieve_topic_items(
         h_ids = _run_hadith_fts_for_q(is_multi_word)
         sr_ids = _run_staged_fts_for_q(is_multi_word)
 
-        # Tier 1 fallback: non-phrase multi-word AND when strict phrase order yielded 0 across all books
-        if is_multi_word and allow_topic_lexical_fallback and not h_ids and not sr_ids and (has_h_fts or has_sr_fts):
-            h_ids = _run_hadith_fts_for_q(False)
-            sr_ids = _run_staged_fts_for_q(False)
+        # Tier 1 fallback: non-phrase multi-word AND when strict phrase order yielded 0 primary hadiths
+        if is_multi_word and allow_topic_lexical_fallback and not h_ids and (has_h_fts or has_sr_fts):
+            h_ids = list(dict.fromkeys([*h_ids, *_run_hadith_fts_for_q(False)]))
+            if not sr_ids:
+                sr_ids = _run_staged_fts_for_q(False)
 
-        # Tier 2 fallback: proclitic & possessive-pronoun variant AND on >=3-content-word topic queries
-        if is_multi_word and allow_topic_lexical_fallback and not h_ids and not sr_ids:
+        base_h_set = set(h_ids)
+        base_sr_set = set(sr_ids)
+        morph_only_h: set[int] = set()
+        morph_only_sr: set[int] = set()
+
+        # Tier 2 expansion: morphological (2nd/3rd-person imperfect verb `تنقض` <-> `ينقض`),
+        # proclitic (`لا` <-> `ولا`/`فلا`, `بالشك` <-> `الشك`), and possessive variants.
+        # Runs whenever primary hits are sparse (<5) or the query carries an inflected verb/negation particle.
+        needs_morph = _query_needs_morphological_union(q)
+        was_totally_empty = not h_ids and not sr_ids
+        if is_multi_word and allow_topic_lexical_fallback and (
+            was_totally_empty or needs_morph or len(h_ids) < 5
+        ):
             if has_h_fts:
                 has_comp_col = _hadiths_fts_has_compiler_col(db)
                 h_scope = (
@@ -724,14 +813,17 @@ def retrieve_topic_items(
                         phs = [f":ex_{i}" for i in range(len(excluded_sbids))]
                         p_h.update({f"ex_{i}": s for i, s in enumerate(excluded_sbids)})
                         w_h.append(f"source_book_id NOT IN ({', '.join(phs)})")
-                    h_ids = [
+                    extra_h = [
                         int(r[0])
                         for r in db.execute(
                             text(f"SELECT hadith_id FROM {FTS_HADITHS_TABLE} WHERE {' AND '.join(w_h)} LIMIT :lim"),
                             p_h,
                         ).fetchall()
                     ]
-            if has_sr_fts:
+                    if not was_totally_empty:
+                        morph_only_h.update(x for x in extra_h if x not in base_h_set)
+                    h_ids = list(dict.fromkeys([*h_ids, *extra_h]))
+            if has_sr_fts and (not sr_ids or needs_morph):
                 expr_s = _expand_possessive_and_proclitic_fts_expr(q, None)
                 if expr_s:
                     p_s: dict[str, Any] = {"m": expr_s, "lim": max(1, per_query_fts_limit)}
@@ -744,18 +836,34 @@ def retrieve_topic_items(
                         phs = [f":ex_{i}" for i in range(len(excluded_sbids))]
                         p_s.update({f"ex_{i}": s for i, s in enumerate(excluded_sbids)})
                         w_s.append(f"source_book_id NOT IN ({', '.join(phs)})")
-                    sr_ids = [
+                    extra_sr = [
                         int(r[0])
                         for r in db.execute(
                             text(f"SELECT staged_report_id FROM {FTS_STAGED_REPORTS_TABLE} WHERE {' AND '.join(w_s)} LIMIT :lim"),
                             p_s,
                         ).fetchall()
                     ]
+                    if not was_totally_empty:
+                        morph_only_sr.update(x for x in extra_sr if x not in base_sr_set)
+                    sr_ids = list(dict.fromkeys([*sr_ids, *extra_sr]))
+            if not has_h_fts and not has_sr_fts and needs_morph:
+                # SQL fallback morphological support for in-memory test DBs without FTS5
+                norm_toks_fb = re.findall(r"[\u0621-\u064a\u06a9\u06cc]+", norm_q)
+                content_fb = [t for t in norm_toks_fb if len(t) >= 3 and t not in _STOP_PARTICLES_NORM]
+                if len(content_fb) >= 2:
+                    anchor_alts = [v for v in _token_variants(content_fb[-1]) if len(v) >= 3][:4]
+                    for anc in anchor_alts:
+                        extra_h_fb = _match_hadiths_sql_fallback(db, anc, source_book_ids=allowed_sbids, limit=per_query_fts_limit)
+                        extra_sr_fb = _match_staged_sql_fallback(db, anc, source_book_ids=allowed_sbids, limit=per_query_fts_limit)
+                        morph_only_h.update(x for x in extra_h_fb if x not in base_h_set)
+                        morph_only_sr.update(x for x in extra_sr_fb if x not in base_sr_set)
+                        h_ids = list(dict.fromkeys([*h_ids, *extra_h_fb]))
+                        sr_ids = list(dict.fromkeys([*sr_ids, *extra_sr_fb]))
 
         for hid in h_ids:
-            hadith_channels[hid].add(f"text:{q}")
+            hadith_channels[hid].add(f"text_morph:{q}" if hid in morph_only_h else f"text:{q}")
         for srid in sr_ids:
-            staged_channels[srid].add(f"text:{q}")
+            staged_channels[srid].add(f"text_morph:{q}" if srid in morph_only_sr else f"text:{q}")
 
     # Channel 2: Chapter / Bab / Structured Topic sweep (diacritic-normalised)
     if use_chapter_channel and clean_cues:
@@ -939,20 +1047,66 @@ def retrieve_topic_items(
             if txt_en and tr.hadith_id not in trans_by_hid:
                 trans_by_hid[tr.hadith_id] = txt_en
 
+    def _split_commentary_and_apparatus(seg_disc: dict[str, Any]) -> tuple[str, str]:
+        comm_parts: list[str] = []
+        app_parts: list[str] = []
+        for turn in seg_disc.get("compiler_commentary") or ():
+            txt_t = turn.get("text_raw") or ""
+            if not txt_t:
+                continue
+            if turn.get("layer_type") == "editorial_apparatus":
+                app_parts.append(txt_t)
+            else:
+                comm_parts.append(txt_t)
+        return " ".join(comm_parts), " ".join(app_parts)
+
+    def _all_groups_within_window(word_list: list[str], alternatives: list[set[str]], window: int = 18) -> bool:
+        if not word_list or not alternatives:
+            return False
+        if len(word_list) <= window:
+            wset = set(word_list)
+            return all(bool(alts & wset) for alts in alternatives)
+        relevant = [
+            (idx, [g_i for g_i, alts in enumerate(alternatives) if w in alts])
+            for idx, w in enumerate(word_list)
+        ]
+        hits = [(idx, gs) for idx, gs in relevant if gs]
+        if len(hits) < len(alternatives):
+            return False
+        k = len(alternatives)
+        for start_i in range(len(hits)):
+            base_pos = hits[start_i][0]
+            covered: set[int] = set()
+            for j in range(start_i, len(hits)):
+                if hits[j][0] - base_pos > window:
+                    break
+                covered.update(hits[j][1])
+                if len(covered) == k:
+                    return True
+        return False
+
     def _infer_matched_fields(
         channels: set[str],
         isnad_raw_val: str | None,
         matn_norm_val: str,
         chapter_val: str | None,
         compiler_commentary_raw: str | None = None,
+        editorial_apparatus_raw: str | None = None,
     ) -> list[str]:
         fields: set[str] = set()
         if any(ch.startswith(("chapter:", "topic:", "structure:")) for ch in channels):
             fields.add("chapter")
         text_qs = [
-            fold_conjunction_spacing(normalise_arabic_persian(strip_diacritics(ch[5:])))
+            (
+                ch.startswith("text_morph:"),
+                fold_conjunction_spacing(
+                    normalise_arabic_persian(
+                        strip_diacritics(ch.split(":", 1)[1])
+                    )
+                ),
+            )
             for ch in channels
-            if ch.startswith("text:")
+            if ch.startswith(("text:", "text_morph:"))
         ]
         if text_qs:
             isn_n = fold_conjunction_spacing(normalise_arabic_persian(strip_diacritics(isnad_raw_val or "")))
@@ -961,19 +1115,34 @@ def retrieve_topic_items(
             commentary_n = fold_conjunction_spacing(
                 normalise_arabic_persian(strip_diacritics(compiler_commentary_raw or ""))
             )
+            apparatus_n = fold_conjunction_spacing(
+                normalise_arabic_persian(strip_diacritics(editorial_apparatus_raw or ""))
+            )
             texts = {
-                "matn": mtn_n, "isnad": isn_n, "chapter": ch_n,
+                "matn": mtn_n,
+                "isnad": isn_n,
+                "chapter": ch_n,
                 "compiler_commentary": commentary_n,
+                "editorial_apparatus": apparatus_n,
             }
-            for tq in text_qs:
+            for is_morph_only, tq in text_qs:
                 tokens = re.findall(r"[\u0621-\u064a\u06a9\u06cc0-9٠-٩۰-۹]+", tq)
-                direct = {
-                    name for name, value in texts.items()
-                    if (tq and tq in value) or (tokens and all(t in value for t in tokens))
-                }
-                if direct:
-                    fields.update(direct)
-                    continue
+                if not is_morph_only:
+                    direct = {
+                        name for name, value in texts.items()
+                        if value and ((tq and tq in value) or (tokens and all(t in value for t in tokens)))
+                    }
+                    if direct:
+                        fields.update(direct)
+                        continue
+                else:
+                    direct_contig = {
+                        name for name, value in texts.items()
+                        if value and tq and tq in value
+                    }
+                    if direct_contig:
+                        fields.update(direct_contig)
+                        continue
                 content = [t for t in tokens if len(t) >= 3 and t not in _STOP_PARTICLES_NORM]
                 alternatives = []
                 for tok in content:
@@ -983,12 +1152,21 @@ def retrieve_topic_items(
                 for name, value in texts.items():
                     if not value or not alternatives:
                         continue
-                    words = set(re.findall(r"\w+", value))
-                    if all(variants & words for variants in alternatives):
-                        fields.add(name)
+                    word_list = re.findall(r"\w+", value)
+                    if is_morph_only:
+                        win = max(18, len(alternatives) * 5)
+                        if _all_groups_within_window(word_list, alternatives, window=win):
+                            fields.add(name)
+                    else:
+                        words = set(word_list)
+                        if all(variants & words for variants in alternatives):
+                            fields.add(name)
             if not fields:
                 fields.add("unclassified_fts_match")
         return sorted(fields)
+
+    commentary_only_uids: list[str] = []
+    apparatus_bleed_excluded_uids: list[str] = []
 
     for hid in active_hids:
         h = loaded_hadiths[hid]
@@ -1011,10 +1189,26 @@ def retrieve_topic_items(
         seg_disc = segment_hadith_discourse(sbid, matn_raw)
         clean_matn = seg_disc["transmitted_matn_raw"]
         clean_matn_norm = normalise_arabic_persian(strip_diacritics(clean_matn))
+        comm_only_raw, app_only_raw = _split_commentary_and_apparatus(seg_disc)
         m_fields = _infer_matched_fields(
             hadith_channels[hid], eff_isnad_h, clean_matn_norm, h.section_title,
-            seg_disc["compiler_commentary_raw"],
+            comm_only_raw, app_only_raw,
         )
+        is_morph_only_h = all(ch.startswith("text_morph:") for ch in hadith_channels[hid])
+        if is_morph_only_h and m_fields == ["unclassified_fts_match"]:
+            continue
+        if m_fields == ["editorial_apparatus"]:
+            apparatus_bleed_excluded_uids.append(h.public_id)
+            continue
+        if not include_supplemental_layers:
+            if set(m_fields) <= {"compiler_commentary", "editorial_apparatus"}:
+                commentary_only_uids.append(h.public_id)
+                continue
+            if not has_h_fts and m_fields == ["unclassified_fts_match"]:
+                continue
+            if seg_disc["has_inline_compiler_commentary"] and m_fields == ["unclassified_fts_match"]:
+                commentary_only_uids.append(h.public_id)
+                continue
         stratum = classify_fn(sbid, "FOUR_BOOKS" if sbid in CANONICAL_FOUR_BOOK_SOURCE_IDS else "2/3", "primary_text")
         speaker = infer_attributed_speaker(eff_isnad_h, clean_matn)
         items.append(
@@ -1073,14 +1267,40 @@ def retrieve_topic_items(
         stratum = classify_fn(sr.source_book_id, sr.tier, sr.layer)
         uid_prefix = "staged" if sr.tier in ("1B", "1C") else "collection"
         uid = f"{uid_prefix}:{sr.source_book_id}:{sr.volume}:{sr.start_page}:{sr.id}"
-        speaker = infer_attributed_speaker(sr.isnad_raw, sr.matn_raw)
-        sr_matn_norm = sr.matn_norm or normalise_arabic_persian(strip_diacritics(sr.matn_raw or ""))
         sr_disc = segment_hadith_discourse(sr.source_book_id, sr.matn_raw or "")
+        sr_clean_matn = (
+            sr_disc["transmitted_matn_raw"]
+            if sr_disc["has_inline_compiler_commentary"]
+            else (sr.matn_raw or "")
+        )
+        sr_clean_norm = (
+            normalise_arabic_persian(strip_diacritics(sr_clean_matn))
+            if sr_disc["has_inline_compiler_commentary"]
+            else (sr.matn_norm or normalise_arabic_persian(strip_diacritics(sr_clean_matn)))
+        )
+        sr_comm_raw, sr_app_raw = _split_commentary_and_apparatus(sr_disc)
         sr_m_fields = _infer_matched_fields(
             staged_channels[sr.id], sr.isnad_raw,
-            normalise_arabic_persian(sr_disc["transmitted_matn_raw"]), ch_title,
-            sr_disc["compiler_commentary_raw"],
+            sr_clean_norm, ch_title,
+            sr_comm_raw, sr_app_raw,
         )
+        is_morph_only_sr = all(ch.startswith("text_morph:") for ch in staged_channels[sr.id])
+        if is_morph_only_sr and sr_m_fields == ["unclassified_fts_match"]:
+            continue
+        if sr_m_fields == ["editorial_apparatus"]:
+            apparatus_bleed_excluded_uids.append(uid)
+            continue
+        if not include_supplemental_layers:
+            if set(sr_m_fields) <= {"compiler_commentary", "editorial_apparatus"}:
+                commentary_only_uids.append(uid)
+                continue
+            if not has_sr_fts and sr_m_fields == ["unclassified_fts_match"]:
+                continue
+            if sr_disc["has_inline_compiler_commentary"] and sr_m_fields == ["unclassified_fts_match"]:
+                commentary_only_uids.append(uid)
+                continue
+        speaker = infer_attributed_speaker(sr.isnad_raw, sr_clean_matn)
+        low_conf = sr.parser_confidence is not None and sr.parser_confidence <= 0.35
         items.append(
             ItemCls(
                 uid=uid,
@@ -1097,16 +1317,19 @@ def retrieve_topic_items(
                 report_number=sr.report_number,
                 source_url=sr.source_url,
                 isnad_raw=sr.isnad_raw,
-                matn_raw=sr.matn_raw or "",
-                matn_norm=sr_matn_norm,
+                matn_raw=sr_clean_matn,
+                matn_norm=sr_clean_norm,
                 chapter=ch_title,
                 layer=sr.layer,
                 extra={
                     "staged_report_id": sr.id,
                     "tier": sr.tier,
+                    "parser_confidence": sr.parser_confidence,
+                    "low_parser_confidence": low_conf,
                     "channels": sorted(staged_channels[sr.id]),
                     "matched_fields": sr_m_fields,
                     "compiler_note": meta.get("compiler_note") if isinstance(meta, dict) else None,
+                    "compiler_commentary": sr_disc["compiler_commentary"],
                     **speaker,
                 },
             )
@@ -1116,6 +1339,9 @@ def retrieve_topic_items(
         "queries": clean_queries,
         "chapter_cues": clean_cues,
         "use_chapter_channel": use_chapter_channel,
+        "commentary_only_count": len(commentary_only_uids),
+        "commentary_only_sample_uids": commentary_only_uids[:20],
+        "apparatus_bleed_excluded_count": len(apparatus_bleed_excluded_uids),
         "raw_total_items": len(items),
         "raw_by_stratum": dict(Counter(it.stratum for it in items)),
         "distinct_books_matched": len({it.source_book_id for it in items}),
@@ -1209,6 +1435,78 @@ def query_topic_hadiths(
         )
     else:
         groups = _fallback_group_reports(items)
+
+    # Primary attribution firewall: never allow a secondary compendium item that matched
+    # solely on `text:...` inside unshared compendium spillover/commentary to promote an
+    # upstream primary report (`recovered_by_orphan_probe=True`) whose own text/chapter
+    # shares zero content tokens with any query!
+    _stop_fw = frozenset(
+        normalise_arabic_persian(x)
+        for x in ("من", "في", "على", "عن", "إلى", "و", "أو", "ما", "لا", "إلا", "أن", "إن", "ولا", "فلا")
+    )
+    query_content_vocab: set[str] = set()
+    for q_str in queries:
+        for t in re.findall(r"[\u0621-\u064a\u06a9\u06cc]{3,}", normalise_arabic_persian(strip_diacritics(q_str))):
+            if t in _stop_fw:
+                continue
+            query_content_vocab.add(t)
+            query_content_vocab.update(_expand_definite_proclitics(t))
+            if len(t) >= 5 and t.startswith(normalise_arabic_persian("ال")):
+                query_content_vocab.add(t[2:])
+            if len(t) in (3, 4) and t[0] in (normalise_arabic_persian("ت"), normalise_arabic_persian("ي")):
+                other = (
+                    normalise_arabic_persian("ي")
+                    if t[0] == normalise_arabic_persian("ت")
+                    else normalise_arabic_persian("ت")
+                )
+                query_content_vocab.add(other + t[1:])
+
+    if query_content_vocab:
+        filtered_groups: list[Any] = []
+        for g in groups:
+            if not g.primary_witnesses or not all(
+                bool((getattr(pw, "extra", None) or {}).get("recovered_by_orphan_probe"))
+                for pw in g.primary_witnesses
+            ):
+                filtered_groups.append(g)
+                continue
+            sec_channels = {
+                ch
+                for sc in g.secondary_citations
+                for ch in ((getattr(sc, "extra", None) or {}).get("channels") or ())
+            }
+            has_chapter_channel_hit = any(
+                ch.startswith(("chapter:", "topic:", "structure:")) for ch in sec_channels
+            )
+            if has_chapter_channel_hit:
+                filtered_groups.append(g)
+                continue
+            any_pw_shares_query = False
+            for pw in g.primary_witnesses:
+                pw_blob = normalise_arabic_persian(
+                    strip_diacritics(f"{pw.matn_raw or ''} {pw.isnad_raw or ''} {pw.chapter or ''}")
+                )
+                pw_words = set(re.findall(r"[\u0621-\u064a\u06a9\u06cc]+", pw_blob))
+                if pw_words & query_content_vocab or any(qt in pw_blob for qt in query_content_vocab):
+                    any_pw_shares_query = True
+                    break
+            if any_pw_shares_query or not g.secondary_citations:
+                filtered_groups.append(g)
+            else:
+                # Demote back to secondary-only group without falsely crediting the primary witness
+                sec_sorted = sorted(
+                    g.secondary_citations,
+                    key=lambda m: (m.compiler_death_ah or 9999, m.uid),
+                )
+                g.primary_witnesses = []
+                g.canonical_head = sec_sorted[0]
+                g.origin_class = getattr(sec_sorted[0], "origin_class", "late_compendium_orphan")
+                g.match_methods = [
+                    *(m for m in (g.match_methods or []) if m != "orphan_probe"),
+                    "compendium_addition_firewall",
+                ]
+                filtered_groups.append(g)
+        groups = filtered_groups
 
     # Collect all primary witness UIDs (including any recovered by verify_orphans_in_db!)
     primary_uids: list[str] = []
@@ -1372,6 +1670,9 @@ def query_topic_hadiths(
                 "report_number": sc.report_number,
                 "source_url": sc.source_url,
                 "chapter": sc.chapter,
+                "matched_fields": (sc.extra if isinstance(getattr(sc, "extra", None), dict) else {}).get("matched_fields", []),
+                "parser_confidence": (sc.extra if isinstance(getattr(sc, "extra", None), dict) else {}).get("parser_confidence"),
+                "low_parser_confidence": bool((sc.extra if isinstance(getattr(sc, "extra", None), dict) else {}).get("low_parser_confidence")),
             }
             for sc in g.secondary_citations
         ]
@@ -1379,18 +1680,23 @@ def query_topic_hadiths(
         matn_sha = hashlib.sha256((head.matn_raw or "").encode("utf-8")).hexdigest()[:12]
         methods_list = list(getattr(g, "match_methods", []) or [])
         too_short = "too_short_to_match" in methods_list
+        fw_blocked = "compendium_addition_firewall" in methods_list
         serialized_groups.append(
             {
                 "rank": rank_idx,
                 "group_id": g.group_id,
                 "origin_class": g.origin_class,
                 "origin_caveat": (
-                    "too_short_to_match_origin_uncertain"
-                    if too_short and g.origin_class != "early_primary"
+                    "query_matched_only_in_compendium_addition_not_upstream_witness"
+                    if fw_blocked
                     else (
-                        "no_early_witness_found_in_held_books"
-                        if g.origin_class == "late_compendium_orphan"
-                        else None
+                        "too_short_to_match_origin_uncertain"
+                        if too_short and g.origin_class != "early_primary"
+                        else (
+                            "no_early_witness_found_in_held_books"
+                            if g.origin_class == "late_compendium_orphan"
+                            else None
+                        )
                     )
                 ),
                 "attributed_speaker": sp_label,
@@ -1408,6 +1714,8 @@ def query_topic_hadiths(
                     "matn_raw": head.matn_raw,
                     "matn_sha256_short": matn_sha,
                     "matched_fields": head_matched_fields,
+                    "parser_confidence": head_extra.get("parser_confidence"),
+                    "low_parser_confidence": bool(head_extra.get("low_parser_confidence")),
                     "match_provenance_note": "matched_in_isnad_only" if isnad_only_match else None,
                     "english_translation": head_extra.get("english_translation"),
                 },

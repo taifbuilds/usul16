@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 import re
 from typing import Any
@@ -67,6 +67,39 @@ _MATN_HONORIFIC_STRIP_RE = re.compile(
         r"\b(?:صلي\s+الله\s+عليه\s+و\s*اله(?:\s+و\s*سلم)?|عليهما\s+السلام|عليهم\s+السلام|عليه\s+السلام|رضي\s+الله\s+عنه|عز\s+و\s*جل)\b"
     )
 )
+_POST_AUTHORITY_PROMPT_RE = re.compile(
+    _n(
+        r"(?:عن|سمعت|سالت)\s+"
+        r"(?:ابي\s+عبد\s+الله|ابي\s+جعفر(?:\s+الثاني)?|ابي\s+الحسن(?:\s+(?:الاول|الثاني|الثالث|الرضا|موسي|علي|العسكري))?|"
+        r"ابي\s+ابراهيم|ابي\s+محمد(?:\s+العسكري)?|احدهما|الرضا|الصادق|الباقر|الكاظم|الهادي|الجواد|"
+        r"امير\s+المومنين|رسول\s+الله|النبي|العالم|العبد\s+الصالح)"
+        r"(?:\s+(?:ع|ص))?\s+"
+        r"(?P<prompt>(?:في\s+\S+|سالته\s+عن|سئل\s+عن|قال\s*:?\s*سالته)[\s\S]+)$"
+    )
+)
+_CHAIN_VERB_GUARD_RE = re.compile(_n(r"\b(?:حدثنا|حدثني|اخبرنا|اخبرني)\b"))
+
+
+def _extract_situational_prompt_tokens(isnad_raw: str | None) -> list[str]:
+    """Extract post-authority situational question tokens left at the tail of `isnad_raw`."""
+    if not isnad_raw:
+        return []
+    digits = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+    norm_isn = _MATN_HONORIFIC_STRIP_RE.sub(" ", _n(isnad_raw.translate(digits)))
+    norm_isn = " ".join(norm_isn.split())
+    last_match: re.Match[str] | None = None
+    for m in _POST_AUTHORITY_PROMPT_RE.finditer(norm_isn):
+        last_match = m
+    if last_match is None:
+        return []
+    prompt = last_match.group("prompt")
+    if _CHAIN_VERB_GUARD_RE.search(prompt):
+        return []
+    return [
+        t
+        for t in re.findall(r"[\u0621-\u064a\u06a9\u06cc0-9]+", prompt)
+        if t not in ("ع", "ص")
+    ]
 
 
 def _slot_norm(surface: str | None) -> str:
@@ -88,6 +121,8 @@ def _classify_slot_representation(link: dict[str, Any], *, is_pos0: bool = False
 
 def compare_parallel_matns(
     witness_texts: Sequence[tuple[str, str]],
+    *,
+    witness_isnads: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Deterministically compare transmitted matn wording across parallel witnesses."""
     import re
@@ -96,11 +131,16 @@ def compare_parallel_matns(
     from eshia_research.discourse_layers import _norm_with_offsets
 
     offsets: dict[str, list[tuple[int, int]]] = {}
+    raw_by_uid: dict[str, str] = {}
+    prompt_by_uid: dict[str, list[str]] = {}
     tokenized: list[tuple[str, list[str]]] = []
     digits = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
     for uid, raw in witness_texts:
         if not uid:
             continue
+        raw_by_uid[uid] = raw or ""
+        if witness_isnads is not None:
+            prompt_by_uid[uid] = _extract_situational_prompt_tokens(witness_isnads.get(uid))
         # Mask editorial material without moving the original character offsets.
         masked = re.sub(r"\[\s*[0-9٠-٩۰-۹]+\s*\]", lambda m: " " * len(m[0]), raw or "")
         norm, positions = _norm_with_offsets(masked.translate(digits))
@@ -114,12 +154,39 @@ def compare_parallel_matns(
         tokenized.append((uid, tokens))
     word_counts = {uid: len(toks) for uid, toks in tokenized}
 
-    def span_offsets(uid: str, start: int, end: int) -> list[int] | None:
-        return [offsets[uid][start][0], offsets[uid][end - 1][1]] if end > start else None
+    def _pair_has_seam_drift(p_a: list[str], t_a: list[str], p_b: list[str], t_b: list[str]) -> bool:
+        if not (p_a or p_b) or p_a == p_b:
+            return False
+        if len(p_a) > len(p_b) and t_b:
+            rem = p_a[len(p_b) :]
+            k = min(len(rem), len(t_b), 2)
+            if k >= 1 and p_a[: len(p_b)] == p_b and rem[:k] == t_b[:k]:
+                return True
+        if len(p_b) > len(p_a) and t_a:
+            rem = p_b[len(p_a) :]
+            k = min(len(rem), len(t_a), 2)
+            if k >= 1 and p_b[: len(p_a)] == p_a and rem[:k] == t_a[:k]:
+                return True
+        return False
+
+    def _slice_offsets(
+        uid: str,
+        pair_offs: list[tuple[int, int] | None],
+        start: int,
+        end: int,
+    ) -> list[int] | None:
+        if end <= start:
+            return None
+        real = [off for off in pair_offs[start:end] if off is not None]
+        if real:
+            return [real[0][0], real[-1][1]]
+        r_len = len(raw_by_uid.get(uid, ""))
+        return [0, min(1, r_len)] if r_len > 0 else None
 
     pairwise_diffs: list[dict[str, Any]] = []
     polarity_diffs: list[dict[str, Any]] = []
     interpolation_cands: list[dict[str, Any]] = []
+    seam_reconciled_pairs: list[dict[str, Any]] = []
 
     function_words = frozenset("و ف من عن الی فی علی ان او ثم هذا هذه ذلک".split())
     clause_marker = re.compile(r"\b(?:فانما|انما|الا ان|لا یجوز|لا یحل|یجب|حرام|واجب|فرض الله)\b")
@@ -127,7 +194,28 @@ def compare_parallel_matns(
     pairs_to_compare = combinations(tokenized, 2) if all_pairs else (
         (tokenized[0], other) for other in tokenized[1:]
     )
-    for (u_a, toks_a), (u_b, toks_b) in pairs_to_compare:
+    for (u_a, base_toks_a), (u_b, base_toks_b) in pairs_to_compare:
+        p_a = prompt_by_uid.get(u_a, [])
+        p_b = prompt_by_uid.get(u_b, [])
+        if _pair_has_seam_drift(p_a, base_toks_a, p_b, base_toks_b):
+            toks_a = [*p_a, *base_toks_a]
+            toks_b = [*p_b, *base_toks_b]
+            offs_a: list[tuple[int, int] | None] = [*([None] * len(p_a)), *offsets[u_a]]
+            offs_b: list[tuple[int, int] | None] = [*([None] * len(p_b)), *offsets[u_b]]
+            word_counts[u_a] = max(word_counts.get(u_a, 0), len(toks_a))
+            word_counts[u_b] = max(word_counts.get(u_b, 0), len(toks_b))
+            seam_reconciled_pairs.append(
+                {
+                    "witness_a": u_a,
+                    "witness_b": u_b,
+                    "reconciled_prompt_norm": " ".join(p_a if len(p_a) >= len(p_b) else p_b),
+                }
+            )
+        else:
+            toks_a = base_toks_a
+            toks_b = base_toks_b
+            offs_a = list(offsets[u_a])
+            offs_b = list(offsets[u_b])
         if toks_a == toks_b:
             continue
         sm = SequenceMatcher(None, toks_a, toks_b)
@@ -145,8 +233,8 @@ def compare_parallel_matns(
             pol_shift = neg_a != neg_b
             span_rec = {
                 "operation": tag,
-                "a_offsets": span_offsets(u_a, i1, i2),
-                "b_offsets": span_offsets(u_b, j1, j2),
+                "a_offsets": _slice_offsets(u_a, offs_a, i1, i2),
+                "b_offsets": _slice_offsets(u_b, offs_b, j1, j2),
                 "a_span": span_a_str,
                 "b_span": span_b_str,
                 "word_delta": (j2 - j1) - (i2 - i1),
@@ -194,7 +282,7 @@ def compare_parallel_matns(
                 }
             )
 
-    return {
+    res_matn: dict[str, Any] = {
         "comparison_scope": "all_pairs" if all_pairs else "reference_vs_others",
         "unilateral_addition_spans": interpolation_cands,
         "substantial_addition_spans": interpolation_cands,
@@ -208,6 +296,9 @@ def compare_parallel_matns(
         "substantial_addition_or_interpolation_candidates": interpolation_cands,
         "pairwise_differences": pairwise_diffs,
     }
+    if seam_reconciled_pairs:
+        res_matn["seam_reconciled_pairs"] = seam_reconciled_pairs
+    return res_matn
 
 
 def align_parallel_isnads(
@@ -904,7 +995,15 @@ def reconstruct_isnad_variants(
                 parallel_matn_by_uid.get(w["witness_uid"], w.get("matn_snippet") or ""),
             )
             for w in ledger_cons["witnesses"]
-        ]
+        ],
+        witness_isnads={
+            w["witness_uid"]: (
+                items[w["witness_uid"]].isnad_raw
+                if w["witness_uid"] in items
+                else w.get("isnad_raw")
+            )
+            for w in ledger_cons["witnesses"]
+        },
     )
 
     scholarly_discussions.sort(

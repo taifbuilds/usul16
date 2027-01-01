@@ -948,6 +948,8 @@ def load_report_items(
         for r, title in db.execute(rows.where(StagedReport.id.in_(wanted[start : start + 500]))):
             meta = r.metadata_json if isinstance(r.metadata_json, dict) else {}
             prefix = "collection" if r.tier == "collection" else "staged"
+            seg = segment_hadith_discourse(r.source_book_id, r.matn_raw or "")
+            clean_matn = seg["transmitted_matn_raw"] if seg["has_inline_compiler_commentary"] else (r.matn_raw or "")
             items.append(
                 ReportItem(
                     uid=f"{prefix}:{r.source_book_id}:{r.volume}:{r.start_page}:{r.id}",
@@ -960,14 +962,21 @@ def load_report_items(
                     report_number=r.report_number,
                     source_url=r.source_url,
                     isnad_raw=r.isnad_raw,
-                    matn_raw=r.matn_raw,
-                    matn_norm=r.matn_norm,
+                    matn_raw=clean_matn,
+                    matn_norm=(
+                        normalise_arabic_persian(clean_matn)
+                        if seg["has_inline_compiler_commentary"]
+                        else r.matn_norm
+                    ),
                     chapter=meta.get("chapter"),
                     layer=r.layer,
                     extra={
                         "staged_report_id": r.id,
                         "tier": r.tier,
+                        "parser_confidence": r.parser_confidence,
                         "compiler_note": meta.get("compiler_note"),
+                        "compiler_commentary": seg["compiler_commentary"],
+                        "printed_matn_with_compiler_raw": r.matn_raw if seg["has_inline_compiler_commentary"] else None,
                     },
                 )
             )

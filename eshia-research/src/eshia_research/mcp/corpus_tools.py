@@ -487,8 +487,12 @@ def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = Tr
     if staged_id is None:
         result["dossier"] = get_hadith_dossier(db, item.uid)
     else:
+        from eshia_research.discourse_layers import segment_hadith_discourse
+
         report = db.get(StagedReport, staged_id)
-        result["report"] = {
+        seg = segment_hadith_discourse(report.source_book_id, report.matn_raw or "")
+        clean_matn = seg["transmitted_matn_raw"] if seg["has_inline_compiler_commentary"] else report.matn_raw
+        rep_payload: dict[str, Any] = {
             "tier": report.tier,
             "layer": report.layer,
             "report_number": report.report_number,
@@ -498,10 +502,20 @@ def get_report_detail(db: Session, uid: str, *, find_parallel_reports: bool = Tr
             "end_page": report.end_page,
             "source_url": report.source_url,
             "isnad_raw": report.isnad_raw,
-            "matn_raw": report.matn_raw,
+            "matn_raw": clean_matn,
             "compiler_note": item.extra.get("compiler_note"),
             "parser_confidence": report.parser_confidence,
         }
+        if seg["has_inline_compiler_commentary"]:
+            rep_payload["printed_matn_with_compiler_raw"] = report.matn_raw
+            rep_payload["compiler_commentary"] = seg["compiler_commentary"]
+            rep_payload["discourse_spans"] = seg["leaf_spans"]
+        if report.parser_confidence is not None and report.parser_confidence <= 0.35:
+            rep_payload["low_parser_confidence_warning"] = (
+                f"Low parser confidence ({report.parser_confidence:.2f}): unsplit or weakly bounded "
+                "compendium entry; verify inline citations and text boundaries against the printed page."
+            )
+        result["report"] = rep_payload
         result["chains"] = _staged_chains(db, staged_id)
     result |= report_links(db, item.uid if staged_id is None else format_staged_uid(staged_id))
     if find_parallel_reports:
